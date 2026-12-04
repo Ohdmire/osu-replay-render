@@ -11,12 +11,13 @@
 //!                          PP counter (`--hud` alone = on)
 //!   --out <file.mp4>       Pipe frames to ffmpeg and encode (default if given)
 //!   --png-dir <dir>        Write PNG frames to a directory instead
-//!   --encoder <name>       auto (default) | x264 | x265 | nvenc | hevc-nvenc
+//!   --encoder <name>       auto (default: hevc-nvenc -> nvenc -> x264) |
+//!                          x264 | x265 | nvenc | hevc-nvenc
 //!   --preset <name>        x264/x265 preset or NVENC p1..p7 (auto default:
-//!                          veryfast / fast / p4)
-//!   --tune <name>          x264 tune or NVENC hq/ll/ull (NVENC default hq)
-//!   --crf <n>              x264/x265 quality (default 18)
-//!   --cq <n>               NVENC quality (default 22)
+//!                          p1 NVENC / superfast x264 / fast x265)
+//!   --tune <name>          x264 tune or NVENC hq/ll/ull (NVENC default ull)
+//!   --crf <n>              x264/x265 quality (default 22)
+//!   --cq <n>               NVENC quality (default 30 HEVC / 26 H.264)
 //!   --rc vbr|constqp|cbr   NVENC rate control (default vbr)
 //!   --qp <n>               NVENC QP for --rc constqp
 //!   --gop <n>              keyframe interval
@@ -110,8 +111,8 @@ struct Options {
     skin: String,
     /// User skin directory (`--skin <dir>`): legacy skin rendering.
     skin_dir: Option<std::path::PathBuf>,
-    /// auto (default: probe NVENC, fall back to x264) | x264 | x265 |
-    /// nvenc | hevc-nvenc.
+    /// auto (default: probe hevc_nvenc, then h264_nvenc, then x264) |
+    /// x264 | x265 | nvenc | hevc-nvenc.
     encoder: String,
     /// Backward-compatible `--quality`: sets both `crf` and `cq`.
     quality: u32,
@@ -121,7 +122,7 @@ struct Options {
     tune: Option<String>,
     /// x264/x265 CRF.
     crf: Option<u32>,
-    /// NVENC CQ.
+    /// NVENC CQ (default 30 for HEVC, 26 for H.264).
     cq: Option<u32>,
     /// NVENC rate control: vbr (default) | constqp | cbr.
     rc: Option<String>,
@@ -448,14 +449,53 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
     Ok(())
 }
 
+/// `--help`: 简短说明 + 编码推荐（完整选项见 README）。
+fn help_text() -> &'static str {
+    r#"osu_replay_render <beatmap.osu> [replay.osr] [options]
+
+常用:
+  --out <file.mp4>        导出 mp4（默认 HEVC NVENC；不可用时 H.264 NVENC；再回退 x264）
+  --size <WxH>            分辨率，默认 1920x1080
+  --fps <n>               帧率，默认 60
+  --start/--end <ms>      只渲染片段；--results off 不追加结算屏
+  --autoplay              不用回放，由谱面生成（谱面预览）
+
+编码（默认即实测最高性价比）:
+  --encoder auto|hevc-nvenc|nvenc|x264|x265
+                          auto：hevc_nvenc → h264_nvenc → x264
+  --preset <name>         NVENC p1..p7（默认 p1，p1 最快 / p7 最清晰）
+                          x264 ultrafast..placebo（默认 superfast）
+  --tune <name>           NVENC hq|ll|ull（默认 ull）；x264 animation|film|...
+  --cq <n>                NVENC 质量，默认 30（HEVC）/ 26（H.264）
+                          22 = 更高画质，34 = 更小体积
+  --crf <n>               x264 质量，默认 22（18 更高画质，26 更小）
+  --rc/--qp/--gop         码率控制 / 固定 QP / 关键帧间隔
+  --ffmpeg-extra <arg>    追加任意 ffmpeg 参数（最后应用，可覆盖默认）
+
+推荐组合:
+  最快:      --encoder hevc-nvenc --preset p1 --cq 30   （约 1.9x 于旧默认 p4/CQ22；需 HEVC 播放支持）
+  高画质:    --encoder hevc-nvenc --preset p1 --cq 22   或 --encoder nvenc --preset p4 --cq 22
+  仅 H.264:  --encoder nvenc --preset p1 --cq 26
+  CPU 编码:  --encoder x264 --preset superfast --crf 22
+  体积优先:  --encoder nvenc --preset p4 --cq 30
+
+其他: --skin --audio --hitsounds --bg --storyboard --video --hud --pp --hd ...
+      完整说明见 README.md
+"#
+}
+
 fn parse_args() -> Result<(Options, String, Option<String>), String> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{}", help_text());
+        std::process::exit(0);
+    }
     // `--autoplay` (Autoplay mod, beatmap preview) makes the replay file
     // optional; positionals stay "map first, replay second, then flags".
     let autoplay = args.iter().any(|a| a == "--autoplay");
     let min_args = if autoplay { 2 } else { 3 };
     if args.len() < min_args {
-        return Err(format!("usage: {} <beatmap.osu> [replay.osr] [--autoplay] [--hud on|off] [--hd auto|on|off] [--out file.mp4] [--png-dir dir] [--size WxH] [--fps n] [--start ms] [--end ms] [--score classic] [--skin argon|argon-pro|dir] [--argon-hud] [--guides on|off] [--pp on|off] [--audio [file.mp3]] [--audio-offset ms] [--bg on|off] [--bg-opacity 0..1] [--storyboard on|off] [--video on|off] [--cursor-size 0.1..=2] [--hitsounds] [--hitsounds-volume 0..1] [--hitsounds-mixer-volume 0..1] [--skin-colours] [--upscale off|fsr|anime4k] [--results secs|off] [--results-style lazer|stable] [--results-only] [--avatar image] [--encoder auto|x264|x265|nvenc|hevc-nvenc] [--preset name] [--tune name] [--crf n] [--cq n] [--rc vbr|constqp|cbr] [--qp n] [--gop n] [--ffmpeg-extra arg] [--render-only] [--no-gpu-yuv] [--config file.json] [--limit n]", args.get(0).map(|s| s.as_str()).unwrap_or("osu_replay_render")));
+        return Err(format!("usage: {} <beatmap.osu> [replay.osr] [--autoplay] [--hud on|off] [--hd auto|on|off] [--out file.mp4] [--png-dir dir] [--size WxH] [--fps n] [--start ms] [--end ms] [--score classic] [--skin argon|argon-pro|dir] [--argon-hud] [--guides on|off] [--pp on|off] [--audio [file.mp3]] [--audio-offset ms] [--bg on|off] [--bg-opacity 0..1] [--storyboard on|off] [--video on|off] [--cursor-size 0.1..=2] [--hitsounds] [--hitsounds-volume 0..1] [--hitsounds-mixer-volume 0..1] [--skin-colours] [--upscale off|fsr|anime4k] [--results secs|off] [--results-style lazer|stable] [--results-only] [--avatar image] [--encoder auto|x264|x265|nvenc|hevc-nvenc] [--preset name] [--tune name] [--crf n] [--cq n] [--rc vbr|constqp|cbr] [--qp n] [--gop n] [--ffmpeg-extra arg] [--render-only] [--no-gpu-yuv] [--config file.json] [--limit n]  (--help 查看编码推荐)", args.get(0).map(|s| s.as_str()).unwrap_or("osu_replay_render")));
     }
     let map_path = args[1].clone();
     let replay_path = if autoplay { None } else { Some(args[2].clone()) };
@@ -1390,21 +1430,36 @@ fn main() {
         None
     };
 
-    // auto: probe NVENC with a tiny test encode, fall back to x264.
-    let encoder = if opts.encoder == "auto" {
-        let probe = std::process::Command::new("ffmpeg")
+    // auto: HEVC NVENC -> H.264 NVENC -> x264.  Each candidate gets a tiny
+    // test encode so a listed-but-broken encoder (old driver, missing
+    // codec) still falls through instead of failing the export.
+    let probe_nvenc = |codec: &str| {
+        std::process::Command::new("ffmpeg")
             .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=256x256:d=0.04",
-                   "-c:v", "h264_nvenc", "-f", "null", "-"])
+                   "-c:v", codec, "-f", "null", "-"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
-        if probe.map(|st| st.success()).unwrap_or(false) { "nvenc" } else { "x264" }
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false)
+    };
+    let auto_pick = opts.encoder == "auto";
+    let encoder = if auto_pick {
+        if probe_nvenc("hevc_nvenc") {
+            "hevc-nvenc"
+        } else if probe_nvenc("h264_nvenc") {
+            "nvenc"
+        } else {
+            "x264"
+        }
     } else {
         opts.encoder.as_str()
     };
-    // Encoder strategy: hardware NVENC by default, software x264 fallback.
-    // Defaults were picked from measured speed/quality/size (see README):
-    // NVENC p4 + CQ22, x264 veryfast + CRF18.
+    // Encoder strategy: measured "best value" defaults (see README §encoding):
+    //   hevc-nvenc p1 / CQ30 / ull   -> 1080p ~707 fps, smallest file
+    //   nvenc      p1 / CQ26 / ull   -> 1080p ~656 fps, H.264 compatible
+    //   x264       superfast / CRF22 -> 1080p ~480 fps, same look as veryfast/18
+    //   x265       fast / CRF22
     let is_hw = matches!(encoder, "nvenc" | "hevc-nvenc");
     let codec = match encoder {
         "nvenc" => "h264_nvenc",
@@ -1412,19 +1467,17 @@ fn main() {
         "x265" => "libx265",
         _ => "libx264",
     };
-    let preset = opts.preset.clone().unwrap_or_else(|| {
-        if is_hw {
-            "p4".to_string()
-        } else if encoder == "x265" {
-            "fast".to_string()
-        } else {
-            "veryfast".to_string()
-        }
-    });
+    let (default_preset, default_tune, default_cq, default_crf) = match encoder {
+        "hevc-nvenc" => ("p1", Some("ull"), 30, 22),
+        "nvenc" => ("p1", Some("ull"), 26, 22),
+        "x265" => ("fast", None, 22, 22),
+        _ => ("superfast", None, 22, 22),
+    };
+    let preset = opts.preset.clone().unwrap_or_else(|| default_preset.to_string());
     let tune = opts
         .tune
         .clone()
-        .or_else(|| if is_hw { Some("hq".to_string()) } else { None });
+        .or_else(|| default_tune.map(str::to_string));
     // GPU YUV is only valid for the ffmpeg path and word-aligned dimensions.
     let use_yuv = opts.out.is_some()
         && opts.png_dir.is_none()
@@ -1476,7 +1529,7 @@ fn main() {
                     }
                 }
                 _ => {
-                    let cq = opts.cq.unwrap_or(22);
+                    let cq = opts.cq.unwrap_or(default_cq);
                     encode_args.push("-cq".into());
                     encode_args.push(cq.to_string());
                     encode_args.push("-b:v".into());
@@ -1488,7 +1541,7 @@ fn main() {
                 encode_args.push("yuv420p".into());
             }
         } else {
-            let crf = opts.crf.unwrap_or(18);
+            let crf = opts.crf.unwrap_or(default_crf);
             encode_args.push("-crf".into());
             encode_args.push(crf.to_string());
             encode_args.push("-pix_fmt".into());
@@ -1504,9 +1557,20 @@ fn main() {
         encode_args.extend(opts.ffmpeg_extra.iter().cloned());
 
         eprintln!(
-            "encoder: {} (codec {codec}, preset {preset}, input {in_pix_fmt}, yuv {use_yuv})",
-            encoder
+            "encoder: {} (codec {codec}, preset {preset}, tune {}, quality {}/{}, input {in_pix_fmt}, yuv {use_yuv})",
+            encoder,
+            tune.as_deref().unwrap_or("-"),
+            if is_hw { "cq" } else { "crf" },
+            if is_hw { opts.cq.unwrap_or(default_cq) } else { opts.crf.unwrap_or(default_crf) },
         );
+        if auto_pick {
+            let q_label = if is_hw { "CQ" } else { "CRF" };
+            let q_value = if is_hw { opts.cq.unwrap_or(default_cq) } else { opts.crf.unwrap_or(default_crf) };
+            eprintln!(
+                "hint: auto -> {} {} {}{} (best speed/size). Use --encoder nvenc for H.264, --cq/--crf to tune quality.",
+                encoder, preset, q_label, q_value
+            );
+        }
 
         let mut cmd = std::process::Command::new("ffmpeg");
         cmd.arg("-y")
