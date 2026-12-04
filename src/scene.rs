@@ -313,22 +313,6 @@ impl Mapper {
 // ---------------------------------------------------------------------------
 
 struct SliderAnim {
-    follow_scale: f64,
-    follow_alpha: f64,
-    follow_anim: Option<(f64, f64, f64, f64, Easing)>,
-    follow_alpha_anim: Option<(f64, f64, f64, f64, Easing)>,
-    tick_pulse: Option<(f64, f64, f64, Easing)>, // (start, from, to, easing)
-    was_tracking: bool,
-    /// Legacy follow circle state (`LegacyFollowCircle`), independent of
-    /// the argon values: (scale, alpha) + pending transforms.
-    fc_scale: f64,
-    fc_alpha: f64,
-    fc_scale_anim: Option<(f64, f64, f64, f64, Easing)>,
-    fc_alpha_anim: Option<(f64, f64, f64, f64, Easing)>,
-    /// The tail judgement has been consumed (the exit animation fired).
-    fc_tail_done: bool,
-    /// Number of missed ticks/repeats already consumed for `OnSliderBreak`.
-    fc_missed_nested: usize,
     /// Per-repeat arrow rotation, indexed by repeat index:
     /// (has rotation been set yet, smoothed Arrow.Rotation in degrees).
     /// `DrawableSliderRepeat.UpdateSnakingPosition` keeps a live rotation
@@ -338,22 +322,281 @@ struct SliderAnim {
 
 impl SliderAnim {
     fn new() -> SliderAnim {
-        SliderAnim {
-            follow_scale: 1.0,
-            follow_alpha: 0.0,
-            follow_anim: None,
-            follow_alpha_anim: None,
-            tick_pulse: None,
-            was_tracking: false,
-            fc_scale: 1.0,
-            fc_alpha: 0.0,
-            fc_scale_anim: None,
-            fc_alpha_anim: None,
-            fc_tail_done: false,
-            fc_missed_nested: 0,
-            repeat_rots: Vec::new(),
+        SliderAnim { repeat_rots: Vec::new() }
+    }
+}
+
+/// Stateless exact `ArgonFollowCircle` evaluator (`FollowCircle.cs` +
+/// `ArgonFollowCircle.cs`): returns `(scale, alpha)` at time `t` from the
+/// slider's pre-sorted `follow_events`. Zero heap allocations, `O(log M)`
+/// binary search + bounded backward scan (`<= 32` events).
+pub(crate) fn argon_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
+    use crate::game::FollowEventKind;
+
+    #[derive(Clone, Copy)]
+    enum ScaleAnim {
+        Single(f64, f64, f64, f64, Easing),
+        TickPulse { start: f64, from: f64 },
+    }
+    let eval_scale = |anim: Option<ScaleAnim>, cur: f64, at: f64| -> f64 {
+        match anim {
+            None => cur,
+            Some(ScaleAnim::Single(a, b, fr, to, e)) => value_at(at, a, b, fr, to, e),
+            Some(ScaleAnim::TickPulse { start, from }) => {
+                if at < start + 40.0 {
+                    value_at(at, start, start + 40.0, from, FOLLOW_AREA as f64 * 1.08, Easing::OutQuint)
+                } else {
+                    value_at(
+                        at,
+                        start + 40.0,
+                        start + 240.0,
+                        FOLLOW_AREA as f64 * 1.08,
+                        FOLLOW_AREA as f64,
+                        Easing::OutQuint,
+                    )
+                }
+            }
+        }
+    };
+
+    const MAX_BACK: usize = 32;
+    let events = &obj.follow_events;
+    let end = events.partition_point(|e| e.time <= t);
+    if end == 0 {
+        return (1.0, 0.0);
+    }
+
+    let floor = end.saturating_sub(MAX_BACK);
+    let mut start = end - 1;
+    let mut seed = (1.0f64, 0.0f64);
+    while start > floor {
+        let mut p = start;
+        let mut prev_non_break = None;
+        while p > 0 {
+            p -= 1;
+            if events[p].kind != FollowEventKind::Break {
+                prev_non_break = Some(events[p]);
+                break;
+            }
+        }
+        let Some(prev) = prev_non_break else {
+            start = 0;
+            break;
+        };
+        let gap = events[start].time - prev.time;
+        let settled = match prev.kind {
+            FollowEventKind::Press if gap >= 300.0 => Some((FOLLOW_AREA as f64, 1.0)),
+            FollowEventKind::Tick if gap >= 240.0 => {
+                // Only settled if alpha also reached 1.0 (>= 300ms since Press).
+                if gap >= 300.0 { Some((FOLLOW_AREA as f64, 1.0)) } else { None }
+            }
+            FollowEventKind::Release if gap >= 150.0 => Some((FOLLOW_AREA as f64 * 1.2, 0.0)),
+            FollowEventKind::End if gap >= 300.0 => Some((1.0, 0.0)),
+            _ => None,
+        };
+        if let Some(s) = settled {
+            seed = s;
+            break;
+        }
+        start -= 1;
+    }
+    if start == floor && floor > 0 {
+        // Pathological dense event burst (>32 events within 300ms): seed from
+        // the latest structural state (`Press`/`Release`/`End`) before `floor`.
+        let mut p = floor;
+        while p > 0 {
+            p -= 1;
+            match events[p].kind {
+                FollowEventKind::Press => {
+                    seed = (FOLLOW_AREA as f64, 1.0);
+                    break;
+                }
+                FollowEventKind::Release => {
+                    seed = (FOLLOW_AREA as f64 * 1.2, 0.0);
+                    break;
+                }
+                FollowEventKind::End => {
+                    seed = (1.0, 0.0);
+                    break;
+                }
+                _ => {}
+            }
         }
     }
+
+    let (mut scale, mut alpha) = seed;
+    let mut scale_anim: Option<ScaleAnim> = None;
+    let mut alpha_anim: Option<(f64, f64, f64, f64, Easing)> = None;
+
+    for ev in &events[start..end] {
+        scale = eval_scale(scale_anim, scale, ev.time);
+        if let Some((a, b, fr, to, e)) = alpha_anim {
+            alpha = value_at(ev.time, a, b, fr, to, e);
+        }
+        match ev.kind {
+            FollowEventKind::Press => {
+                if alpha.abs() < 1e-3 {
+                    scale = 1.0;
+                }
+                scale_anim = Some(ScaleAnim::Single(
+                    ev.time,
+                    ev.time + 300.0,
+                    scale,
+                    FOLLOW_AREA as f64,
+                    Easing::OutQuint,
+                ));
+                alpha_anim = Some((ev.time, ev.time + 300.0, alpha, 1.0, Easing::OutQuint));
+            }
+            FollowEventKind::Release => {
+                scale_anim = Some(ScaleAnim::Single(
+                    ev.time,
+                    ev.time + 150.0,
+                    scale,
+                    FOLLOW_AREA as f64 * 1.2,
+                    Easing::OutQuint,
+                ));
+                alpha_anim = Some((ev.time, ev.time + 150.0, alpha, 0.0, Easing::OutQuint));
+            }
+            FollowEventKind::End => {
+                scale_anim = Some(ScaleAnim::Single(
+                    ev.time,
+                    ev.time + 300.0,
+                    scale,
+                    1.0,
+                    Easing::OutQuint,
+                ));
+                alpha_anim = Some((ev.time, ev.time + 150.0, alpha, 0.0, Easing::OutQuint));
+            }
+            FollowEventKind::Tick => {
+                if scale >= FOLLOW_AREA as f64 * 0.98 {
+                    scale_anim = Some(ScaleAnim::TickPulse { start: ev.time, from: scale });
+                }
+            }
+            FollowEventKind::Break => {}
+        }
+    }
+
+    let final_scale = eval_scale(scale_anim, scale, t);
+    let final_alpha = match alpha_anim {
+        Some((a, b, fr, to, e)) => value_at(t, a, b, fr, to, e),
+        None => alpha,
+    };
+    (final_scale, final_alpha)
+}
+
+/// Stateless exact `LegacyFollowCircle` evaluator (`FollowCircle.cs` +
+/// `LegacyFollowCircle.cs`): returns `(scale, alpha)` at time `t`.
+/// `OnSliderPress` always resets `(1 -> 2, 0 -> 1)`, so every `Press` is a
+/// complete renewal point. Zero heap allocations, `O(log M)` + `<= 32` steps.
+pub(crate) fn legacy_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
+    use crate::game::FollowEventKind;
+
+    const MAX_BACK: usize = 32;
+    let events = &obj.follow_events;
+    let end = events.partition_point(|e| e.time <= t);
+    if end == 0 {
+        return (1.0, 0.0);
+    }
+
+    let floor = end.saturating_sub(MAX_BACK);
+    let mut start = end - 1;
+    let mut seed = (1.0f64, 0.0f64);
+    while start > floor {
+        if events[start].kind == FollowEventKind::Press {
+            break;
+        }
+        let mut p = start;
+        let mut prev_eff = None;
+        while p > 0 {
+            p -= 1;
+            if events[p].kind != FollowEventKind::Release {
+                prev_eff = Some(events[p]);
+                break;
+            }
+        }
+        let Some(prev) = prev_eff else {
+            start = 0;
+            break;
+        };
+        let gap = events[start].time - prev.time;
+        let settled = match prev.kind {
+            FollowEventKind::Press if gap >= 180.0 => Some((2.0, 1.0)),
+            FollowEventKind::Tick if gap >= 200.0 => Some((2.0, 1.0)),
+            FollowEventKind::Break if gap >= 100.0 => Some((4.0, 0.0)),
+            FollowEventKind::End if gap >= 200.0 => Some((1.6, 0.0)),
+            _ => None,
+        };
+        if let Some(s) = settled {
+            seed = s;
+            break;
+        }
+        start -= 1;
+    }
+    if start == floor && floor > 0 && events[start].kind != FollowEventKind::Press {
+        let mut p = floor;
+        while p > 0 {
+            p -= 1;
+            match events[p].kind {
+                FollowEventKind::Press => {
+                    seed = (2.0, 1.0);
+                    break;
+                }
+                FollowEventKind::Break => {
+                    seed = (4.0, 0.0);
+                    break;
+                }
+                FollowEventKind::End => {
+                    seed = (1.6, 0.0);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let (mut scale, mut alpha) = seed;
+    let mut scale_anim: Option<(f64, f64, f64, f64, Easing)> = None;
+    let mut alpha_anim: Option<(f64, f64, f64, f64, Easing)> = None;
+
+    for ev in &events[start..end] {
+        if let Some((a, b, fr, to, e)) = scale_anim {
+            scale = value_at(ev.time, a, b, fr, to, e);
+        }
+        if let Some((a, b, fr, to, e)) = alpha_anim {
+            alpha = value_at(ev.time, a, b, fr, to, e);
+        }
+        match ev.kind {
+            FollowEventKind::Press => {
+                let remaining = (obj.end_time - ev.time).max(0.0);
+                scale_anim = Some((ev.time, ev.time + remaining.min(180.0), 1.0, 2.0, Easing::Out));
+                alpha_anim = Some((ev.time, ev.time + remaining.min(60.0), 0.0, 1.0, Easing::Linear));
+            }
+            FollowEventKind::Release => {}
+            FollowEventKind::Tick => {
+                if scale >= 2.0 {
+                    scale_anim = Some((ev.time, ev.time + 200.0, 2.2, 2.0, Easing::Linear));
+                }
+            }
+            FollowEventKind::Break => {
+                scale_anim = Some((ev.time, ev.time + 100.0, scale, 4.0, Easing::Linear));
+                alpha_anim = Some((ev.time, ev.time + 100.0, alpha, 0.0, Easing::Linear));
+            }
+            FollowEventKind::End => {
+                scale_anim = Some((ev.time, ev.time + 200.0, scale, 1.6, Easing::Out));
+                alpha_anim = Some((ev.time, ev.time + 200.0, alpha, 0.0, Easing::In));
+            }
+        }
+    }
+
+    let final_scale = match scale_anim {
+        Some((a, b, fr, to, e)) => value_at(t, a, b, fr, to, e),
+        None => scale,
+    };
+    let final_alpha = match alpha_anim {
+        Some((a, b, fr, to, e)) => value_at(t, a, b, fr, to, e),
+        None => alpha,
+    };
+    (final_scale, final_alpha)
 }
 
 struct SpinnerAnim {
@@ -415,12 +658,57 @@ struct TrailPart {
     rotation: f32,
 }
 
-/// One cursor ripple (`CursorRippleVisualiser`): born on a press edge,
-/// scales 0.1 → 1 and fades out over 700ms.
-struct CursorRipple {
-    pos: [f32; 2],
-    t0: f64,
-    cursor_scale: f32,
+/// Exact `OsuCursorContainer` + `OsuCursor` + `SkinnableCursor`/`LegacyCursor`
+/// scale at time `t`.
+///
+/// Both `SkinnableCursor.Expand()` (`ScaleTo(1f).ScaleTo(1.2f, 400, OutElasticHalf)`)
+/// and `LegacyCursor.Expand()` (`ScaleTo(1f).ScaleTo(1.3f, 100, Out)`) snap to
+/// `1.0` at the exact replay press time before expanding, making every `Expand`
+/// event a memoryless renewal point: the scale at `t` depends on at most the
+/// last event `<= t` (and, if that event is a `Contract`, the immediately
+/// preceding `Expand`).
+pub(crate) fn cursor_expand_at(
+    actions: &[crate::game::CursorActionEvent],
+    t: f64,
+    has_legacy_cursor: bool,
+    expand_enabled: bool,
+) -> f64 {
+    if !expand_enabled || actions.is_empty() {
+        return 1.0;
+    }
+    let idx = actions.partition_point(|e| e.time <= t);
+    if idx == 0 {
+        return 1.0;
+    }
+    let (pressed_scale, expand_dur, expand_ease, contract_dur, contract_ease) = if has_legacy_cursor {
+        (1.3, 100.0, Easing::Out, 100.0, Easing::Out)
+    } else {
+        (1.2, 400.0, Easing::OutElasticHalf, 400.0, Easing::OutQuad)
+    };
+    let last = actions[idx - 1];
+    match last.kind {
+        crate::game::CursorActionKind::Expand => {
+            value_at(t, last.time, last.time + expand_dur, 1.0, pressed_scale, expand_ease)
+        }
+        crate::game::CursorActionKind::Contract => {
+            let start_scale = if idx >= 2
+                && actions[idx - 2].kind == crate::game::CursorActionKind::Expand
+            {
+                let prev = actions[idx - 2];
+                value_at(
+                    last.time,
+                    prev.time,
+                    prev.time + expand_dur,
+                    1.0,
+                    pressed_scale,
+                    expand_ease,
+                )
+            } else {
+                1.0
+            };
+            value_at(t, last.time, last.time + contract_dur, start_scale, 1.0, contract_ease)
+        }
+    }
 }
 
 /// `SnakingSliderBody.UpdateProgress`. Snake-in covers `preempt/3` from
@@ -828,11 +1116,7 @@ pub struct SceneState {
     /// `OsuRulesetSetting.ShowCursorRipples`, default off.
     pub show_cursor_ripples: bool,
     cursor_expand: f64,
-    cursor_anim: Option<(f64, f64, f64, f64, Easing)>,
-    prev_left: bool,
-    prev_right: bool,
     trail: Vec<TrailPart>,
-    ripples: Vec<CursorRipple>,
     slider_anims: Vec<SliderAnim>,
     spinner_anims: Vec<SpinnerAnim>,
     pub hud: hud::HudState,
@@ -916,11 +1200,7 @@ impl SceneState {
             show_cursor_trail: true,
             show_cursor_ripples: false,
             cursor_expand: 1.0,
-            cursor_anim: None,
-            prev_left: false,
-            prev_right: false,
             trail: Vec::new(),
-            ripples: Vec::new(),
             slider_anims: (0..game.objects.len()).map(|_| SliderAnim::new()).collect(),
             spinner_anims: (0..game.objects.len()).map(|_| SpinnerAnim::new()).collect(),
             hud: hud::HudState::new(),
@@ -975,10 +1255,7 @@ impl SceneState {
             *anim = SpinnerAnim::new();
         }
         self.trail.clear();
-        self.ripples.clear();
-        self.cursor_anim = None;
-        self.prev_left = false;
-        self.prev_right = false;
+        self.cursor_expand = 1.0;
     }
 
     pub fn build_frame(
@@ -1027,52 +1304,18 @@ impl SceneState {
             self.legacy = Some(LegacyCache::new(assets.skin, &game.custom_colours));
         }
 
-        // Cursor expand animation (`OsuCursorContainer` + `SkinnableCursor`).
-        // `downCount` semantics: pressing the second key while the first is
-        // already held re-triggers `Expand()` (resetting from 1.0 -> 1.2 over
-        // 400ms OutElasticHalf on Argon) and spawns a ripple; `Contract()`
-        // fires only when all keys are released.
+        // Cursor expand animation (`OsuCursorContainer` + `OsuCursor` +
+        // `SkinnableCursor` / `LegacyCursor`), evaluated from the exact
+        // replay-frame press/release timeline (`game.cursor_actions`).
+        // Anchoring at exact replay timestamps matches lazer's
+        // `FrameStabilityContainer` sub-step dispatch (where `OnPressed`
+        // runs at `t_press` and catches up to `t_draw` before rendering),
+        // preserves sub-frame release+press pairs, and honours
+        // `CursorExpand: 0` even when a skin falls back to the Argon cursor.
         let cursor_screen = self.mapper.pf([snap.cursor.x, snap.cursor.y]);
-        let was_pressed = self.prev_left || self.prev_right;
-        let pressed = snap.left || snap.right;
-        let new_press = (snap.left && !self.prev_left) || (snap.right && !self.prev_right);
-        self.prev_left = snap.left;
-        self.prev_right = snap.right;
-
-        if self.show_cursor && self.show_cursor_ripples && new_press {
-            self.ripples.push(CursorRipple {
-                pos: cursor_screen,
-                t0: t,
-                cursor_scale: self.cursor_size,
-            });
-        }
         let has_legacy_cursor = self.legacy.as_ref().is_some_and(|l| l.cursor.is_some());
-        let expand_enabled = if has_legacy_cursor {
-            self.legacy.as_ref().map(|l| l.cursor_expand).unwrap_or(true)
-        } else {
-            true
-        };
-        if expand_enabled {
-            if new_press {
-                if has_legacy_cursor {
-                    // `LegacyCursor.Expand`: `ScaleTo(1f).ScaleTo(1.3f, 100, Out)`.
-                    self.cursor_anim = Some((t, t + 100.0, 1.0, 1.3, Easing::Out));
-                } else {
-                    // `SkinnableCursor.Expand`: `ScaleTo(1f).ScaleTo(1.2f, 400, OutElasticHalf)`.
-                    self.cursor_anim = Some((t, t + 400.0, 1.0, 1.2, Easing::OutElasticHalf));
-                }
-            } else if !pressed && was_pressed {
-                let (dur, easing) = if has_legacy_cursor {
-                    (100.0, Easing::Out)
-                } else {
-                    (400.0, Easing::OutQuad)
-                };
-                self.cursor_anim = Some((t, t + dur, self.cursor_expand, 1.0, easing));
-            }
-        }
-        if let Some((a, b, from, to, e)) = self.cursor_anim {
-            self.cursor_expand = value_at(t, a, b, from, to, e);
-        }
+        let expand_enabled = self.legacy.as_ref().map(|l| l.cursor_expand).unwrap_or(true);
+        self.cursor_expand = cursor_expand_at(&game.cursor_actions, t, has_legacy_cursor, expand_enabled);
 
         // Cursor trail. Off (`ShowCursorTrail`) drops accumulation so
         // turning it back on doesn't dump a stale streak.
@@ -1081,18 +1324,6 @@ impl SceneState {
         } else {
             self.trail.clear();
         }
-        self.ripples.retain(|r| t - r.t0 < 700.0);
-
-        // Tracking lookup for this frame.
-        let tracking: Vec<bool> = {
-            let mut v = vec![false; game.objects.len()];
-            for (i, tr) in &snap.sliders {
-                if let Some(x) = v.get_mut(*i) {
-                    *x = *tr;
-                }
-            }
-            v
-        };
 
         // Playfield only while it is still visible. After the fade-out the
         // results screen owns the frame; drawing this would put the cursor
@@ -1210,7 +1441,7 @@ impl SceneState {
             match game.objects[idx].kind {
                 ObjKind::Circle => self.draw_circle(assets, list, &game.objects[idx], t),
                 ObjKind::Slider => {
-                    self.draw_slider(assets, list, &game.objects[idx], tracking[idx], t, dt);
+                    self.draw_slider(assets, list, &game.objects[idx], t, dt);
                 }
                 ObjKind::Spinner => {}
             }
@@ -1260,10 +1491,10 @@ impl SceneState {
 
         if self.show_cursor {
             if self.show_cursor_trail {
-                self.draw_trail(list, assets);
+                self.draw_trail(list, assets, t);
             }
             if self.show_cursor_ripples {
-                self.draw_ripples(list, assets);
+                self.draw_ripples(game, list, assets, t);
             }
             draw_cursor(self.legacy.as_ref(), assets, list, cursor_screen, self.cursor_expand as f32, self.cursor_size, self.mapper.virt, t);
         }
@@ -1388,10 +1619,7 @@ impl SceneState {
         self.trail.retain(|p| (t - p.time).abs() < fade);
     }
 
-    fn draw_trail(&mut self, list: &mut DrawList, assets: &Assets) {
-        let expand = self.cursor_expand as f32;
-        let t = self.last_t;
-
+    fn draw_trail(&mut self, list: &mut DrawList, assets: &Assets, t: f64) {
         // Legacy trail (`LegacyCursorTrail`): sprite trail; disjoint skins
         // (no cursormiddle) drop one part every 60ms with a 150ms linear
         // fade, continuous skins interpolate along the movement with an
@@ -1444,7 +1672,9 @@ impl SceneState {
             let age = (t - p.time).clamp(0.0, TRAIL_DURATION) / TRAIL_DURATION;
             let alpha = (1.0 - age as f32).powf(TRAIL_FADE_EXPONENT) * TRAIL_ALPHA;
             if alpha > 0.004 {
-                let radius = ARGON_TRAIL_UNITS * 0.5 * self.mapper.pf * expand * self.cursor_size;
+                // `CursorTrail.cs`: each part stores its birth `NewPartScale`
+                // (`p.scale`) rather than resizing with the live cursor scale.
+                let radius = ARGON_TRAIL_UNITS * 0.5 * self.mapper.pf * p.scale * self.cursor_size;
                 list.glow(p.pos, radius, Colour::WHITE.opacity(alpha));
             }
         }
@@ -1454,36 +1684,45 @@ impl SceneState {
     /// fade 1�?. A skin `cursor-ripple` sprite replaces the 128-unit ring
     /// (`OsuLegacySkinTransformer`); the stable 50% scale / 20% opacity
     /// hack stays commented out upstream, so it is not applied here.
-    fn draw_ripples(&self, list: &mut DrawList, assets: &Assets) {
-        let t = self.last_t;
-        for r in &self.ripples {
-            let age = t - r.t0;
-            if age < 0.0 || age >= 700.0 {
-                continue;
-            }
-            let grow = value_at(t, r.t0, r.t0 + 700.0, 0.1, 1.0, Easing::Out) as f32;
-            let fade = value_at(t, r.t0, r.t0 + 700.0, 1.0, 0.0, Easing::Linear) as f32;
-            if fade <= 0.004 {
-                continue;
-            }
-            if let Some(tex) = self.legacy.as_ref().and_then(|l| l.cursor_ripple) {
-                let w = tex.display_width() * self.mapper.virt * r.cursor_scale * grow;
-                let h = tex.display_height() * self.mapper.virt * r.cursor_scale * grow;
-                list.image(
-                    assets.atlas,
-                    tex.region,
-                    r.pos,
-                    [w, h],
-                    0.0,
-                    Colour::WHITE.opacity(fade),
-                    Blend::Additive,
-                );
-            } else {
-                // RingPiece(3) inside a 128 box, alpha 0.1, additive.
-                let radius = 64.0 * r.cursor_scale * grow * self.mapper.pf;
-                let thickness = 3.0 * r.cursor_scale * grow * self.mapper.pf;
-                let col = Colour::WHITE.opacity(0.1 * fade);
-                list.ring(r.pos, radius, thickness, col, col, Blend::Additive);
+    fn draw_ripples(&self, game: &GameData, list: &mut DrawList, assets: &Assets, t: f64) {
+        // `CursorRippleVisualiser.OnPressed`: fires on every `OsuAction` press
+        // (`LeftButton`, `RightButton`, `Smoke`) at the exact replay timestamp.
+        for transitions in &game.key_transitions {
+            let end = transitions.partition_point(|e| e.time <= t);
+            let start = transitions[..end].partition_point(|e| e.time <= t - 700.0);
+            for ev in &transitions[start..end] {
+                if !ev.pressed {
+                    continue;
+                }
+                let age = t - ev.time;
+                if age < 0.0 || age >= 700.0 {
+                    continue;
+                }
+                let grow = value_at(t, ev.time, ev.time + 700.0, 0.1, 1.0, Easing::Out) as f32;
+                let fade = value_at(t, ev.time, ev.time + 700.0, 1.0, 0.0, Easing::Linear) as f32;
+                if fade <= 0.004 {
+                    continue;
+                }
+                let pos = self.mapper.pf(ev.position);
+                if let Some(tex) = self.legacy.as_ref().and_then(|l| l.cursor_ripple) {
+                    let w = tex.display_width() * self.mapper.virt * self.cursor_size * grow;
+                    let h = tex.display_height() * self.mapper.virt * self.cursor_size * grow;
+                    list.image(
+                        assets.atlas,
+                        tex.region,
+                        pos,
+                        [w, h],
+                        0.0,
+                        Colour::WHITE.opacity(fade),
+                        Blend::Additive,
+                    );
+                } else {
+                    // RingPiece(3) inside a 128 box, alpha 0.1, additive.
+                    let radius = 64.0 * self.cursor_size * grow * self.mapper.pf;
+                    let thickness = 3.0 * self.cursor_size * grow * self.mapper.pf;
+                    let col = Colour::WHITE.opacity(0.1 * fade);
+                    list.ring(pos, radius, thickness, col, col, Blend::Additive);
+                }
             }
         }
     }
@@ -1578,7 +1817,6 @@ impl SceneState {
         assets: &Assets,
         list: &mut DrawList,
         obj: &ObjView,
-        tracking: bool,
         t: f64,
         dt: f64,
     ) {
@@ -1617,138 +1855,15 @@ impl SceneState {
         let body_dx = slider_body_shake_dx(obj, t);
         let head_dx = shake_dx(obj, t);
 
-        // --- Follow circle animation state ---------------------------------
-        let anim = &mut self.slider_anims[obj.index];
-
-        // Tick & repeat pulse (`FollowCircle.OnSliderTick` fires on both
-        // `DrawableSliderTick` and `DrawableSliderRepeat`).
-        for n in &obj.nested {
-            if matches!(n.kind, NestedKind::Tick | NestedKind::Repeat) {
-                if let Some((jt, r)) = n.judged {
-                    if hit_result_ext::is_hit(r) && self.last_t < jt && jt <= t {
-                        if anim.follow_scale >= FOLLOW_AREA as f64 * 0.98 {
-                            anim.tick_pulse =
-                                Some((t, anim.follow_scale, FOLLOW_AREA as f64 * 1.08, Easing::OutQuint));
-                        }
-                        // `LegacyFollowCircle.OnSliderTick`: at full
-                        // extension (>= 2x) pulse 2.2 -> 2 over 200ms.
-                        if self.legacy.is_some() && anim.fc_scale >= 2.0 {
-                            anim.fc_scale_anim = Some((t, t + 200.0, 2.2, 2.0, Easing::Linear));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Tracking transitions.
-        let slider_ended = t >= obj.end_time || (body_judged && body_hit && t >= bt);
-        if tracking && !anim.was_tracking {
-            // OnSliderPress. `FollowCircle.load` schedules the press at
-            // `max(Time.Current, StartTime)`: an early head hit pops the
-            // circle exactly at the slider start, not at the press frame.
-            let press_t = t.max(obj.start_time);
-            if anim.follow_alpha.abs() < 1e-3 {
-                anim.follow_scale = 1.0;
-            }
-            anim.follow_anim = Some((press_t, press_t + 300.0, anim.follow_scale, FOLLOW_AREA as f64, Easing::OutQuint));
-            anim.follow_alpha_anim = Some((press_t, press_t + 300.0, anim.follow_alpha, 1.0, Easing::OutQuint));
-        } else if !tracking && anim.was_tracking {
-            if slider_ended {
-                // OnSliderEnd.
-                anim.follow_anim = Some((t, t + 300.0, anim.follow_scale, 1.0, Easing::OutQuint));
-                anim.follow_alpha_anim = Some((t, t + 150.0, anim.follow_alpha, 0.0, Easing::OutQuint));
-            } else {
-                // OnSliderRelease.
-                anim.follow_anim =
-                    Some((t, t + 150.0, anim.follow_scale, FOLLOW_AREA as f64 * 1.2, Easing::OutQuint));
-                anim.follow_alpha_anim = Some((t, t + 150.0, anim.follow_alpha, 0.0, Easing::OutQuint));
-            }
-        }
-
-        // Legacy follow circle state (`LegacyFollowCircle`): press pops
-        // to 2x over min(180, remaining) Out with the alpha ramping over
-        // min(60, remaining); a mid-slider break (missed tick/repeat or
-        // missed tail/body) flashes to 4x and dies over 100ms; the natural
-        // end settles at 1.6x Out / 200ms In.
+        // --- Follow circle animation state (stateless O(log M), zero alloc) --
         let has_legacy_fc = self.legacy.as_ref().is_some_and(|l| l.followcircle.is_some());
-        if has_legacy_fc {
-            let remaining = (obj.end_time - t).max(0.0);
-            if tracking && !anim.was_tracking {
-                let press_t = t.max(obj.start_time);
-                anim.fc_scale = 1.0;
-                anim.fc_alpha = 0.0;
-                anim.fc_tail_done = false;
-                anim.fc_scale_anim = Some((press_t, press_t + remaining.min(180.0), 1.0, 2.0, Easing::Out));
-                anim.fc_alpha_anim = Some((press_t, press_t + remaining.min(60.0), 0.0, 1.0, Easing::Linear));
-            }
-            // Mid-slider break on missed tick / repeat (`FollowCircle.OnSliderBreak`:
-            // 4x scale / 100ms fade out).
-            let missed_nested = obj
-                .nested
-                .iter()
-                .filter(|n| {
-                    matches!(n.kind, NestedKind::Tick | NestedKind::Repeat)
-                        && matches!(n.judged, Some((jt, r)) if jt <= t && !hit_result_ext::is_hit(r))
-                })
-                .count();
-            if missed_nested > anim.fc_missed_nested {
-                anim.fc_missed_nested = missed_nested;
-                anim.fc_scale_anim = Some((t, t + 100.0, anim.fc_scale, 4.0, Easing::Linear));
-                anim.fc_alpha_anim = Some((t, t + 100.0, anim.fc_alpha, 0.0, Easing::Linear));
-            } else if missed_nested < anim.fc_missed_nested {
-                anim.fc_missed_nested = missed_nested;
-            }
-            if slider_ended && !anim.fc_tail_done {
-                anim.fc_tail_done = true;
-                let tail_miss = obj
-                    .nested
-                    .iter()
-                    .find(|n| n.kind == NestedKind::Tail)
-                    .and_then(|n| n.judged)
-                    .map(|(_, r)| !hit_result_ext::is_hit(r))
-                    .unwrap_or_else(|| matches!(obj.body_judged, Some((_, r)) if !hit_result_ext::is_hit(r)));
-                if tail_miss {
-                    anim.fc_scale_anim = Some((t, t + 100.0, anim.fc_scale, 4.0, Easing::Linear));
-                    anim.fc_alpha_anim = Some((t, t + 100.0, anim.fc_alpha, 0.0, Easing::Linear));
-                } else {
-                    anim.fc_scale_anim = Some((t, t + 200.0, anim.fc_scale, 1.6, Easing::Out));
-                    anim.fc_alpha_anim = Some((t, t + 200.0, anim.fc_alpha, 0.0, Easing::In));
-                }
-            }
-            if let Some((a, b, from, to, e)) = anim.fc_scale_anim {
-                anim.fc_scale = value_at(t, a, b, from, to, e);
-            }
-            if let Some((a, b, from, to, e)) = anim.fc_alpha_anim {
-                anim.fc_alpha = value_at(t, a, b, from, to, e);
-            }
-        }
-        anim.was_tracking = tracking;
-
-        if let Some((a, b, from, to, e)) = anim.follow_anim {
-            anim.follow_scale = value_at(t, a, b, from, to, e);
-        }
-        if let Some((a, b, from, to, e)) = anim.follow_alpha_anim {
-            anim.follow_alpha = value_at(t, a, b, from, to, e);
-        }
-        // Tick pulse overrides briefly (40ms up then 200ms back).
-        if let Some((start, from, to, e)) = anim.tick_pulse {
-            if t < start + 40.0 {
-                anim.follow_scale = value_at(t, start, start + 40.0, from, to, e);
-            } else if t < start + 240.0 {
-                anim.follow_scale =
-                    value_at(t, start + 40.0, start + 240.0, to, FOLLOW_AREA as f64, Easing::OutQuint);
-            } else {
-                anim.tick_pulse = None;
-                anim.follow_scale = FOLLOW_AREA as f64;
-            }
-        }
-
-        let follow_scale_now = anim.follow_scale;
-        let follow_alpha_now = anim.follow_alpha;
-        let fc_scale_now = anim.fc_scale;
-        let fc_alpha_now = anim.fc_alpha;
-        let anim = &self.slider_anims[obj.index];
-        let _ = anim;
+        let (follow_scale_now, follow_alpha_now, fc_scale_now, fc_alpha_now) = if has_legacy_fc {
+            let (s, a) = legacy_follow_circle_at(obj, t);
+            (1.0, 0.0, s, a)
+        } else {
+            let (s, a) = argon_follow_circle_at(obj, t);
+            (s, a, 1.0, 0.0)
+        };
 
         // --- Snaking range ---------------------------------------------------
         // `Slider.ProgressAt` = the ball's PATH progress (mirrored on odd
@@ -3719,6 +3834,7 @@ mod tests {
             head_judged: None,
             body_judged: None,
             shake_times: Vec::new(),
+            follow_events: Vec::new(),
         }
     }
 
@@ -3822,6 +3938,228 @@ mod tests {
         let (pos, rot) = repeat_anchor(&obj, 1.0, 1.0, true, false);
         assert!((pos[0] - 200.0).abs() < 0.6 && (pos[1] - 200.0).abs() < 0.6, "pos {:?}", pos);
         assert!(rot == 0.0, "rot {}", rot);
+    }
+
+    /// `OsuCursorContainer` + `SkinnableCursor` / `LegacyCursor` expand timing:
+    /// exact replay timestamps (matching `FrameStabilityContainer` sub-step
+    /// dispatch), `downCount` overlap semantics, `CursorExpand: 0` on both
+    /// legacy and Argon fallback cursors, and stateless determinism under
+    /// repeated or backward timestamps.
+    #[test]
+    fn cursor_expand_matches_lazer_exact_timestamps() {
+        use osu_replay_judge::replay::ReplayFrame;
+
+        let frames = vec![
+            ReplayFrame { time: 33900.0, position: (160.0, 136.0), left: false, right: true, smoke: false },
+            // Second key pressed at 33986ms while right is still held (downCount 1 -> 2).
+            ReplayFrame { time: 33986.0, position: (162.9, 136.3), left: true, right: true, smoke: false },
+            // Right released while left is still held (downCount 2 -> 1: MUST NOT contract).
+            ReplayFrame { time: 34189.0, position: (252.0, 84.7), left: true, right: false, smoke: false },
+            // Left released (downCount 1 -> 0: Contract starts from exact scale at 34219).
+            ReplayFrame { time: 34219.0, position: (267.0, 66.0), left: false, right: false, smoke: false },
+        ];
+        let actions = crate::game::build_cursor_actions(&frames);
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0].kind, crate::game::CursorActionKind::Expand);
+        assert_eq!(actions[0].time, 33900.0);
+        assert_eq!(actions[1].kind, crate::game::CursorActionKind::Expand);
+        assert_eq!(actions[1].time, 33986.0);
+        assert_eq!(actions[2].kind, crate::game::CursorActionKind::Contract);
+        assert_eq!(actions[2].time, 34219.0);
+
+        // At 60fps draw time 34000.0 (14ms after the 33986.0 press), Argon
+        // expand has already progressed to ~1.054 rather than collapsing to 1.000.
+        let expected_34000 = value_at(34000.0, 33986.0, 34386.0, 1.0, 1.2, Easing::OutElasticHalf);
+        let got_34000 = cursor_expand_at(&actions, 34000.0, false, true);
+        assert!((got_34000 - expected_34000).abs() < 1e-12);
+        assert!(got_34000 > 1.05 && got_34000 < 1.06, "got {got_34000}");
+
+        // Releasing right at 34189 while left is held does not contract.
+        let expected_34200 = value_at(34200.0, 33986.0, 34386.0, 1.0, 1.2, Easing::OutElasticHalf);
+        assert!((cursor_expand_at(&actions, 34200.0, false, true) - expected_34200).abs() < 1e-12);
+
+        // After releasing left at 34219, contract eases from exact scale at 34219 -> 1.0 over 400ms OutQuad.
+        let scale_at_rel = value_at(34219.0, 33986.0, 34386.0, 1.0, 1.2, Easing::OutElasticHalf);
+        let expected_34319 = value_at(34319.0, 34219.0, 34619.0, scale_at_rel, 1.0, Easing::OutQuad);
+        assert!((cursor_expand_at(&actions, 34319.0, false, true) - expected_34319).abs() < 1e-12);
+
+        // Legacy cursor: 1.0 -> 1.3 over 100ms Out, Contract over 100ms Out.
+        let expected_leg = value_at(34000.0, 33986.0, 34086.0, 1.0, 1.3, Easing::Out);
+        assert!((cursor_expand_at(&actions, 34000.0, true, true) - expected_leg).abs() < 1e-12);
+
+        // `CursorExpand: 0` disables expand for BOTH legacy and Argon fallback cursors.
+        assert_eq!(cursor_expand_at(&actions, 34000.0, true, false), 1.0);
+        assert_eq!(cursor_expand_at(&actions, 34000.0, false, false), 1.0);
+
+        // Repeated / backward timestamps evaluate identically (no double-trigger).
+        assert_eq!(cursor_expand_at(&actions, 34000.0, false, true), got_34000);
+        assert_eq!(cursor_expand_at(&actions, 33800.0, false, true), 1.0);
+        assert_eq!(cursor_expand_at(&actions, 34000.0, false, true), got_34000);
+    }
+
+    /// Sub-frame release+repress and same-frame `Left -> Right` alternation
+    /// (as emitted by `OsuAutoGenerator` on fast patterns) are both preserved
+    /// in exact `RulesetInputManager` release-before-press order.
+    #[test]
+    fn cursor_actions_preserve_subframe_repress_and_same_frame_alt() {
+        use osu_replay_judge::replay::ReplayFrame;
+
+        let frames = vec![
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            // Sub-frame release + repress of Left within 8ms (< 16.67ms 60fps frame).
+            ReplayFrame { time: 1004.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1008.0, position: (120.0, 100.0), left: true, right: false, smoke: false },
+            // Same-frame release Left + press Right: Expand supersedes Contract.
+            ReplayFrame { time: 1050.0, position: (140.0, 100.0), left: false, right: true, smoke: false },
+            // Both released at 1200.
+            ReplayFrame { time: 1200.0, position: (160.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let actions = crate::game::build_cursor_actions(&frames);
+        let summary: Vec<(f64, crate::game::CursorActionKind)> =
+            actions.iter().map(|e| (e.time, e.kind)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (1000.0, crate::game::CursorActionKind::Expand),
+                (1004.0, crate::game::CursorActionKind::Contract),
+                (1008.0, crate::game::CursorActionKind::Expand),
+                (1050.0, crate::game::CursorActionKind::Expand),
+                (1200.0, crate::game::CursorActionKind::Contract),
+            ]
+        );
+    }
+
+    /// Argon trail parts must keep their birth `p.scale` instead of resizing
+    /// with live `cursor_expand`, and `draw_ripples` must render on the exact
+    /// press frame `t == ev.time` (not skipped for 1 frame by stale `last_t`).
+    #[test]
+    fn argon_trail_keeps_birth_scale_and_ripples_render_on_press_frame() {
+        let map = "osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate: 5
+CircleSize: 4
+OverallDifficulty: 8
+ApproachRate: 9
+SliderMultiplier: 1.4
+SliderTickRate: 1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+";
+        let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+
+        let mut scene = SceneState::new(&game, 1280, 720);
+        // Push an older Argon trail part born while expanded (scale 1.2), then
+        // shrink live `cursor_expand` to 1.0 and verify the glow quad still
+        // reflects the birth scale 1.2 (not 1.0).
+        scene.trail.push(TrailPart {
+            pos: [640.0, 360.0],
+            time: 990.0,
+            scale: 1.2,
+            rotation: 0.0,
+        });
+        scene.cursor_expand = 1.0;
+        let mut list = DrawList::new();
+        scene.draw_trail(&mut list, &assets, 1000.0);
+        assert_eq!(list.vertices.len(), 4, "expected 1 Argon trail glow quad");
+        let half_w = (list.vertices[1].pos[0] - list.vertices[0].pos[0]) * 0.5;
+        let expected_r = ARGON_TRAIL_UNITS * 0.5 * scene.mapper.pf * 1.2 * scene.cursor_size;
+        assert!(
+            (half_w - expected_r).abs() < 0.01,
+            "Argon trail radius {half_w} should match birth scale radius {expected_r} (not live cursor_expand 1.0)"
+        );
+
+        // `draw_ripples` at exact press timestamp `t == 1000.0` (while
+        // `scene.last_t` is still NEG_INFINITY) must emit the ripple ring
+        // immediately on that frame.
+        let mut rlist = DrawList::new();
+        scene.draw_ripples(&game, &mut rlist, &assets, 1000.0);
+        assert_eq!(rlist.vertices.len(), 4, "ripple must render on exact press frame t == 1000.0");
+    }
+
+    /// Stateless `FollowCircle` evaluators (`ArgonFollowCircle` &
+    /// `LegacyFollowCircle`): exact press/release/tick/break/end transitions
+    /// plus `O(log M)` bounded evaluation on a 5,000-tick Aspire-style slider.
+    #[test]
+    fn follow_circle_exact_and_bounded_on_dense_aspire_slider() {
+        use crate::game::{FollowEvent, FollowEventKind};
+
+        let mut obj = test_slider(1);
+        obj.start_time = 1000.0;
+        obj.end_time = 2000.0;
+        obj.follow_events = vec![
+            FollowEvent { time: 1000.0, kind: FollowEventKind::Press },
+            FollowEvent { time: 1400.0, kind: FollowEventKind::Tick },
+            FollowEvent { time: 1700.0, kind: FollowEventKind::Release },
+            FollowEvent { time: 1800.0, kind: FollowEventKind::Break },
+            FollowEvent { time: 2000.0, kind: FollowEventKind::End },
+        ];
+
+        // Before press: idle (1.0, 0.0).
+        assert_eq!(argon_follow_circle_at(&obj, 999.0), (1.0, 0.0));
+        assert_eq!(legacy_follow_circle_at(&obj, 999.0), (1.0, 0.0));
+
+        // 150ms into Press: Argon eases 1 -> FOLLOW_AREA over 300ms OutQuint.
+        let (as_150, aa_150) = argon_follow_circle_at(&obj, 1150.0);
+        assert!((as_150 - value_at(1150.0, 1000.0, 1300.0, 1.0, FOLLOW_AREA as f64, Easing::OutQuint)).abs() < 1e-12);
+        assert!((aa_150 - value_at(1150.0, 1000.0, 1300.0, 0.0, 1.0, Easing::OutQuint)).abs() < 1e-12);
+
+        // At 1440ms (40ms after Tick at 1400): Argon peaks at FOLLOW_AREA * 1.08.
+        let (as_tick, aa_tick) = argon_follow_circle_at(&obj, 1440.0);
+        assert!((as_tick - FOLLOW_AREA as f64 * 1.08).abs() < 1e-9);
+        assert!((aa_tick - 1.0).abs() < 1e-9);
+
+        // Legacy: Tick at 1400 snaps 2.2 -> 2.0 over 200ms Linear; Release at 1700 is a no-op;
+        // Break at 1800 flashes 2.0 -> 4.0 and fades 1.0 -> 0.0 over 100ms Linear.
+        let (ls_1450, la_1450) = legacy_follow_circle_at(&obj, 1450.0);
+        assert!((ls_1450 - 2.15).abs() < 1e-9);
+        assert!((la_1450 - 1.0).abs() < 1e-9);
+        let (ls_1750, la_1750) = legacy_follow_circle_at(&obj, 1750.0);
+        assert!((ls_1750 - 2.0).abs() < 1e-9, "LegacyFollowCircle.OnSliderRelease is a no-op");
+        assert!((la_1750 - 1.0).abs() < 1e-9);
+        let (ls_1850, la_1850) = legacy_follow_circle_at(&obj, 1850.0);
+        assert!((ls_1850 - 3.0).abs() < 1e-9);
+        assert!((la_1850 - 0.5).abs() < 1e-9);
+
+        // Dense Aspire stress check: 5,000 ticks spaced 10ms apart.
+        let mut aspire = test_slider(1);
+        aspire.start_time = 0.0;
+        aspire.end_time = 60_000.0;
+        aspire.follow_events.push(FollowEvent { time: 0.0, kind: FollowEventKind::Press });
+        for k in 1..=5000 {
+            aspire.follow_events.push(FollowEvent { time: k as f64 * 10.0, kind: FollowEventKind::Tick });
+        }
+        let t0 = std::time::Instant::now();
+        for f in 0..1000 {
+            let t = 5000.0 + f as f64 * 16.666;
+            let (s, a) = argon_follow_circle_at(&aspire, t);
+            assert!(s >= FOLLOW_AREA as f64 * 0.99 && (a - 1.0).abs() < 1e-6);
+            let (ls, la) = legacy_follow_circle_at(&aspire, t);
+            assert!(ls >= 2.0 && ls <= 2.21 && (la - 1.0).abs() < 1e-6);
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "1000 frames on 5000-tick slider took {:?}",
+            t0.elapsed()
+        );
     }
 }
 
