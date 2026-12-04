@@ -35,3 +35,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "osu_replay_render"
 path = "src/main.rs"
+
+[dev-dependencies]
+# 独立预览窗口原型(Wayland/X11/Windows 原生 surface 直通,examples/player_window.rs)
+winit = "0.30"

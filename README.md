@@ -20,7 +20,7 @@ osu_replay_render <beatmap.osu> [replay.osr] [options]
 | --- | --- |
 | `--autoplay` | **Autoplay mod**：不输入 .osr,由谱面直接生成回放（本地移植 lazer `OsuAutoGenerator`）。判定引擎照常判定生成帧（SS/满血/UR 0）;只负责生成回放,不对 HUD 做任何处理（玩家名显示 lazer 的 autoplay 署名 `osu!`） |
 | `--hd <auto\|on\|off>` | Hidden 视觉覆盖：**on** 强制开启（物件提前淡出、缩圈隐藏，首个物件保留），**off** 即使回放自带 HD 也以全可见渲染，缺省 **auto** 跟随回放自身 mods。纯视觉覆盖——判定/分数仍按回放真实 mods 计算（HD 本就不影响判定）。裸 `--hd` 等价 `on`；config 键 `"hd"` 接受 `"auto"/"on"/"off"` |
-| `--out <file.mp4>` | 管道输出到 ffmpeg 编码为 mp4。默认 `auto`→NVENC H.264 p4/CQ22（无 NVENC 时 x264 veryfast/CRF18）；GPU NV12 直喂，编码慢时由有界队列自然背压 |
+| `--out <file.mp4>` | 管道输出到 ffmpeg 编码为 mp4。默认 `auto`→HEVC NVENC p1/CQ30（无 HEVC 时 H.264 NVENC p1/CQ26，无 NVENC 时 x264 superfast/CRF22）；GPU NV12 直喂，编码慢时由有界队列自然背压 |
 | `--png-dir <dir>` | 输出 PNG 帧序列到目录 |
 | `--size <WxH>` | 输出分辨率，默认 1920x1080 |
 | `--fps <n>` | 输出帧率 1..480，默认 60（与游戏帧一一对应；其他帧率对光标做插值采样） |
@@ -29,11 +29,11 @@ osu_replay_render <beatmap.osu> [replay.osr] [options]
 | `--skin <argon\|argon-pro\|dir>` | 皮肤变体,默认 `argon-pro`(无 GREAT/PERFECT 判定文字、滑条身体透明度 0.92);传**皮肤目录**(解包的 .osk / 游戏 `Skins/<name>`)即启用该皮肤:玩法元素之外,**HUD 的分数/准确率/连击计数器、HP 血条(scorebar-\*,新旧两种样式)与按键计数(inputoverlay-\*)**也换用皮肤自己的贴图(lazer `LegacyScoreCounter`/`LegacyAccuracyCounter`/`LegacyDefaultComboCounter`/`LegacyHealthDisplay`/`LegacyKeyCounterDisplay` 的移植;皮肤缺哪块就回退哪块的 argon 实现,UR 条始终用本渲染器的实现) |
 | `--argon-hud` | 有皮肤目录时仍强制 Argon HUD(默认皮肤提供哪块 HUD 元素就用哪块) |
 | `--skin-colours` | **强制用皮肤 combo 色**覆盖谱面 `[Colours]`（stable 行为，= lazer 关闭「Beatmap skins」设定）。默认相反：谱面自带 `[Colours]` 时优先谱面色（lazer 默认行为，`LegacyBeatmapSkin` 先应答查找），皮肤 combo 色仅在谱面未配色时生效 |
-| `--encoder <auto\|x264\|x265\|nvenc\|hevc-nvenc>` | 视频编码器。默认 `auto`：探测 NVENC 可用则用 **h264_nvenc p4 + CQ22 + NV12**，否则 **libx264 veryfast + CRF18**。`hevc-nvenc` 是 HEVC 硬件编码（同档更快、文件更小，但需播放器支持 HEVC）。所有路径都优先 GPU NV12 直喂，省掉 CPU swscale |
-| `--preset <name>` | 编码速度档：x264/x265 用 `medium/veryfast/superfast/...`，NVENC 用 `p1..p7`。默认 x264 `veryfast`、x265 `fast`、NVENC `p4` |
-| `--tune <name>` | x264 tune（`animation/film/...`）或 NVENC `hq/ll/ull`；NVENC 默认 `hq` |
-| `--crf <n>` | x264/x265 质量，默认 **18**（越大越快、体积越小） |
-| `--cq <n>` | NVENC 质量，默认 **22**（与 x264 的 CRF 不等价；越大越快、体积越小） |
+| `--encoder <auto\|x264\|x265\|nvenc\|hevc-nvenc>` | 视频编码器。默认 `auto`：**hevc_nvenc p1 + CQ30 + NV12** → 不可用时 **h264_nvenc p1 + CQ26** → 再无 NVENC 用 **libx264 superfast + CRF22**（均为实测性价比档）。`hevc-nvenc` 是 HEVC 硬件编码（同档更快、文件更小，但需播放器/剪辑软件支持 HEVC）。所有路径都优先 GPU NV12 直喂，省掉 CPU swscale |
+| `--preset <name>` | 编码速度档：x264/x265 用 `ultrafast/.../placebo`，NVENC 用 `p1..p7`（p1 最快、p7 最清晰）。默认 NVENC `p1`、x264 `superfast`、x265 `fast` |
+| `--tune <name>` | x264 tune（`animation/film/...`）或 NVENC `hq/ll/ull`；NVENC 默认 `ull`（低延迟、最快） |
+| `--crf <n>` | x264/x265 质量，默认 **22**（越大体积越小） |
+| `--cq <n>` | NVENC 质量，默认 **30（HEVC）/ 26（H.264）**（与 x264 的 CRF 不等价；越大体积越小，速度基本不变） |
 | `--rc <vbr\|constqp\|cbr>` | NVENC 码率控制，默认 `vbr`；`cbr` 的码率需经 `--ffmpeg-extra -b:v ...` 传入 |
 | `--qp <n>` | `--rc constqp` 时的固定 QP |
 | `--gop <n>` | 关键帧间隔（默认交给编码器） |
@@ -71,8 +71,8 @@ osu_replay_render map.osu --autoplay --audio --out preview.mp4   # 谱面预览�
 改完结算屏后跑 `scripts/check-stable-results.sh`：用固定回放把 argon 和几套 legacy 皮肤各渲一张 stable 结算 PNG 到 `testset/results-check/`（该目录在 gitignore 里）。
 
 帧时间轴与游戏内一致：60fps 时逐帧对应 lazer 的 FrameStability 游戏帧；
-DT/HT 等 rate mod 的回放按真实游戏速度输出。渲染速度取决于编码器档位（1080p NVENC p4/CQ22 约 180–200fps，x264
-veryfast/CRF18 约 170–180fps；瓶颈在编码器，渲染+回读约 1ms/帧）。详见「渲染流水线」。
+DT/HT 等 rate mod 的回放按真实游戏速度输出。渲染速度取决于编码器档位（本机 1080p：默认 hevc-nvenc p1/CQ30 约 707fps，
+H.264 p4/CQ22 约 376fps，x264 superfast/CRF22 约 443fps；瓶颈在编码器，渲染+回读约 1.2ms/帧）。详见「渲染流水线」与「编码默认值怎么选」。
 
 ## 作为库使用（实时预览）
 
@@ -341,26 +341,27 @@ GPU NV12，1080p 数据通路从 ~4.45 ms/帧降到 ~1.13 ms/帧（−75%）**�
 
 ### 编码默认值怎么选
 
-同内容 300 帧的 VMAF/体积（x264 CRF18 与 NVENC CQ18 不可直接比质量）：
+`auto`（默认）按 **HEVC NVENC → H.264 NVENC → x264** 探测，参数取实测性价比最高的组合。
+以下为本机 1080p / ReI（251 s）全流程实测（RTX 3050 Ti Laptop + i5-12500H）：
 
-| 设置 | 速度（1080p） | 体积 | VMAF |
-|---|---|---|---|
-| x264 medium CRF18 | ~10 ms/帧 | 2.6 MB | 97.81 |
-| x264 veryfast CRF18 | ~4.8 ms/帧 | 2.5 MB | 97.53 |
-| NVENC p5 CQ18 | ~5.8 ms/帧 | 7.3 MB | 98.71 |
-| NVENC p4 CQ20 | ~4.5 ms/帧 | 6 MB | 98.72 |
-| **NVENC p4 CQ22（默认）** | ~4.8 ms/帧 | 5 MB | 98.64 |
-| NVENC p3 CQ22 | ~3.9 ms/帧 | 6 MB | 98.66 |
-| HEVC NVENC p1 CQ18 | ~2.3 ms/帧 | 8.6 MB | 98.99 |
+| 设置 | 速度 | 251 s 体积 | 说明 |
+|---|---:|---:|---|
+| **hevc-nvenc p1 CQ30（默认 auto）** | ~707 fps（21 s） | 161 MB | 最快且最小；SSIM 0.991 |
+| hevc-nvenc p1 CQ22 | ~703 fps（21 s） | 384 MB | 画质接近无损（SSIM 0.996） |
+| nvenc p1 CQ26 | ~656 fps（23 s） | 247 MB | 仅 H.264 时的性价比档 |
+| nvenc p4 CQ22 | ~376 fps（40 s） | 279 MB | 兼容性最好（旧默认） |
+| hevc-nvenc p4 CQ22 | ~362 fps（42 s） | 245 MB | 同速、体积略小 |
+| **x264 superfast CRF22（默认 CPU）** | ~443 fps（34 s） | 201 MB | 无 NVENC 时；比 veryfast/18 快 33% |
+| x264 veryfast CRF18 | ~334 fps（45 s） | 135 MB | 体积最小 |
 
-- **默认 `auto` → NVENC p4 + CQ22**：速度、体积、画质最平衡；有 NVENC 时
-  不占 CPU，适合边渲染边做别的。
-- **体积优先** → `--encoder x264 --preset veryfast --crf 18`：本机 1080p
-  几乎同速，文件约为 NVENC 的一半；4K 会慢约 30%。
-- **极限速度** → `--encoder hevc-nvenc --preset p4 --cq 22`（需 HEVC 兼容）
-  或 `--encoder nvenc --preset p3 --cq 22`。
-- **分段并行**：多进程各跑一段 + 关键帧对齐 concat，NVENC 2–4 会话实测
-  可再多约 30–40%；x264 已吃满 CPU，无收益。
+- **默认 `auto`**：HEVC NVENC p1/CQ30（约 707 fps、161 MB）；HEVC 不可用用
+  H.264 NVENC p1/CQ26；无 NVENC 用 x264 superfast/CRF22。`--encoder nvenc`
+  可强制 H.264（兼容性最好）。
+- **CQ/CRF 每 +6 约减半码率**：数值越大体积越小、画质越低。CQ30/CRF22
+  是体积-画质甜点；要更高画质用 CQ22/CRF18。
+- **速度主要由 preset 决定**：NVENC p4→p1 约 +80%；x264 veryfast→superfast 约 +33%。
+- **分段并行**：单 NVENC 引擎下收益很小（p1 双进程约 +6%，p4 无收益）；
+  x264 已吃满 CPU，无收益。
 
 ### NV12 覆盖与结果验证
 
