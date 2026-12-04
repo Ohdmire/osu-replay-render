@@ -41,6 +41,28 @@ pub struct NestedView {
     pub judged: Option<(f64, HitResult)>,
 }
 
+/// Pre-sorted `FollowCircle` animation event for one slider
+/// (`FollowCircle.cs`: `Tracking` transitions + `ApplyCustomUpdateState`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FollowEventKind {
+    /// `OnSliderPress()` at `max(t_track, slider.StartTime)`.
+    Press,
+    /// `OnSliderRelease()` at `max(t_track, slider.StartTime)`.
+    Release,
+    /// `OnSliderTick()` at nested tick/repeat hit `HitStateUpdateTime`.
+    Tick,
+    /// `OnSliderBreak()` at nested tick/repeat/tail miss `HitStateUpdateTime`.
+    Break,
+    /// `OnSliderEnd()` at `DrawableSlider.HitStateUpdateTime` on tail hit.
+    End,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FollowEvent {
+    pub time: f64,
+    pub kind: FollowEventKind,
+}
+
 #[derive(Clone)]
 pub struct ObjView {
     pub index: usize,
@@ -94,6 +116,10 @@ pub struct ObjView {
     /// Press times at which the note lock rejected a click on this object
     /// (`ClickAction.Shake`). Sorted; drives [`crate::shake`].
     pub shake_times: Vec<f64>,
+    /// Pre-sorted `FollowCircle` events (`Tracking` press/release + nested
+    /// tick/repeat/tail hits & misses), built once at load for O(log M)
+    /// zero-allocation per-frame evaluation.
+    pub follow_events: Vec<FollowEvent>,
 }
 
 impl ObjView {
@@ -586,6 +612,34 @@ impl MapMeta {
     }
 }
 
+/// Exact per-key press/release transition from raw replay frames
+/// (`KeyCounterActionTrigger<OsuAction>` + `CursorRippleVisualiser`).
+/// For each action (`0 = Left/Z`, `1 = Right/X`, `2 = Smoke/C`), entries are
+/// time-sorted and strictly alternate `pressed = true, false, true, ...`.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyTransition {
+    pub time: f64,
+    pub pressed: bool,
+    /// Replay cursor position in osu! playfield coordinates (for `CursorRipple`).
+    pub position: [f32; 2],
+}
+
+/// Exact replay-frame cursor press/release transition (`OsuCursorContainer`
+/// `downCount`), in gameplay-clock ms (`LeftButton` / `RightButton` only).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CursorActionKind {
+    /// Rising edge of `LeftButton` and/or `RightButton` (`ActiveCursor.Expand()`).
+    Expand,
+    /// Release that drops `downCount` to 0 (`ActiveCursor.Contract()`).
+    Contract,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CursorActionEvent {
+    pub time: f64,
+    pub kind: CursorActionKind,
+}
+
 pub struct GameData {
     pub score_events: Vec<ScoreEvent>,
     /// Timed hits for the unstable-rate bar (UR-relevant events only).
@@ -632,8 +686,15 @@ pub struct GameData {
     /// Spins past the tick limit (lazer `maxBonusSample`: sound, no
     /// score): (object index, time).
     pub spinner_max_ticks: Vec<(usize, f64)>,
-    /// Key-tap count timeline for the key overlay (rising edges only).
+    /// Key-tap count timeline for the key overlay (exact replay rising edges).
     pub key_events: Vec<KeyCountEvent>,
+    /// Exact per-key press/release transition timeline `[Left/Z, Right/X, Smoke/C]`
+    /// from raw replay frames (drives HUD key counters & cursor ripples).
+    pub key_transitions: [Vec<KeyTransition>; 3],
+    /// Exact replay-frame cursor expand/contract timeline (`OsuCursorContainer`
+    /// `OnPressed`/`OnReleased` at replay timestamps, matching lazer's
+    /// `FrameStabilityContainer` sub-step dispatch).
+    pub cursor_actions: Vec<CursorActionEvent>,
     pub player: String,
     /// When the score was set: raw Windows FILETIME ticks from the .osr
     /// header (None for autoplay previews).
@@ -756,6 +817,10 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     engine.run(&rep.frames);
 
     let mut data = build(mods, classic, map.combo_colours, map.custom_colours.clone(), MapMeta::from_metadata(&map.metadata), &engine)?;
+    let (key_transitions, key_events) = build_key_transitions(&rep.frames);
+    data.key_transitions = key_transitions;
+    data.key_events = key_events;
+    data.cursor_actions = build_cursor_actions(&rep.frames);
     data.breaks = breaks;
     data.player = rep.header.player_name.clone();
     data.played_at_ticks = Some(rep.header.timestamp);
@@ -836,6 +901,10 @@ pub fn load_autoplay_content(osu_text: &str, mods_bits: u32, hidden: bool, with_
     engine.run(&frames);
 
     let mut data = build(mods.clone(), classic, map.combo_colours, map.custom_colours.clone(), MapMeta::from_metadata(&map.metadata), &engine)?;
+    let (key_transitions, key_events) = build_key_transitions(&frames);
+    data.key_transitions = key_transitions;
+    data.key_events = key_events;
+    data.cursor_actions = build_cursor_actions(&frames);
     data.breaks = breaks;
     // lazer's autoplay attribution.
     data.player = "osu!".to_string();
@@ -973,6 +1042,7 @@ pub fn build(
             head_judged: None,
             body_judged: None,
             shake_times: Vec::new(),
+            follow_events: Vec::new(),
         });
     }
 
@@ -1173,30 +1243,62 @@ pub fn build(
     miss_times.sort_by(|a, b| a.total_cmp(b));
     hit_times.sort_by(|a, b| a.total_cmp(b));
 
+    // Pre-build each slider's sorted `FollowCircle` event timeline once at load
+    // (`FollowCircle.cs`: `Tracking` transitions clamped to `StartTime` +
+    // nested `Tick`/`Repeat`/`Tail` judgements).
+    for obj in &mut objects {
+        if obj.kind != ObjKind::Slider {
+            continue;
+        }
+        let tr = engine.slider_tracking_events(obj.index);
+        let mut tagged: Vec<(f64, u8, usize, FollowEventKind)> =
+            Vec::with_capacity(tr.len() + obj.nested.len());
+        let mut seq = 0usize;
+        for &(tr_t, tracking) in tr {
+            let kind = if tracking { FollowEventKind::Press } else { FollowEventKind::Release };
+            tagged.push((tr_t.max(obj.start_time), 0, seq, kind));
+            seq += 1;
+        }
+        for n in &obj.nested {
+            let Some((jt, r)) = n.judged else { continue };
+            let is_hit = osu_replay_judge::score::hit_result_ext::is_hit(r);
+            match n.kind {
+                NestedKind::Tick | NestedKind::Repeat => {
+                    if is_hit {
+                        tagged.push((jt, 1, seq, FollowEventKind::Tick));
+                    } else {
+                        tagged.push((jt, 2, seq, FollowEventKind::Break));
+                    }
+                    seq += 1;
+                }
+                NestedKind::Tail => {
+                    if is_hit {
+                        let end_t = obj.body_judged.map(|(bt, _)| bt).unwrap_or(obj.end_time);
+                        tagged.push((end_t, 3, seq, FollowEventKind::End));
+                    } else {
+                        tagged.push((jt, 2, seq, FollowEventKind::Break));
+                    }
+                    seq += 1;
+                }
+                NestedKind::Head => {}
+            }
+        }
+        tagged.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        obj.follow_events = tagged
+            .into_iter()
+            .map(|(time, _, _, kind)| FollowEvent { time, kind })
+            .collect();
+    }
+
     // Health: the judge engine's `HealthProcessor` pass (drain rate solved
     // off the perfect-play simulation, per-judgement HP curve with the
     // combo-end bonus and break no-drain periods).
     let health = engine.health.clone();
 
-    // Key overlay counts: rising edges of [left, right, smoke] across the
-    // visual snapshots (the stream the overlay itself displays).
-    let mut key_events: Vec<KeyCountEvent> = Vec::new();
-    {
-        let mut counts = [0u32; 3];
-        let mut prev = [false; 3];
-        for s in &engine.snapshots {
-            let cur = [s.left, s.right, s.smoke];
-            for k in 0..3 {
-                if cur[k] && !prev[k] {
-                    counts[k] += 1;
-                }
-            }
-            if cur != prev {
-                key_events.push(KeyCountEvent { time: s.time, counts });
-                prev = cur;
-            }
-        }
-    }
+    // Key overlay timeline fallback from visual snapshots when `build` is
+    // invoked directly; `load_with_pp` / `load_autoplay_content` overwrite
+    // both from raw replay frames via `build_key_transitions`.
+    let (key_transitions, key_events) = build_key_transitions_from_snapshots(&engine.snapshots);
 
     let hd_first_object = objects
         .iter()
@@ -1285,6 +1387,8 @@ pub fn build(
         spinner_ticks,
         spinner_max_ticks,
         key_events,
+        key_transitions,
+        cursor_actions: build_cursor_actions_from_snapshots(&engine.snapshots),
         player: String::new(),
         played_at_ticks: None,
         final_score: engine.score.total_score(),
@@ -1341,6 +1445,164 @@ pub fn build(
     })
 }
 
+/// Build the exact per-key press/release timeline (`[Left/Z, Right/X, Smoke/C]`)
+/// and cumulative `key_events` from raw replay frames (`FramedReplayInputHandler`
+/// stable time ordering + `ReplayState` diff).
+pub fn build_key_transitions(
+    frames: &[replay::ReplayFrame],
+) -> ([Vec<KeyTransition>; 3], Vec<KeyCountEvent>) {
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    order.sort_by(|&a, &b| frames[a].time.total_cmp(&frames[b].time));
+
+    let mut transitions: [Vec<KeyTransition>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut key_events: Vec<KeyCountEvent> = Vec::new();
+    let mut counts = [0u32; 3];
+    let mut prev = [false; 3];
+
+    for idx in order {
+        let f = &frames[idx];
+        let cur = [f.left, f.right, f.smoke];
+        let pos = [f.position.0, f.position.1];
+        let mut changed = false;
+        for k in 0..3 {
+            if cur[k] != prev[k] {
+                changed = true;
+                transitions[k].push(KeyTransition {
+                    time: f.time,
+                    pressed: cur[k],
+                    position: pos,
+                });
+                if cur[k] {
+                    counts[k] += 1;
+                }
+            }
+        }
+        if changed {
+            key_events.push(KeyCountEvent { time: f.time, counts });
+            prev = cur;
+        }
+    }
+    (transitions, key_events)
+}
+
+/// Snapshot-derived fallback for [`build`] when raw replay frames are absent.
+fn build_key_transitions_from_snapshots(
+    snaps: &[FrameSnap],
+) -> ([Vec<KeyTransition>; 3], Vec<KeyCountEvent>) {
+    let mut transitions: [Vec<KeyTransition>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut key_events: Vec<KeyCountEvent> = Vec::new();
+    let mut counts = [0u32; 3];
+    let mut prev = [false; 3];
+
+    for s in snaps {
+        let cur = [s.left, s.right, s.smoke];
+        let pos = [s.cursor.x, s.cursor.y];
+        let mut changed = false;
+        for k in 0..3 {
+            if cur[k] != prev[k] {
+                changed = true;
+                transitions[k].push(KeyTransition {
+                    time: s.time,
+                    pressed: cur[k],
+                    position: pos,
+                });
+                if cur[k] {
+                    counts[k] += 1;
+                }
+            }
+        }
+        if changed {
+            key_events.push(KeyCountEvent { time: s.time, counts });
+            prev = cur;
+        }
+    }
+    (transitions, key_events)
+}
+
+/// Build the exact `OsuCursorContainer` press/release timeline from raw replay
+/// frames (`FramedReplayInputHandler` time order, `ReplayState` diff,
+/// `RulesetInputManager` release-before-press, `OsuCursorContainer` `downCount`).
+pub fn build_cursor_actions(frames: &[replay::ReplayFrame]) -> Vec<CursorActionEvent> {
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    order.sort_by(|&a, &b| frames[a].time.total_cmp(&frames[b].time));
+
+    let mut out = Vec::new();
+    let mut prev_left = false;
+    let mut prev_right = false;
+    let mut down_count: i32 = 0;
+
+    for idx in order {
+        let f = &frames[idx];
+        let rel_left = prev_left && !f.left;
+        let rel_right = prev_right && !f.right;
+        let prs_left = f.left && !prev_left;
+        let prs_right = f.right && !prev_right;
+        prev_left = f.left;
+        prev_right = f.right;
+
+        let rel_n = (rel_left as i32) + (rel_right as i32);
+        let prs_n = (prs_left as i32) + (prs_right as i32);
+
+        if rel_n > 0 {
+            down_count = (down_count - rel_n).max(0);
+            if down_count == 0 && prs_n == 0 {
+                out.push(CursorActionEvent {
+                    time: f.time,
+                    kind: CursorActionKind::Contract,
+                });
+            }
+        }
+        if prs_n > 0 {
+            down_count += prs_n;
+            out.push(CursorActionEvent {
+                time: f.time,
+                kind: CursorActionKind::Expand,
+            });
+        }
+    }
+    out
+}
+
+/// Snapshot-derived fallback used only when callers invoke [`build`] directly
+/// without raw replay frames; [`load_with_pp`] and [`load_autoplay_content`]
+/// overwrite `cursor_actions` via [`build_cursor_actions`].
+fn build_cursor_actions_from_snapshots(snaps: &[FrameSnap]) -> Vec<CursorActionEvent> {
+    let mut out = Vec::new();
+    let mut prev_left = false;
+    let mut prev_right = false;
+    let mut down_count: i32 = 0;
+
+    for s in snaps {
+        let rel_left = prev_left && !s.left;
+        let rel_right = prev_right && !s.right;
+        let prs_left = s.left && !prev_left;
+        let prs_right = s.right && !prev_right;
+        prev_left = s.left;
+        prev_right = s.right;
+
+        let rel_n = (rel_left as i32) + (rel_right as i32);
+        let prs_n = (prs_left as i32) + (prs_right as i32);
+
+        if rel_n > 0 {
+            down_count = (down_count - rel_n).max(0);
+            if down_count == 0 && prs_n == 0 {
+                out.push(CursorActionEvent {
+                    time: s.time,
+                    kind: CursorActionKind::Contract,
+                });
+            }
+        }
+        if prs_n > 0 {
+            down_count += prs_n;
+            out.push(CursorActionEvent {
+                time: s.time,
+                kind: CursorActionKind::Expand,
+            });
+        }
+    }
+    out
+}
+
 /// Synthesizes a snapshot at an arbitrary time: cursor linearly interpolated
 /// between the surrounding game frames, button/tracking state from the last
 /// frame at or before `t`.
@@ -1374,21 +1636,22 @@ pub fn snapshot_at(game: &GameData, t: f64) -> FrameSnap {
     snap
 }
 
-/// Key overlay states at time `t`: [z, x, c], taken from the last snapshot
-/// at or before `t` (same rule as `snapshot_at`'s button state).
+/// Key overlay states at time `t`: `[z, x, c]`, from the exact replay-frame
+/// transition timeline (strictly alternating `true, false, ...` per key).
 pub fn key_state_at(game: &GameData, t: f64) -> [bool; 3] {
-    let snaps = &game.snapshots;
-    let idx = snaps.partition_point(|s| s.time <= t).saturating_sub(1);
-    match snaps.get(idx) {
-        Some(s) => [s.left, s.right, s.smoke],
-        None => [false, false, false],
-    }
+    std::array::from_fn(|k| {
+        let n = game.key_transitions[k].partition_point(|e| e.time <= t);
+        n % 2 == 1
+    })
 }
 
-/// Cumulative key-tap counts at time `t` (lazer `ActivationCount`).
+/// Cumulative key-tap counts at time `t` (lazer `ActivationCount`), from the
+/// exact replay-frame transition timeline.
 pub fn key_counts_at(game: &GameData, t: f64) -> [u32; 3] {
-    let n = game.key_events.partition_point(|e| e.time <= t);
-    if n == 0 { [0, 0, 0] } else { game.key_events[n - 1].counts }
+    std::array::from_fn(|k| {
+        let n = game.key_transitions[k].partition_point(|e| e.time <= t);
+        ((n + 1) / 2) as u32
+    })
 }
 
 /// Health at time `t` (judge `HealthProcessor` reconstruction: latest
@@ -1667,6 +1930,7 @@ mod path_tests {
             head_judged: None,
             body_judged: None,
             shake_times: Vec::new(),
+            follow_events: Vec::new(),
         }
     }
 

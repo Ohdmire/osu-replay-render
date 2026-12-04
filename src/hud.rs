@@ -11,7 +11,7 @@
 //! (osu-resources icons, or the user skin's `selection-mod-*`).
 
 use crate::draw::{draw_ttf_text, ttf_measure, value_at, Atlas, Blend, Colour, DrawList, Easing, Region};
-use crate::game::{health_at, key_counts_at, key_state_at, GameData, KEY_ACTIONS};
+use crate::game::{health_at, key_counts_at, GameData, KeyTransition, KEY_ACTIONS};
 use crate::scene::{colour_for_result, draw_chevron, Assets, Mapper};
 use crate::skin::{texture::LegacyFont, Skin, SkinTexture};
 
@@ -534,19 +534,91 @@ impl<'a> CounterDraw<'a> {
     }
 }
 
-/// Per-key overlay animation state: tracks press/release edges so the
-/// indicator slide and name-colour fades can run from the right moment.
-struct KeyAnim {
-    pressed: bool,
-    press_t: f64,
-    release_t: f64,
+/// Stateless exact `ArgonKeyCounter` evaluator (`ArgonKeyCounter.cs:114-138`):
+/// returns `(indicator_alpha, indicator_y_off, name_white_mix)` at time `t` from
+/// the exact per-key replay transitions. Zero allocations, `O(log F)` lookup +
+/// bounded backward scan to the last settled gap (`>= 250ms` off / `>= 70ms` on).
+pub(crate) fn argon_key_state_at(transitions: &[KeyTransition], t: f64) -> (f64, f64, f64) {
+    const MAX_BACK: usize = 32;
+    let end = transitions.partition_point(|e| e.time <= t);
+    if end == 0 {
+        return (0.5, 0.0, 0.0);
+    }
+
+    let floor = end.saturating_sub(MAX_BACK);
+    let mut start = end - 1;
+    let mut seed = (0.5, 0.0, 0.0);
+    while start > floor {
+        let prev = transitions[start - 1];
+        let gap = transitions[start].time - prev.time;
+        if prev.pressed && gap >= 70.0 {
+            seed = (1.0, 4.0, 1.0);
+            break;
+        } else if !prev.pressed && gap >= 250.0 {
+            seed = (0.5, 0.0, 0.0);
+            break;
+        }
+        start -= 1;
+    }
+    if start == floor && floor > 0 {
+        seed = if transitions[floor - 1].pressed { (1.0, 4.0, 1.0) } else { (0.5, 0.0, 0.0) };
+    }
+
+    let (mut alpha, mut y_off, mut name_mix) = seed;
+    for i in start..end {
+        let ev = transitions[i];
+        let next_t = if i + 1 < end { transitions[i + 1].time } else { t };
+        if ev.pressed {
+            alpha = value_at(next_t, ev.time, ev.time + 10.0, alpha, 1.0, Easing::OutQuint);
+            y_off = value_at(next_t, ev.time + 10.0, ev.time + 70.0, 0.0, 4.0, Easing::OutQuint);
+            name_mix = value_at(next_t, ev.time, ev.time + 10.0, name_mix, 1.0, Easing::OutQuint);
+        } else {
+            alpha = value_at(next_t, ev.time, ev.time + 250.0, alpha, 0.5, Easing::OutQuart);
+            y_off = value_at(next_t, ev.time, ev.time + 250.0, y_off, 0.0, Easing::OutQuart);
+            name_mix = value_at(next_t, ev.time, ev.time + 200.0, name_mix, 0.0, Easing::OutQuart);
+        }
+    }
+    (alpha, y_off, name_mix)
 }
 
-impl KeyAnim {
-    fn new() -> KeyAnim {
-        // Finite far-past: value_at clamps to the eased end value.
-        KeyAnim { pressed: false, press_t: -1e12, release_t: -1e12 }
+/// Stateless exact `LegacyKeyCounter` evaluator (`LegacyKeyCounter.cs:102-131`):
+/// returns `(pressed, scale, count, name_alpha, count_alpha)` at time `t`.
+pub(crate) fn legacy_key_state_at(transitions: &[KeyTransition], t: f64) -> (bool, f32, u32, f32, f32) {
+    const MAX_BACK: usize = 32;
+    let end = transitions.partition_point(|e| e.time <= t);
+    if end == 0 {
+        return (false, 1.0, 0, 1.0, 0.0);
     }
+
+    let pressed = end % 2 == 1;
+    let count = ((end + 1) / 2) as u32;
+    let first_t = transitions[0].time;
+    let name_alpha = value_at(t, first_t, first_t + 160.0, 1.0, 0.0, Easing::Out) as f32;
+    let count_alpha = value_at(t, first_t, first_t + 160.0, 0.0, 1.0, Easing::Out) as f32;
+
+    let floor = end.saturating_sub(MAX_BACK);
+    let mut start = end - 1;
+    let mut scale = 1.0;
+    while start > floor {
+        let prev = transitions[start - 1];
+        if transitions[start].time - prev.time >= 160.0 {
+            scale = if prev.pressed { 0.8 } else { 1.0 };
+            break;
+        }
+        start -= 1;
+    }
+    if start == floor && floor > 0 {
+        scale = if transitions[floor - 1].pressed { 0.8 } else { 1.0 };
+    }
+
+    for i in start..end {
+        let ev = transitions[i];
+        let next_t = if i + 1 < end { transitions[i + 1].time } else { t };
+        let target = if ev.pressed { 0.8 } else { 1.0 };
+        scale = value_at(next_t, ev.time, ev.time + 160.0, scale, target, Easing::Out);
+    }
+
+    (pressed, scale as f32, count, name_alpha, count_alpha)
 }
 
 pub struct HudState {
@@ -608,8 +680,6 @@ pub struct HudState {
     pub ur_guides: bool,
     /// Key overlay (Z/X/C tap display, lazer `ArgonKeyCounterDisplay`).
     pub key_overlay: bool,
-    /// Press/release animation state per key (order matches KEY_ACTIONS).
-    keys: [KeyAnim; 3],
     /// Force the Argon HUD even with a user legacy skin
     /// (`--argon-hud`; the legacy HUD is the default when a skin
     /// provides its pieces).
@@ -617,12 +687,11 @@ pub struct HudState {
     /// Resolved legacy-skin HUD pieces (built on first use while a
     /// legacy skin is active).
     legacy: Option<LegacyHud>,
-    /// Legacy counters (proportional rolls) + combo/health/key anim state.
+    /// Legacy counters (proportional rolls) + combo/health anim state.
     l_score: PropRoll,
     l_acc: PropRoll,
     l_combo: LegacyCombo,
     l_health: LegacyHealth,
-    l_keys: [LegacyKeyAnim; 3],
     /// Digit run height (HUD units) of the last legacy score draw - the
     /// accuracy counter sits below it (`LegacySkin`'s MainHUD container
     /// aligns the two).
@@ -663,14 +732,12 @@ impl HudState {
             offset_heatmap: false,
             ur_guides: true,
             key_overlay: true,
-            keys: [KeyAnim::new(), KeyAnim::new(), KeyAnim::new()],
             argon_hud: false,
             legacy: None,
             l_score: PropRoll::new(0.0),
             l_acc: PropRoll::new(1.0),
             l_combo: LegacyCombo::new(),
             l_health: LegacyHealth::new(),
-            l_keys: [LegacyKeyAnim::new(), LegacyKeyAnim::new(), LegacyKeyAnim::new()],
             l_score_h: 0.0,
             l_acc_h: 0.0,
             l_acc_w: 0.0,
@@ -1102,7 +1169,6 @@ impl HudState {
         const NAME_SIZE: f32 = 15.0;
         const COUNT_SIZE: f32 = 21.0;
 
-        let state = key_state_at(game, t);
         let counts = key_counts_at(game, t);
         let blue0 = Colour::from_hex(0x99DDFF);
 
@@ -1116,46 +1182,11 @@ impl HudState {
         let y0 = y1 - COUNTER_H * m.virt;
 
         for k in 0..3 {
-            let anim = &mut self.keys[k];
-            if state[k] != anim.pressed {
-                if state[k] {
-                    anim.press_t = t;
-                } else {
-                    anim.release_t = t;
-                }
-                anim.pressed = state[k];
-            }
-
             let cx0 = x0 + (k as f32 * (COUNTER_W + SPACING)) * m.virt;
 
-            // Indicator line (`ArgonKeyCounter.Activate` / `Deactivate`):
-            // on press: FadeIn(10, OutQuint).MoveToY(0).Then().MoveToY(4, 60, OutQuint);
-            // on release: MoveToY(0, 250, OutQuart).FadeTo(0.5, 250, OutQuart).
-            let (alpha, y_off) = if anim.pressed {
-                (
-                    value_at(t, anim.press_t, anim.press_t + 10.0, 0.5, 1.0, Easing::OutQuint),
-                    value_at(
-                        t,
-                        anim.press_t + 10.0,
-                        anim.press_t + 70.0,
-                        0.0,
-                        PRESS_OFFSET as f64,
-                        Easing::OutQuint,
-                    ),
-                )
-            } else {
-                (
-                    value_at(t, anim.release_t, anim.release_t + 250.0, 1.0, 0.5, Easing::OutQuart),
-                    value_at(
-                        t,
-                        anim.release_t,
-                        anim.release_t + 250.0,
-                        PRESS_OFFSET as f64,
-                        0.0,
-                        Easing::OutQuart,
-                    ),
-                )
-            };
+            // Indicator line + key name colour (`ArgonKeyCounter.Activate` / `Deactivate`),
+            // evaluated statelessly from the exact replay-frame transition timeline.
+            let (alpha, y_off, f) = argon_key_state_at(&game.key_transitions[k], t);
             let r = LINE_H * 0.5 * m.virt;
             let cy = y0 + r + y_off as f32 * m.virt;
             list.capsule(
@@ -1167,11 +1198,6 @@ impl HudState {
             );
 
             // Key name: Blue0 -> white over 10ms on press, back over 200ms.
-            let f = if anim.pressed {
-                value_at(t, anim.press_t, anim.press_t + 10.0, 0.0, 1.0, Easing::OutQuint)
-            } else {
-                value_at(t, anim.release_t, anim.release_t + 200.0, 1.0, 0.0, Easing::OutQuart)
-            };
             let col = Colour::lerp_linear(blue0, Colour::WHITE, f as f32);
             let size = NAME_SIZE * m.virt;
             let (w, top, bottom) = ttf_measure(assets.bold, KEY_ACTIONS[k], size, 0.0);
@@ -1988,21 +2014,6 @@ impl LegacyHealth {
     }
 }
 
-struct LegacyKeyAnim {
-    pressed: bool,
-    press_t: f64,
-    release_t: f64,
-    /// `activatedOnce`: after the first press the key NAME is swapped for
-    /// the cumulative press count permanently.
-    activated: bool,
-}
-
-impl LegacyKeyAnim {
-    fn new() -> LegacyKeyAnim {
-        LegacyKeyAnim { pressed: false, press_t: -1e12, release_t: -1e12, activated: false }
-    }
-}
-
 /// `LegacyUtils.InterpolateNonLinear` / `LegacyHealthDisplay.getFillColour`:
 /// white above half, darkening toward black at low HP, then into red in
 /// the danger zone.
@@ -2358,38 +2369,11 @@ impl HudState {
         const BOX: f32 = 46.0;
         const SPACING: f32 = 1.2;
 
-        let state = key_state_at(game, t);
-        let counts = key_counts_at(game, t);
+        // Stateless exact evaluation per key (`LegacyKeyCounter.cs:102-131`).
+        let rows: [(bool, f32, u32, f32, f32); 3] =
+            std::array::from_fn(|k| legacy_key_state_at(&game.key_transitions[k], t));
 
-        // Phase 1: advance the press animations / activation flags.
-        let mut rows: [(bool, f32, bool, u32); 3] = [(false, 1.0, false, 0); 3];
-        for k in 0..3 {
-            let anim = &mut self.l_keys[k];
-            if counts[k] == 0 && !state[k] {
-                anim.activated = false;
-            }
-            if state[k] != anim.pressed {
-                if state[k] {
-                    anim.press_t = t;
-                    anim.activated = true;
-                } else {
-                    anim.release_t = t;
-                }
-                anim.pressed = state[k];
-            } else if counts[k] > 0 {
-                anim.activated = true;
-            }
-            // Container squash while pressed (`LegacyKeyCounter.cs:106`: 0.8x,
-            // 160ms Out both ways, scaling both sprite and count text).
-            let press_s = if anim.pressed {
-                value_at(t, anim.press_t, anim.press_t + 160.0, 1.0, 0.8, Easing::Out)
-            } else {
-                value_at(t, anim.release_t, anim.release_t + 160.0, 0.8, 1.0, Easing::Out)
-            } as f32;
-            rows[k] = (anim.pressed, press_s, anim.activated, counts[k]);
-        }
-
-        // Phase 2: draw with the skin borrow.
+        // Draw with the skin borrow.
         let Some(hud) = self.legacy.as_ref() else { return };
         let text_colour = hud.input_text_colour;
 
@@ -2407,7 +2391,7 @@ impl HudState {
         let flow_tr = [tr[0], tr[1] + 7.35 * v];
 
         for k in 0..3 {
-            let (pressed, press_s, activated, count) = rows[k];
+            let (pressed, press_s, count, name_alpha, count_alpha) = rows[k];
             let row_top = flow_tr[1] + (k as f32) * (BOX + SPACING) * v;
             let centre = [flow_tr[0] - BOX * 0.5 * v, row_top + BOX * 0.5 * v];
 
@@ -2421,17 +2405,42 @@ impl HudState {
                 list.image(assets.atlas, key.region, centre, [kw, kh], 0.0, tint, Blend::Alpha);
             }
 
-            // Overlay text: key name until the first press, then the
-            // cumulative count (`ScoreEntry` digits), centred in the box and
-            // scaled with `press_s` (`keyContainer` wraps both sprite and text).
-            let show_name = !activated || hud.entry.is_none();
-            if !show_name {
-                let font = hud.entry.as_ref().unwrap();
-                let text = format!("{}", count);
-                let tk = v * press_s;
-                let run_w = font.run_width(&text, false) * tk;
-                let baseline = centre[1] + font.max_digit_h() * 0.5 * tk;
-                font.draw_left(list, assets.atlas, &text, centre[0] - run_w * 0.5, baseline, tk, text_colour, Blend::Alpha, false);
+            // Overlay text (`LegacyKeyCounter.cs:111-116`): key name cross-fades
+            // out over 160ms Out into the cumulative count (`ScoreEntry` digits)
+            // starting at the first press; both ride `press_s`.
+            if let Some(font) = hud.entry.as_ref() {
+                if name_alpha > 0.004 {
+                    let size = 20.0 * v * press_s;
+                    draw_ttf_text(
+                        list,
+                        assets.atlas,
+                        assets.semibold,
+                        false,
+                        KEY_ACTIONS[k],
+                        [centre[0], centre[1]],
+                        size,
+                        text_colour.opacity(name_alpha),
+                        0.0,
+                        Blend::Alpha,
+                    );
+                }
+                if count_alpha > 0.004 {
+                    let text = format!("{}", count);
+                    let tk = v * press_s;
+                    let run_w = font.run_width(&text, false) * tk;
+                    let baseline = centre[1] + font.max_digit_h() * 0.5 * tk;
+                    font.draw_left(
+                        list,
+                        assets.atlas,
+                        &text,
+                        centre[0] - run_w * 0.5,
+                        baseline,
+                        tk,
+                        text_colour.opacity(count_alpha),
+                        Blend::Alpha,
+                        false,
+                    );
+                }
             } else {
                 let size = 20.0 * v * press_s;
                 draw_ttf_text(
@@ -2596,5 +2605,54 @@ mod tests {
         assert!((c.alpha - 0.5).abs() < 1e-6);
         c.tick(250.0);
         assert_eq!(c.alpha, 0.0);
+    }
+
+    /// Exact replay-frame key transitions: sub-frame press/release pairs stay
+    /// intact (never swallowed by 60fps snapshots), Argon indicator delays 10ms
+    /// before sliding and eases continuously on early release, and Legacy key
+    /// counter eases scale continuously without jumping from 0.8 + cross-fades
+    /// name->count over 160ms Out from the first press.
+    #[test]
+    fn key_counters_are_exact_and_continuous_on_early_release() {
+        use super::{argon_key_state_at, legacy_key_state_at, value_at, Easing};
+        use osu_replay_judge::replay::ReplayFrame;
+
+        let frames = vec![
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            // Very brief 5ms tap (< 10ms indicator delay, < 16.67ms 60fps frame).
+            ReplayFrame { time: 1005.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            // Re-press 5ms later (still within 16.67ms frame!) and hold 40ms.
+            ReplayFrame { time: 1010.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1050.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let (tr, _events) = crate::game::build_key_transitions(&frames);
+        assert_eq!(tr[0].len(), 4, "all 4 sub-frame transitions preserved");
+
+        // Argon: at 1005ms (5ms into first tap), y_off is still 0.0 (10ms delay),
+        // so releasing at 1005ms must NOT jump y_off to 4.0!
+        let (a_1005, y_1005, _) = argon_key_state_at(&tr[0], 1005.0);
+        assert_eq!(y_1005, 0.0);
+        assert!(a_1005 > 0.5 && a_1005 < 1.0);
+        let (_, y_1008, _) = argon_key_state_at(&tr[0], 1008.0);
+        assert_eq!(y_1008, 0.0, "releasing during 10ms delay stays at y_off=0");
+
+        // Second press at 1010ms, released at 1050ms (30ms into the 60ms slide):
+        let (_, y_at_rel, _) = argon_key_state_at(&tr[0], 1050.0);
+        let expected_y_at_rel = value_at(1050.0, 1020.0, 1080.0, 0.0, 4.0, Easing::OutQuint);
+        assert!((y_at_rel - expected_y_at_rel).abs() < 1e-12);
+        // 50ms after release, y_off eases from actual y_at_rel -> 0 (not 4.0 -> 0).
+        let (_, y_after, _) = argon_key_state_at(&tr[0], 1100.0);
+        let expected_y_after = value_at(1100.0, 1050.0, 1300.0, expected_y_at_rel, 0.0, Easing::OutQuart);
+        assert!((y_after - expected_y_after).abs() < 1e-12);
+
+        // Legacy: count = 2 at 1050ms, continuous scale (no snap to 0.8 on release),
+        // and 160ms Out cross-fade from first press (1000ms).
+        let (pressed, scale_rel, count, name_a, count_a) = legacy_key_state_at(&tr[0], 1050.0);
+        assert!(!pressed);
+        assert_eq!(count, 2);
+        assert!(scale_rel > 0.85 && scale_rel < 1.0, "early release scale {scale_rel} must not snap to 0.8");
+        let expected_name_a = value_at(1050.0, 1000.0, 1160.0, 1.0, 0.0, Easing::Out) as f32;
+        assert!((name_a - expected_name_a).abs() < 1e-6);
+        assert!((count_a - (1.0 - expected_name_a)).abs() < 1e-6);
     }
 }
