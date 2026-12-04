@@ -409,7 +409,12 @@ pub fn build_atlas(
             images.push((region, scaled.clone()));
             skin_regions.push((
                 name.clone(),
-                SkinTexture { region, width: scaled.width, height: scaled.height, scale_adjust: 1.0 },
+                SkinTexture {
+                    region,
+                    width: scaled.width,
+                    height: scaled.height,
+                    scale_adjust: if scale >= 1.0 { 1.0 } else { scale },
+                },
             ));
         }
         match Atlas::try_build(&images, max_dim) {
@@ -530,7 +535,7 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         png::ColorType::GrayscaleAlpha => {
             let mut rgba = Vec::with_capacity((w * h * 4) as usize);
             for px in buf.chunks_exact(4) {
-                rgba.extend_from_slice(&[px[0], px[0], px[2], px[2]]);
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[2]]);
             }
             Ok((w, h, rgba))
         }

@@ -327,6 +327,8 @@ struct SliderAnim {
     fc_alpha_anim: Option<(f64, f64, f64, f64, Easing)>,
     /// The tail judgement has been consumed (the exit animation fired).
     fc_tail_done: bool,
+    /// Number of missed ticks/repeats already consumed for `OnSliderBreak`.
+    fc_missed_nested: usize,
     /// Per-repeat arrow rotation, indexed by repeat index:
     /// (has rotation been set yet, smoothed Arrow.Rotation in degrees).
     /// `DrawableSliderRepeat.UpdateSnakingPosition` keeps a live rotation
@@ -348,6 +350,7 @@ impl SliderAnim {
             fc_scale_anim: None,
             fc_alpha_anim: None,
             fc_tail_done: false,
+            fc_missed_nested: 0,
             repeat_rots: Vec::new(),
         }
     }
@@ -408,6 +411,8 @@ impl SpinnerAnim {
 struct TrailPart {
     pos: [f32; 2],
     time: f64,
+    scale: f32,
+    rotation: f32,
 }
 
 /// One cursor ripple (`CursorRippleVisualiser`): born on a press edge,
@@ -497,6 +502,7 @@ struct LegacyCache {
     /// (`LegacySliderHeadHitCircle`'s priority lookup).
     hitcircle: Option<(SkinTexture, Option<SkinTexture>)>,
     sliderstartcircle: Option<(SkinTexture, Option<SkinTexture>)>,
+    sliderendcircle: Option<(SkinTexture, Option<SkinTexture>)>,
     approachcircle: Option<SkinTexture>,
     reversearrow: Option<SkinTexture>,
     /// `sliderb` frame sequence (`LegacySliderBall`: animatable, no
@@ -533,6 +539,8 @@ struct LegacyCache {
     followpoint: Option<SkinAnimation>,
     /// Judgement bursts (`LegacySkin.getJudgementAnimation`).
     judgement: [Option<SkinAnimation>; 4], // hit0, hit50, hit100, hit300
+    judgement_tick_miss: Option<SkinAnimation>,
+    judgement_end_miss: Option<SkinAnimation>,
     /// Spinner sprites. `OsuLegacySkinTransformer.SpinnerBody`: a skin
     /// with `spinner-background` always uses the OLD style
     /// (`LegacyOldStyleSpinner`); `spinner-top` WITHOUT a background
@@ -554,16 +562,17 @@ struct LegacyCache {
     spinner_clear: Option<SkinTexture>,
     spinner_background_colour: Colour,
     spinner_blink: bool,
-    /// `HitCircleOverlayAboveNumber` (default true).
+    /// `HitCircleOverlayAboveNumber` (and stable's `HitCircleOverlayAboveNumer` typo; default true).
     overlay_above_number: bool,
     cursor_rotate: bool,
+    cursor_trail_rotate: bool,
     hitcircle_digits: Option<LegacyDigits>,
     score_digits: Option<LegacyDigits>,
 }
 
 fn judgement_index(result: HitResult) -> Option<usize> {
     Some(match result {
-        HitResult::Miss | HitResult::LargeTickMiss | HitResult::IgnoreMiss => 0,
+        HitResult::Miss => 0,
         HitResult::Meh => 1,
         HitResult::Ok | HitResult::Good => 2,
         HitResult::Great | HitResult::Perfect => 3,
@@ -612,6 +621,7 @@ impl LegacyCache {
         };
         let hitcircle = circle_pair("hitcircle");
         let sliderstartcircle = circle_pair("sliderstartcircle");
+        let sliderendcircle = circle_pair("sliderendcircle");
 
         // LegacySliderBall: `GetTextures("sliderb", animatable: true,
         // separator: "")`; frame rate follows the slider velocity per
@@ -621,6 +631,8 @@ impl LegacyCache {
 
         let judgement_names = ["hit0", "hit50", "hit100", "hit300"];
         let judgement = judgement_names.map(|name| lanim(name, false, false, "-"));
+        let judgement_tick_miss = lanim("slidertickmiss", false, false, "-");
+        let judgement_end_miss = lanim("sliderendmiss", false, false, "-");
 
         // Stable picks the disjoint trail style based on the provider of
         // the cursor texture: no cursormiddle there => disjoint.
@@ -649,6 +661,7 @@ impl LegacyCache {
             version,
             hitcircle,
             sliderstartcircle,
+            sliderendcircle,
             approachcircle: ltex("approachcircle"),
             reversearrow: ltex("reversearrow"),
             sliderball,
@@ -674,6 +687,8 @@ impl LegacyCache {
             disjoint_trail,
             followpoint: lanim("followpoint", true, true, "-"),
             judgement,
+            judgement_tick_miss,
+            judgement_end_miss,
             spinner_new_style: ltex("spinner-top").is_some() && ltex("spinner-background").is_none(),
             spinner_glow: ltex("spinner-glow"),
             spinner_background: ltex("spinner-background"),
@@ -690,8 +705,13 @@ impl LegacyCache {
             spinner_background_colour: custom_colour("SpinnerBackground")
                 .unwrap_or(Colour::rgba_bytes(100, 100, 100, 255)),
             spinner_blink: !generic_bool("SpinnerNoBlink", false),
-            overlay_above_number: generic_bool("HitCircleOverlayAboveNumber", true),
+            overlay_above_number: skin
+                .get_config(skin_lookup_generic("HitCircleOverlayAboveNumber"))
+                .or_else(|| skin.get_config(skin_lookup_generic("HitCircleOverlayAboveNumer")))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
             cursor_rotate: generic_bool("CursorRotate", true),
+            cursor_trail_rotate: generic_bool("CursorTrailRotate", true),
             hitcircle_digits: digits(skin::texture::LegacyFont::HitCircle),
             score_digits: digits(skin::texture::LegacyFont::Score),
         }
@@ -1026,17 +1046,23 @@ impl SceneState {
                 cursor_scale: self.cursor_size,
             });
         }
-        let expand_enabled = self.legacy.as_ref().map(|l| l.cursor_expand).unwrap_or(true);
+        let has_legacy_cursor = self.legacy.as_ref().is_some_and(|l| l.cursor.is_some());
+        let expand_enabled = if has_legacy_cursor {
+            self.legacy.as_ref().map(|l| l.cursor_expand).unwrap_or(true)
+        } else {
+            true
+        };
         if expand_enabled {
             if new_press {
-                if self.legacy.is_some() {
-                    self.cursor_anim = Some((t, t + 100.0, self.cursor_expand, 1.3, Easing::Out));
+                if has_legacy_cursor {
+                    // `LegacyCursor.Expand`: `ScaleTo(1f).ScaleTo(1.3f, 100, Out)`.
+                    self.cursor_anim = Some((t, t + 100.0, 1.0, 1.3, Easing::Out));
                 } else {
                     // `SkinnableCursor.Expand`: `ScaleTo(1f).ScaleTo(1.2f, 400, OutElasticHalf)`.
                     self.cursor_anim = Some((t, t + 400.0, 1.0, 1.2, Easing::OutElasticHalf));
                 }
             } else if !pressed && was_pressed {
-                let (dur, easing) = if self.legacy.is_some() {
+                let (dur, easing) = if has_legacy_cursor {
                     (100.0, Easing::Out)
                 } else {
                     (400.0, Easing::OutQuad)
@@ -1295,6 +1321,17 @@ impl SceneState {
         // 旧点年龄为负、永�?retire �?draw �?clamp 成全�?前进大跳
         // 会在相距很远的两位置间插出一条贯穿屏幕的长尾,越拖越多。
         let (fade, spacing, disjoint) = self.trail_metrics();
+        let part_scale = self.cursor_expand as f32;
+        let part_rot = |time: f64| -> f32 {
+            if let Some(lg) = &self.legacy
+                && lg.cursor_trail_rotate
+                && lg.cursor_rotate
+            {
+                ((time % LEGACY_CURSOR_REVOLUTION) / LEGACY_CURSOR_REVOLUTION * 360.0) as f32
+            } else {
+                0.0
+            }
+        };
         let jumped = self
             .trail
             .last()
@@ -1307,35 +1344,46 @@ impl SceneState {
             // 1000/60 ms at the current cursor.
             let due = self.trail.last().map_or(true, |p| t - p.time >= 1000.0 / 60.0);
             if due {
-                self.trail.push(TrailPart { pos: cursor, time: t });
+                self.trail.push(TrailPart {
+                    pos: cursor,
+                    time: t,
+                    scale: part_scale,
+                    rotation: part_rot(t),
+                });
             }
         } else if let Some(last) = self.trail.last().copied() {
             let dx = cursor[0] - last.pos[0];
             let dy = cursor[1] - last.pos[1];
             let dist = (dx * dx + dy * dy).sqrt();
-            // `AvoidDrawingNearCursor` (continuous trails): stop one
-            // interval short of the cursor so the newest part isn't
-            // stacked on the cursor itself.
-            let stop = (dist - spacing).max(0.0);
-            if stop > spacing {
-                let steps = ((stop / spacing) as usize).min(600).max(1);
+            // Emit parts spaced by `spacing` along the segment, stopping short
+            // of stacking directly onto the cursor (`f < 1.0`).
+            if dist > spacing {
+                let steps = ((dist / spacing).floor() as usize).min(600);
                 let dt = (t - last.time).max(0.0);
                 for s in 1..=steps {
                     let f = (s as f32 * spacing) / dist;
                     if f >= 1.0 {
                         break;
                     }
+                    let pt = last.time + dt * f as f64;
                     self.trail.push(TrailPart {
                         pos: [last.pos[0] + dx * f, last.pos[1] + dy * f],
                         // Time is spread along the segment. Stamping every
                         // point with `t` makes the whole streak one age,
                         // so the fade looks flat.
-                        time: last.time + dt * f as f64,
+                        time: pt,
+                        scale: part_scale,
+                        rotation: part_rot(pt),
                     });
                 }
             }
         } else {
-            self.trail.push(TrailPart { pos: cursor, time: t });
+            self.trail.push(TrailPart {
+                pos: cursor,
+                time: t,
+                scale: part_scale,
+                rotation: part_rot(t),
+            });
         }
         self.trail.retain(|p| (t - p.time).abs() < fade);
     }
@@ -1363,13 +1411,13 @@ impl SceneState {
                 // `Texture.ScaleAdjust *= STABLE_MAGIC_SCALE_FACTOR` on
                 // load: like the cursor, the 1.6 cancels against the
                 // playfield scale, so the sprite shows at its display
-                // size in WINDOW units. `TrailOrigin` follows
-                // `CursorCentre` (centre vs top-left anchor). Part size
-                // carries the user cursor scale (`CursorTrail`'s
-                // `cursorScale` uniform, fed `ActiveCursor.CursorScale`).
-                let w = tex.display_width() * self.mapper.virt * self.cursor_size;
-                let h = tex.display_height() * self.mapper.virt * self.cursor_size;
-                let at = if lg.cursor_centre {
+                // size in WINDOW units. `LegacyCursorTrail` only applies
+                // `CursorCentre: 0` top-left origin when `DisjointTrail` is true;
+                // each part keeps its birth `NewPartScale` (`p.scale`) and
+                // optional `CursorTrailRotate` (`p.rotation`).
+                let w = tex.display_width() * self.mapper.virt * self.cursor_size * p.scale;
+                let h = tex.display_height() * self.mapper.virt * self.cursor_size * p.scale;
+                let at = if !lg.disjoint_trail || lg.cursor_centre {
                     p.pos
                 } else {
                     [p.pos[0] + w * 0.5, p.pos[1] + h * 0.5]
@@ -1384,7 +1432,7 @@ impl SceneState {
                     tex.region,
                     at,
                     [w, h],
-                    0.0,
+                    p.rotation,
                     Colour::WHITE.opacity(alpha),
                     if lg.disjoint_trail { Blend::Alpha } else { Blend::Additive },
                 );
@@ -1619,20 +1667,13 @@ impl SceneState {
 
         // Legacy follow circle state (`LegacyFollowCircle`): press pops
         // to 2x over min(180, remaining) Out with the alpha ramping over
-        // min(60, remaining); a mid-slider break flashes to 4x and dies
-        // over 100ms; the natural end settles at 1.6x Out / 200ms In.
-        if self.legacy.is_some() {
+        // min(60, remaining); a mid-slider break (missed tick/repeat or
+        // missed tail/body) flashes to 4x and dies over 100ms; the natural
+        // end settles at 1.6x Out / 200ms In.
+        let has_legacy_fc = self.legacy.as_ref().is_some_and(|l| l.followcircle.is_some());
+        if has_legacy_fc {
             let remaining = (obj.end_time - t).max(0.0);
             if tracking && !anim.was_tracking {
-                // `OnSliderPress` starts with INSTANT `ScaleTo(1f)` /
-                // `FadeTo(0)`: a re-track after a mid-slider break resets
-                // the half-finished 4x break transform instead of
-                // animating down from it (which showed the ring rushing
-                // in oversized and shrinking to size). The pop runs at
-                // `max(Time.Current, StartTime)` (FollowCircle.load) so an
-                // early head hit pops at the slider start; `remaining`
-                // stays measured from the press frame, matching lazer's
-                // `HitStateUpdateTime - Time.Current` at bindable-fire.
                 let press_t = t.max(obj.start_time);
                 anim.fc_scale = 1.0;
                 anim.fc_alpha = 0.0;
@@ -1640,20 +1681,33 @@ impl SceneState {
                 anim.fc_scale_anim = Some((press_t, press_t + remaining.min(180.0), 1.0, 2.0, Easing::Out));
                 anim.fc_alpha_anim = Some((press_t, press_t + remaining.min(60.0), 0.0, 1.0, Easing::Linear));
             }
-            // The exit fires at the slider end, and the slider's OWN result
-            // picks the animation (`FollowCircle.updateStateTransforms` in
-            // lazer uses the tail's ArmedState: Hit -> OnSliderEnd, Miss ->
-            // OnSliderBreak). The classic timeline has no separate tail
-            // judgement - the tail nested entry stays unjudged and the
-            // whole-slider result lands on the body as IgnoreHit/IgnoreMiss
-            // (completed/released-early) or Miss (dropped entirely) - so a
-            // real Miss picks OnSliderBreak and anything else
-            // OnSliderEnd (settle 1.6x Out / 200ms In vs flash 4x / 100ms).
+            // Mid-slider break on missed tick / repeat (`FollowCircle.OnSliderBreak`:
+            // 4x scale / 100ms fade out).
+            let missed_nested = obj
+                .nested
+                .iter()
+                .filter(|n| {
+                    matches!(n.kind, NestedKind::Tick | NestedKind::Repeat)
+                        && matches!(n.judged, Some((jt, r)) if jt <= t && !hit_result_ext::is_hit(r))
+                })
+                .count();
+            if missed_nested > anim.fc_missed_nested {
+                anim.fc_missed_nested = missed_nested;
+                anim.fc_scale_anim = Some((t, t + 100.0, anim.fc_scale, 4.0, Easing::Linear));
+                anim.fc_alpha_anim = Some((t, t + 100.0, anim.fc_alpha, 0.0, Easing::Linear));
+            } else if missed_nested < anim.fc_missed_nested {
+                anim.fc_missed_nested = missed_nested;
+            }
             if slider_ended && !anim.fc_tail_done {
                 anim.fc_tail_done = true;
-                let body_miss =
-                    matches!(obj.body_judged, Some((_, r)) if !hit_result_ext::is_hit(r));
-                if body_miss {
+                let tail_miss = obj
+                    .nested
+                    .iter()
+                    .find(|n| n.kind == NestedKind::Tail)
+                    .and_then(|n| n.judged)
+                    .map(|(_, r)| !hit_result_ext::is_hit(r))
+                    .unwrap_or_else(|| matches!(obj.body_judged, Some((_, r)) if !hit_result_ext::is_hit(r)));
+                if tail_miss {
                     anim.fc_scale_anim = Some((t, t + 100.0, anim.fc_scale, 4.0, Easing::Linear));
                     anim.fc_alpha_anim = Some((t, t + 100.0, anim.fc_alpha, 0.0, Easing::Linear));
                 } else {
@@ -1709,9 +1763,11 @@ impl SceneState {
         // the vector slider ball). Argon narrows the visual body to its
         // OUTER_GRADIENT_SIZE design; legacy bodies are the full radius.
         let legacy = self.legacy.as_ref();
-        let path_radius = match legacy {
-            Some(_) => 64.0, // OsuHitObject.OBJECT_RADIUS
-            None => OUTER_GRADIENT_SIZE / 2.0,
+        let has_legacy_body = legacy.is_some_and(|l| l.hitcircle.is_some());
+        let path_radius = if has_legacy_body {
+            64.0 // OsuHitObject.OBJECT_RADIUS
+        } else {
+            OUTER_GRADIENT_SIZE / 2.0
         } * obj.scale;
         // Cached body path (built once in `GameData`): no per-frame
         // `sub_path` walk, no re-tessellation of the exact path. The slice is
@@ -1894,11 +1950,54 @@ impl SceneState {
             }
         }
 
+        // --- Legacy SliderTailHitCircle (sliderendcircle / hitcircle) --------
+        // `OsuLegacySkinTransformer`: legacy skins draw an unnumbered
+        // `LegacyMainCirclePiece("sliderendcircle")` (falling back to
+        // `hitcircle`) at the snaked tail tip (and repeat end), riding the
+        // slider body alpha & HD fade.
+        if let Some(lg) = legacy
+            && let Some((end_circle, end_overlay)) = lg.sliderendcircle.or(lg.hitcircle)
+            && alpha > 0.003
+            && t < obj.end_time
+        {
+            let tail_pos = if obj.span_count % 2 == 1 {
+                obj.slider_ball_at(p1)
+            } else {
+                obj.slider_ball_at(p0)
+            };
+            let tail_screen = m.pf([tail_pos[0] + body_dx, tail_pos[1]]);
+            let w = end_circle.display_width() * s;
+            let h = end_circle.display_height() * s;
+            list.image(
+                assets.atlas,
+                end_circle.region,
+                tail_screen,
+                [w, h],
+                0.0,
+                obj.colour.opacity(alpha as f32),
+                Blend::Alpha,
+            );
+            if let Some(ov) = end_overlay {
+                let ow = ov.display_width() * s;
+                let oh = ov.display_height() * s;
+                list.image(
+                    assets.atlas,
+                    ov.region,
+                    tail_screen,
+                    [ow, oh],
+                    0.0,
+                    Colour::WHITE.opacity(alpha as f32),
+                    Blend::Alpha,
+                );
+            }
+        }
+
         // --- Head circle ---------------------------------------------------------------
         let (h_judged, h_hit, h_time) = match head {
             Some((time, hit)) => (true, hit, time),
             None => (false, false, 0.0),
         };
+        let has_legacy_head = legacy.is_some_and(|l| l.sliderstartcircle.is_some() || l.hitcircle.is_some());
         let head_alpha = if h_judged {
             if h_hit {
                 if !self.hit_animations {
@@ -1906,6 +2005,9 @@ impl SceneState {
                     // 覆写 UpdateHitStateTransforms —— 命中时继承整件
                     // 60ms Out 淡出(与 draw_circle 同款),压过分件动画。
                     value_at(t, h_time, h_time + 60.0, 1.0, 0.0, Easing::Out)
+                } else if has_legacy_head {
+                    // `LegacyMainCirclePiece`: 240ms Linear hit fade.
+                    value_at(t, h_time, h_time + 240.0, 1.0, 0.0, Easing::Linear)
                 } else {
                     // Same ArgonMainCirclePiece hit fade as circles: the whole
                     // piece (border included) fades out over 800 * 0.8 = 640ms,
@@ -1961,22 +2063,14 @@ impl SceneState {
             // of the whole slider's 240ms fade - the ball vanishes much
             // faster than the body ("intentionally pile on an extra
             // FadeOut to make it happen much faster").
-            let mut ball_alpha = (if legacy.is_some() {
+            let has_legacy_ball = legacy.is_some_and(|l| l.sliderball.is_some());
+            let mut ball_alpha = (if has_legacy_ball {
                 1.0
             } else {
                 value_at(t, obj.start_time, obj.start_time + 200.0, 0.0, 1.0, Easing::OutQuint)
             }) * alpha;
-            // `body_judged` is filled at load for the whole playback, not
-            // "already judged at t". Hide only once the playhead reaches
-            // the tail (`t >= bt`); otherwise every legacy ball (a skin
-            // that ships `sliderb0`) stays at alpha 0 for the entire slider.
             if body_judged && t >= bt {
-                // The end fade: ArgonSliderBall/DefaultSliderBall pile an
-                // extra FadeOut(duration/4 = 50ms, OutQuint); the legacy
-                // ball has no such override - it just rides the slider's
-                // own fade, and `LegacySliderBall.updateStateTransforms`
-                // hides it INSTANTLY at the tail judgement.
-                if legacy.is_some() {
+                if has_legacy_ball {
                     ball_alpha = 0.0;
                 } else {
                     ball_alpha *= value_at(t, bt, bt + 50.0, 1.0, 0.0, Easing::OutQuint);
@@ -1985,14 +2079,15 @@ impl SceneState {
             let ball_pos_screen = m.pf(obj.slider_ball_at(completion));
             let ball_r = OUTER_GRADIENT_SIZE * 0.5 * obj.scale * m.pf;
 
-            if let Some(lg) = legacy {
+            if let Some(lg) = legacy
+                && let Some(fc) = &lg.followcircle
+                && let Some(frame) = fc.frames.first().copied()
+            {
                 // LegacyFollowCircle: the sprite renders at half its
                 // authored size inside the ball area (ctor `Scale *= 0.5`)
-                // and animates its own scale/alpha.
-                if fc_alpha_now > 0.003
-                    && let Some(fc) = &lg.followcircle
-                    && let Some(frame) = fc.frames.first().copied()
-                {
+                // and rides the parent slider's end fade.
+                let fc_a = (fc_alpha_now * slider_end_fade) as f32;
+                if fc_a > 0.003 {
                     let frame = if fc.frames.len() > 1 {
                         fc.frame_at(t - obj.start_time)
                     } else {
@@ -2006,7 +2101,7 @@ impl SceneState {
                         ball_pos_screen,
                         [w, h],
                         0.0,
-                        Colour::WHITE.opacity(fc_alpha_now as f32),
+                        Colour::WHITE.opacity(fc_a),
                         Blend::Alpha,
                     );
                 }
@@ -2062,12 +2157,15 @@ impl SceneState {
                         let h = tex.display_height() * s;
                         list.image(assets.atlas, tex.region, ball_pos_screen, [w, h], rotation, colour.opacity(ball_alpha as f32), blend);
                     };
+                    // In lazer `LegacySliderBall` counter-rotates `sliderb-nd`
+                    // and `sliderb-spec` by `-appliedRotation` relative to the
+                    // `+rot` parent ball so they stay axis-aligned (0° in screen space).
                     if let Some(nd) = lg.sliderball_nd {
-                        draw_layer(list, nd, Colour::rgba_bytes(5, 5, 5, 255), -rot, Blend::Alpha);
+                        draw_layer(list, nd, Colour::rgba_bytes(5, 5, 5, 255), 0.0, Blend::Alpha);
                     }
                     draw_layer(list, frame, tint, rot, Blend::Alpha);
                     if let Some(spec) = lg.sliderball_spec {
-                        draw_layer(list, spec, Colour::WHITE, -rot, Blend::Additive);
+                        draw_layer(list, spec, Colour::WHITE, 0.0, Blend::Additive);
                     }
                 } else {
                     // ArgonSliderBall: circular container OUTER_GRADIENT_SIZE,
@@ -2323,10 +2421,19 @@ impl SceneState {
         let a = alpha as f32;
 
         // Legacy spinner (`LegacySpinner` + `LegacyOldStyleSpinner` /
-        // `LegacyNewStyleSpinner`): the skin's sprites laid out in
-        // stable's 640x480 window space.
-        if let Some(lg) = &self.legacy {
+        // `LegacyNewStyleSpinner`): only active when the skin provides
+        // `spinner-background` or `spinner-top` (`OsuLegacySkinTransformer.cs:276-284`);
+        // partial skins fall back to the Argon spinner.
+        if let Some(lg) = &self.legacy
+            && (lg.spinner_background.is_some() || lg.spinner_top.is_some())
+        {
             let hit_time = if judged && hit { Some(jt) } else { None };
+            let first_tick_time = game
+                .spinner_ticks
+                .iter()
+                .find(|&&(idx, _, _)| idx == obj.index)
+                .map(|&(_, tt, _)| tt)
+                .or(anim.spm_started);
             draw_spinner_legacy(
                 lg,
                 assets,
@@ -2342,6 +2449,8 @@ impl SceneState {
                 anim.bonus_score,
                 anim.bonus_flash,
                 hit_time,
+                self.hidden,
+                first_tick_time,
             );
             return;
         }
@@ -2624,6 +2733,8 @@ fn draw_spinner_legacy(
     bonus_score: i64,
     bonus_flash: Option<(f64, bool)>,
     hit_time: Option<f64>,
+    hidden: bool,
+    first_tick_time: Option<f64>,
 ) {
     let unit = m.win_unit();
     let centre = m.win([320.0, LEGACY_SPINNER_Y_CENTRE]);
@@ -2746,9 +2857,9 @@ fn draw_spinner_legacy(
         }
     }
 
-    // Approach circle (both styles): starts at 1.86x and ScaleTo's to 0.1x
-    // linearly over the spinner duration.
-    if let Some(approach) = lg.spinner_approachcircle {
+    // Approach circle (both styles): hidden under HD (`OsuModHidden.cs:80-85`),
+    // otherwise starts at 1.86x and ScaleTo's to 0.1x linearly over duration.
+    if !hidden && let Some(approach) = lg.spinner_approachcircle {
         let s = value_at(t, obj.start_time, obj.start_time + obj.duration, 1.86, 0.1, Easing::Linear) as f32;
         if std::env::var("SPINNER_DEBUG").is_ok() {
             eprintln!(
@@ -2775,18 +2886,22 @@ fn draw_spinner_legacy(
         let spm_scale = scale * 0.9;
         let glyph_h = digits.digits.iter().flatten().next().map(|d| d.display_height()).unwrap_or(0.0);
         let pos = m.win([320.0 + 80.0, 448.0 + 50.0 * (1.0 - spm_slide)]);
-        let centre_y = pos[1] + glyph_h * spm_scale * 0.5;
+        let centre_y = pos[1] + glyph_h * spm_scale * unit * 0.5;
         let text = (spm.trunc() as i64).to_string();
         draw_legacy_number(list, assets.atlas, digits, &text, [pos[0], centre_y], unit * spm_scale, Colour::WHITE.opacity(alpha), Blend::Alpha, NumAlign::Right);
     }
 
-    // "spin" sprite: fades in over the second half of the fade-in,
-    // fades out over min(400, duration) before the judgement time.
+    // "spin" sprite (`LegacySpinner.cs:206-213`): fades in over the second half
+    // of the fade-in, fades out over 300ms upon hitting the first spinner tick
+    // (and also over min(400, duration) before judgement time if never spun).
     if let Some(spin) = lg.spinner_spin {
         let jt = obj.end_time;
         let spin_fade_out = 400.0f64.min(obj.duration);
-        let spin_alpha = value_at(t, obj.start_time - obj.fade_in / 2.0, obj.start_time, 0.0, 1.0, Easing::Linear)
+        let mut spin_alpha = value_at(t, obj.start_time - obj.fade_in / 2.0, obj.start_time, 0.0, 1.0, Easing::Linear)
             * value_at(t, jt - spin_fade_out, jt, 1.0, 0.0, Easing::Linear);
+        if let Some(ft) = first_tick_time {
+            spin_alpha *= value_at(t, ft, ft + 300.0, 1.0, 0.0, Easing::Linear);
+        }
         if spin_alpha > 0.003 && t < jt {
             let pos = m.win([320.0, LEGACY_SPINNER_TOP_OFFSET + 335.0]);
             draw_sprite(list, spin, pos, 1.0, 0.0, Colour::WHITE.opacity(spin_alpha as f32 * alpha), Blend::Alpha);
@@ -2933,17 +3048,23 @@ fn draw_circle_piece_legacy(
     let s = obj.scale * m.pf;
     let x = t - ht;
 
-    // Sprite transforms: 1 -> 1.4 scale over 240ms Out when hit; the
-    // fade comes in through `alpha` (240ms linear on hit, 100ms miss).
-    let sprite_scale = if judged && hit {
+    // Sprite transforms (`LegacyMainCirclePiece.updateStateTransforms`):
+    // circle + overlay scale `1 -> 1.4` over 240ms Out and fade over 240ms
+    // (already folded into `alpha`). For v2.0+ skins the number stays at 1.0x
+    // and fades over 60ms (240/4) instead of 240ms; for v1.0 skins the number
+    // pops 1 -> 1.4 and fades over 240ms along with the sprites. Because `alpha`
+    // already carries the 240ms hit fade (and 60ms when `!hit_animations`),
+    // we recover the pre-hit-fade base alpha for v2.0+ numbers so they fade
+    // ONCE over 60ms instead of double-fading.
+    let sprite_scale = if judged && hit && hit_animations {
         value_at(x, 0.0, 240.0, 1.0, 1.4, Easing::Out) as f32
     } else {
         1.0
     };
 
-    // `LegacyColourCompatibility.DisallowZeroAlpha` - near-black accents
-    // are lifted so the tint never disappears.
-    let tint = Colour::rgb(accent.r.max(0.05), accent.g.max(0.05), accent.b.max(0.05));
+    // `LegacyColourCompatibility.DisallowZeroAlpha` only guards alpha == 0,
+    // never lifts dark/saturated RGB channels.
+    let tint = accent;
 
     let draw_sprite = |list: &mut DrawList, tex: SkinTexture, colour: Colour| {
         let w = tex.display_width() * s * sprite_scale;
@@ -2954,37 +3075,58 @@ fn draw_circle_piece_legacy(
     draw_sprite(list, circle, tint);
 
     // `HitCircleOverlayAboveNumber`: 1 = overlay covers the digits
-    // (default). 0 = digits are painted last and stay visible. Starter
-    // Light sets this to 0; drawing the overlay last was hiding the number
-    // on slider heads.
+    // (default). 0 = digits are painted last and stay visible.
     let draw_number = |list: &mut DrawList| {
-        let Some(digits) = &lg.hitcircle_digits else { return };
         if number == 0 {
             return;
         }
-        let number_alpha = if judged && hit && hit_animations {
-            if lg.version > 1.0 {
-                value_at(x, 0.0, 240.0 / 4.0, 1.0, 0.0, Easing::Linear) as f32
-            } else {
-                value_at(x, 0.0, 240.0, 1.0, 0.0, Easing::Linear) as f32
-            }
+        let number_scale = if judged && hit && hit_animations && lg.version <= 1.0 {
+            sprite_scale
         } else {
             1.0
         };
-        if number_alpha <= 0.003 {
+        let num_alpha = if judged && hit && hit_animations && lg.version > 1.0 {
+            let parent_fade = value_at(x, 0.0, 240.0, 1.0, 0.0, Easing::Linear) as f32;
+            let pre_fade = if parent_fade > 1e-4 { (alpha / parent_fade).min(1.0) } else { 0.0 };
+            pre_fade * value_at(x, 0.0, 240.0 / 4.0, 1.0, 0.0, Easing::Linear) as f32
+        } else {
+            alpha
+        };
+        if num_alpha <= 0.003 {
             return;
         }
-        draw_legacy_number(
-            list,
-            assets.atlas,
-            digits,
-            &number.to_string(),
-            centre,
-            s * sprite_scale,
-            Colour::WHITE.opacity(alpha * number_alpha),
-            Blend::Alpha,
-            NumAlign::Centre,
-        );
+        if let Some(digits) = &lg.hitcircle_digits {
+            // `OsuLegacySkinTransformer.cs:268`: stable applies a blanket 0.8x
+            // scale to hitcircle combo number fonts.
+            const HITCIRCLE_TEXT_SCALE: f32 = 0.8;
+            draw_legacy_number(
+                list,
+                assets.atlas,
+                digits,
+                &number.to_string(),
+                centre,
+                s * HITCIRCLE_TEXT_SCALE * number_scale,
+                Colour::WHITE.opacity(num_alpha),
+                Blend::Alpha,
+                NumAlign::Centre,
+            );
+        } else {
+            // Fallback when the legacy skin ships no `default-0..9` font.
+            let num_text = number.to_string();
+            let font_px = 40.0 * s * number_scale;
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.semibold,
+                false,
+                &num_text,
+                centre,
+                font_px,
+                Colour::WHITE.opacity(num_alpha),
+                0.0,
+                Blend::Alpha,
+            );
+        }
     };
     let draw_overlay = |list: &mut DrawList| {
         if let Some(overlay) = overlay {
@@ -4072,11 +4214,16 @@ fn draw_judgement_text(
     // WITHOUT the scale transforms; single sprites pop: hits 0.6 -> 1.1
     // (0.8x120ms) -> hold -> 0.9 -> 0.95 -> 1.0, misses 1.6 -> 1 over
     // 100ms In with the v2.0+ rise/fall and a random +-8.6 deg tilt.
-    // Missed ticks (LargeTickMiss/IgnoreMiss) get the reduced animation.
-    if let Some(lg) = legacy
-        && let Some(idx) = judgement_index(ev.result)
-        && let Some(anim) = &lg.judgement[idx]
-    {
+    // Legacy judgement (`LegacySkin.cs:627-651`, `OsuLegacySkinTransformer.cs:132-163`):
+    // `Miss` -> `hit0`, `LargeTickMiss` -> `slidertickmiss`, `IgnoreMiss` -> `sliderendmiss`
+    // (never `hit0`!). When a skin omits `slidertickmiss`/`sliderendmiss`, we fall through
+    // to Argon's tick-miss display instead of drawing a giant `hit0` X.
+    let legacy_anim = legacy.and_then(|lg| match ev.result {
+        HitResult::LargeTickMiss => lg.judgement_tick_miss.as_ref().map(|a| (lg, a)),
+        HitResult::IgnoreMiss => lg.judgement_end_miss.as_ref().map(|a| (lg, a)),
+        r => judgement_index(r).and_then(|idx| lg.judgement[idx].as_ref().map(|a| (lg, a))),
+    });
+    if let Some((lg, anim)) = legacy_anim {
         let frame = anim.frame_at(x.max(0.0));
         let fade_in_length = 120.0f64;
         let fade_out_delay = 500.0f64;
@@ -4127,14 +4274,17 @@ fn draw_judgement_text(
                         + tilt * value_at(x, fade_in_length, fade_out_delay + fade_out_length, 0.0, 1.0, Easing::In) as f32;
                 }
             } else {
-                // 0.6 -> 1.1 over 96ms, hold to 120ms, 0.9 over 24ms,
-                // jump to 0.95, then 1.0 over 24ms.
+                // `LegacyJudgementPieceOld.cs:87-96`: 0.6 -> 1.1 over 96ms,
+                // HOLD 1.1 over 96..120ms, 1.1 -> 0.9 over 120..144ms,
+                // jump to 0.95 then 1.0 over 144..168ms.
                 scale = if x < 96.0 {
                     value_at(x, 0.0, 96.0, 0.6, 1.1, Easing::Linear)
                 } else if x < 120.0 {
-                    value_at(x, 96.0, 120.0, 1.1, 0.9, Easing::Linear)
+                    1.1
                 } else if x < 144.0 {
-                    value_at(x, 120.0, 144.0, 0.95, 1.0, Easing::Linear)
+                    value_at(x, 120.0, 144.0, 1.1, 0.9, Easing::Linear)
+                } else if x < 168.0 {
+                    value_at(x, 144.0, 168.0, 0.95, 1.0, Easing::Linear)
                 } else {
                     1.0
                 };
@@ -4261,8 +4411,7 @@ fn draw_approach_circle(
     // over the preempt, tinted with the combo colour (DisallowZeroAlpha).
     let scale = value_at(t, appear, obj.start_time, 4.0, 1.0, Easing::Linear) as f32;
     let centre = m.pf([obj.position[0] + dx, obj.position[1]]);
-    let c = obj.colour;
-    let col = Colour::rgb(c.r.max(0.05), c.g.max(0.05), c.b.max(0.05)).opacity(alpha as f32);
+    let col = obj.colour.opacity(alpha as f32);
 
     // Legacy: the skin's `approachcircle` sprite at its authored size
     // (`LegacyApproachCircle`, same tint and 4x -> 1x scaling).

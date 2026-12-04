@@ -145,11 +145,9 @@ pub fn decode_skin_configuration(content: &str) -> SkinConfiguration {
         let line = line.trim_end();
 
         if line.starts_with('[') && line.ends_with(']') && line.len() > 2 {
-            match Section::parse(&line[1..line.len() - 1]) {
-                Some(s) => section = s,
-                // Unknown section: lazer logs and keeps the current one.
-                None => {}
-            }
+            // C# `Enum.TryParse(..., out section)` sets `section = default(Section)`
+            // (`Section.General`) when the section header is unknown.
+            section = Section::parse(&line[1..line.len() - 1]).unwrap_or(Section::General);
             continue;
         }
 

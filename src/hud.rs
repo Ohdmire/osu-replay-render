@@ -858,26 +858,42 @@ impl HudState {
         // --- Combo counter (bottom-left, scale 1.3) --------------------------------
         // ArgonComboCounter: newScale = clamp(current * (increase ? 1.1 :
         // 0.8), 0.6, 1.4), then ScaleTo(1, 500/2000, OutQuint). `current` is
-        // the LIVE scale at the moment of the change. The state machine
-        // consumes the combo timeline EVENT BY EVENT (stamped at each
-        // judgement time) - per-frame final values would skip the
-        // `combo == 0` tick when the next +1 shares its timestamp.
+        // the LIVE scale at the moment of the change (`ev.time`). The state
+        // machine consumes the combo timeline EVENT BY EVENT (stamped at each
+        // judgement time) - per-frame final values would skip the `combo == 0`
+        // tick when the next +1 shares its timestamp.
         let ev_n = game.score_events.partition_point(|ev| ev.time <= t);
         if self.combo_events_done > ev_n {
-            self.combo_events_done = ev_n;
+            // Rewind / backward seek: replay cleanly from the start so scale,
+            // flash, roll, and legacy pop states match forward playback.
+            self.combo_events_done = 0;
+            self.last_combo = 0;
+            self.last_combo_time = f64::NEG_INFINITY;
+            self.combo_scale_anim = None;
+            self.combo_scale_now = 1.0;
+            self.combo_flash = None;
+            self.combo_roll = Rolling::new();
+            self.l_combo = LegacyCombo::new();
         }
         for ev in &game.score_events[self.combo_events_done..ev_n] {
             if legacy_combo {
+                self.l_combo.tick(ev.time);
                 self.l_combo.update(ev.combo, ev.time);
             } else if ev.combo != self.last_combo {
+                let scale_at_ev = match self.combo_scale_anim {
+                    Some((a, b, from, to, e)) => value_at(ev.time, a, b, from, to, e),
+                    None => 1.0,
+                };
                 let increase = ev.combo > self.last_combo;
                 let is_miss = self.last_combo > 1 && ev.combo == 0;
-                let new_scale = (self.combo_scale_now * if increase { 1.1 } else { 0.8 }).clamp(0.6, 1.4);
+                let new_scale = (scale_at_ev * if increase { 1.1 } else { 0.8 }).clamp(0.6, 1.4);
                 let dur = if is_miss { 2000.0 } else { 500.0 };
                 self.combo_scale_anim = Some((ev.time, ev.time + dur, new_scale, 1.0, Easing::OutQuint));
+                self.combo_scale_now = new_scale;
                 if is_miss {
                     self.combo_flash = Some(ev.time);
                 }
+                self.combo_roll.update(ev.time);
                 self.combo_roll.set(ev.combo as f64, ev.time);
                 self.last_combo = ev.combo;
                 self.last_combo_time = ev.time;
@@ -899,17 +915,19 @@ impl HudState {
 
             // Visible from the start (lazer draws "0x" before the first
             // object; nothing hides the counter at 0). Component Scale 1.3
-            // (ArgonSkin), BottomLeft anchor + Position (36, -66): the text
-            // BOX bottom sits on the -66 line, so the box centre is half a
-            // 30-unit box (scaled) above it.
+            // (ArgonSkin), BottomLeft anchor + Position (36, -66), with
+            // `ArgonCounterTextComponent(Anchor.TopLeft, "COMBO")`:
+            // `ShowLabel = true` puts the 12-unit label above `NumberContainer`
+            // (`Y = 12`), and `NumberContainer` scales from its TopLeft corner.
             let combo_cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * 1.3 * m.virt };
-            let base = m.virt([36.0, 768.0 - 66.0]);
-            let cy = base[1] - COUNTER_BOX * 1.3 * 0.5 * m.virt;
+            let base_x = 36.0 * m.virt;
+            let bottom_y = m.screen_h - 66.0 * m.virt;
+            let num_top_y = bottom_y - COUNTER_BOX * 1.3 * m.virt;
             let text = format!("{}x", self.combo_roll.display.round() as i64);
-            // `FlashColour(Color4.Red, duration, OutQuint)` on a miss:
+            // `Text.FlashColour(Color4.Red, duration, OutQuint)` on a miss:
             // instant red, easing back to white over the SAME duration as
-            // the scale ease (2000ms). The transform survives later combo
-            // increases, hence the independent timestamp.
+            // the scale ease (2000ms). Affects both the "COMBO" label and the
+            // digits; survives later combo increases.
             let col = match self.combo_flash {
                 Some(ft) if t < ft + 2000.0 => {
                     let f = value_at(t, ft, ft + 2000.0, 1.0, 0.0, Easing::OutQuint) as f32;
@@ -917,10 +935,27 @@ impl HudState {
                 }
                 _ => Colour::WHITE,
             };
-            // Left-anchored: measure with the same slot widths draw_right
-            // places glyphs with.
+            // "COMBO" label (`OsuFont.Torus.With(size: 12, Bold)`, `Blue0`
+            // `#99DDFF`, `Margin.Left = 2.5`), multiplied by `Text.Colour`.
+            let label_size = 12.0 * 1.3 * m.virt;
+            let (lw, ltop, lbot) = ttf_measure(assets.bold, "COMBO", label_size, 0.0);
+            let blue0 = Colour::from_hex(0x99DDFF);
+            let label_col = Colour::rgb(blue0.r * col.r, blue0.g * col.g, blue0.b * col.b).opacity(col.a);
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.bold,
+                true,
+                "COMBO",
+                [base_x + 2.5 * 1.3 * m.virt + lw * 0.5, num_top_y - 12.0 * 1.3 * m.virt + (lbot - ltop) * 0.5],
+                label_size,
+                label_col,
+                0.0,
+                Blend::Alpha,
+            );
+            // Left- and top-anchored (`NumberContainer` Anchor/Origin = TopLeft).
             let width = combo_cd.run_width(&text, combo_scale as f32);
-            combo_cd.draw_right(list, &text, base[0] + width, cy, combo_scale as f32, col, Blend::Alpha);
+            combo_cd.draw_top(list, &text, base_x + width, num_top_y, combo_scale as f32, col, Blend::Alpha);
         }
 
         // --- Song progress circle (`LegacySongProgress`) ------------------------
@@ -1651,21 +1686,37 @@ impl DigitFont {
         self.glyph(c).map(|t| t.display_width()).unwrap_or(0.0)
     }
 
-    /// Glyph advance in font units (texture px ÷ @2x).
+    /// Slot width of a single glyph before inter-glyph overlap.
+    fn slot_w(&self, c: char, fixed_width: bool) -> f32 {
+        if fixed_width && c.is_ascii_digit() { self.tex_w('5') } else { self.tex_w(c) }
+    }
+
+    /// Glyph advance in font units (texture px ÷ @2x); `Spacing = (-overlap, 0)`
+    /// applies between glyphs (`LegacySpriteText`).
     fn advance(&self, c: char, fixed_width: bool) -> f32 {
-        let w = if fixed_width && c.is_ascii_digit() { self.tex_w('5') } else { self.tex_w(c) };
-        (w - self.overlap).max(0.0)
+        self.slot_w(c, fixed_width) - self.overlap
     }
 
+    /// Total bounds width (`TextBuilder.Bounds` semantics: spacing applies only
+    /// BETWEEN glyphs, so the final glyph retains its full slot width).
     fn run_width(&self, text: &str, fixed_width: bool) -> f32 {
-        text.chars().map(|c| self.advance(c, fixed_width)).sum()
+        let mut total = 0.0f32;
+        let mut count = 0usize;
+        for c in text.chars() {
+            total += self.slot_w(c, fixed_width);
+            count += 1;
+        }
+        if count > 1 {
+            total -= self.overlap * (count - 1) as f32;
+        }
+        total.max(0.0)
     }
 
-    /// Draws the run with its LAST glyph's advance slot ending at
-    /// `right_x` (Origin TopRight), glyph boxes bottom-aligned on
-    /// `baseline_y` (`UseFullGlyphHeight = false` bottom-baseline layout).
+    /// Draws the run with its LAST glyph's slot ending at `right_x` (Origin
+    /// TopRight), fixed-width digits centred inside their `'5'`-wide slot, and
+    /// glyph boxes bottom-aligned on `baseline_y`.
     /// `k` converts font units to screen px (component scale included).
-    /// Returns the run's total advance in font units.
+    /// Returns the run's total bounds width in font units.
     #[allow(clippy::too_many_arguments)]
     fn draw_right(
         &self,
@@ -1681,10 +1732,11 @@ impl DigitFont {
         let total = self.run_width(text, true);
         let mut pen = right_x - total * k;
         for c in text.chars() {
+            let slot = self.slot_w(c, true) * k;
             if let Some(tex) = self.glyph(c) {
                 let w = tex.display_width() * k;
                 let h = tex.display_height() * k;
-                list.image(atlas, tex.region, [pen + w * 0.5, baseline_y - h * 0.5], [w, h], 0.0, colour, blend);
+                list.image(atlas, tex.region, [pen + slot * 0.5, baseline_y - h * 0.5], [w, h], 0.0, colour, blend);
             }
             pen += self.advance(c, true) * k;
         }
@@ -1707,10 +1759,11 @@ impl DigitFont {
     ) -> f32 {
         let mut pen = left_x;
         for c in text.chars() {
+            let slot = self.slot_w(c, fixed_width) * k;
             if let Some(tex) = self.glyph(c) {
                 let w = tex.display_width() * k;
                 let h = tex.display_height() * k;
-                list.image(atlas, tex.region, [pen + w * 0.5, baseline_y - h * 0.5], [w, h], 0.0, colour, blend);
+                list.image(atlas, tex.region, [pen + slot * 0.5, baseline_y - h * 0.5], [w, h], 0.0, colour, blend);
             }
             pen += self.advance(c, fixed_width) * k;
         }
@@ -1821,16 +1874,19 @@ impl LegacyCombo {
             return;
         }
         if current == 0 && self.prev > 0 {
-            // onCountRolling: proportional roll to 0
-            // (`difference * 20ms`, linear `TransformTo`). The text
-            // stays opaque (Show() per rolled step) until the roll
-            // lands on 0, which starts the 100ms fade.
-            self.roll = Some((t, self.displayed, 0.0, (self.displayed * 20.0).max(1.0)));
+            // `onCountRolling`: cancel any pending delayed +1 without killing
+            // in-flight `popOutCount` / `small_pop` transforms. When `displayed`
+            // is still 0 (0 -> 1 -> 0 within 160ms), lazer fades out directly
+            // over 100ms (`LegacyDefaultComboCounter.cs:229-230`).
             self.pending_step = None;
-            self.big_pop = None;
-            self.small_pop = None;
-            self.alpha = 1.0;
-            self.zero_fade = None;
+            if self.displayed <= 0.0 {
+                self.roll = None;
+                self.zero_fade = Some(t);
+            } else {
+                self.roll = Some((t, self.displayed, 0.0, (self.displayed * 20.0).max(1.0)));
+                self.alpha = 1.0;
+                self.zero_fade = None;
+            }
         } else if current == self.prev + 1 {
             // updateCount's non-rolling path first completes any running
             // roll and snaps `DisplayedCount = prev` (FinishTransforms).
@@ -2066,10 +2122,9 @@ impl HudState {
         let right = m.screen_w - 17.0 * v;
         let baseline = m.virt([0.0, top_units])[1] + font.max_digit_h() * k;
         // The scaled quad width the song-progress circle anchors to:
-        // framework's `TextBuilder.Bounds` keep the last glyph's FULL
-        // advance (spacing only applies BETWEEN glyphs), one overlap wider
-        // than the run's advance sum.
-        self.l_acc_w = (font.run_width(&text, true) + font.overlap) * 0.6 * 0.96;
+        // `run_width` already uses framework `TextBuilder.Bounds` semantics
+        // (overlap only between glyphs).
+        self.l_acc_w = font.run_width(&text, true) * 0.6 * 0.96;
         font.draw_right(list, assets.atlas, &text, right, baseline, k, Colour::WHITE, Blend::Alpha);
     }
 
@@ -2090,19 +2145,22 @@ impl HudState {
         let v = m.virt;
         let k = 1.28 * v;
         let left = 10.0 * v;
-        let baseline = m.virt([0.0, 768.0 - 10.0])[1];
+        let baseline = m.screen_h - 10.0 * v;
+        let h_unit = font.max_digit_h();
+        // `LegacyDefaultComboCounter.updateLayout`:
+        // `OriginPosition = (0 | 3, 0.625 * H + 9)`, `Position = (0, -0.375 * H + 9)`.
+        // Distance from the scale origin down to the text box bottom is
+        // `0.375 * H - 9`, so scaling by `s` shifts the box bottom by
+        // `(s - 1) * (0.375 * H - 9)` in counter-local units (`* k` on screen).
+        let origin_to_bottom = 0.375 * h_unit - 9.0;
         let text = |value: i32| format!("{}x", value);
 
         // Additive pop-out behind (`popOutCount`): text of the burst value,
-        // scale 1.56 → 1 and alpha .6 → 0 over 300ms, linear. Lazer gives
-        // the burst `OriginPosition = (3, 0.625H+9)` ("in stable, the
-        // bigger pop out scales a bit to the left") with the same Position
-        // as the displayed text, so its box sits 3 units LEFT of the
-        // display and the scale origin sits 6 units above the box bottom —
-        // scaled, the box left is `10-3s` and bottom `752+6s`.
+        // scale 1.56 → 1 and alpha .6 → 0 over 300ms, linear. `OriginPosition.X = 3`
+        // shifts its left edge by `-3 * s` in counter-local units (`* k`).
         if let Some((start, value)) = big_pop {
             let x = t - start;
-            if x < 300.0 {
+            if x >= 0.0 && x < 300.0 {
                 let s = value_at(x, 0.0, 300.0, 1.56, 1.0, Easing::Linear) as f32;
                 let a = value_at(x, 0.0, 300.0, 0.6, 0.0, Easing::Linear) as f32;
                 if a > 0.004 {
@@ -2110,8 +2168,8 @@ impl HudState {
                         list,
                         assets.atlas,
                         &text(value),
-                        (10.0 - 3.0 * s) * v,
-                        (768.0 - 10.0 - 6.0 + 6.0 * s) * v,
+                        left - 3.0 * s * k,
+                        baseline + (s - 1.0) * origin_to_bottom * k,
                         k * s,
                         Colour::WHITE.opacity(a),
                         Blend::Additive,
@@ -2121,13 +2179,13 @@ impl HudState {
             }
         }
 
-        if alpha > 0.004 && (displayed > 0 || roll_active) {
+        if alpha > 0.004 && (displayed > 0 || roll_active || combo.zero_fade.is_some()) {
             font.draw_left(
                 list,
                 assets.atlas,
                 &text(displayed as i32),
                 left,
-                baseline,
+                baseline + (small_scale - 1.0) * origin_to_bottom * k,
                 k * small_scale,
                 Colour::WHITE.opacity(alpha),
                 Blend::Alpha,
@@ -2262,8 +2320,9 @@ impl HudState {
             list.image(assets.atlas, marker.region, [marker_x, marker_y], [mw, mh], 0.0, tint, blend);
 
             // Flash: copy of the current marker texture bursting out
-            // (`explode.Blending = isEpic ? Additive : Inherit`,
-            // scale 1 → 2 epic / 1.6 normal, FadeOutFromOne, 120ms Out).
+            // (`LegacyHealthDisplay.cs:155,223-240`: `explode` stays White —
+            // only `Main` is tinted by `getFillColour`, so low-HP flashes don't
+            // turn black; scale 1 → 2 epic / 1.6 normal, FadeOutFromOne, 120ms Out).
             if let Some((start, epic)) = state.flash {
                 let x = t - start;
                 if x >= 0.0 && x < 120.0 {
@@ -2277,7 +2336,7 @@ impl HudState {
                         [marker_x, marker_y],
                         [ew, eh],
                         0.0,
-                        tint.opacity(a),
+                        Colour::WHITE.opacity(a),
                         if epic { Blend::Additive } else { Blend::Alpha },
                     );
                 }
@@ -2297,7 +2356,7 @@ impl HudState {
         let v = m.virt;
 
         const BOX: f32 = 46.0;
-        const SPACING: f32 = 1.8;
+        const SPACING: f32 = 1.2;
 
         let state = key_state_at(game, t);
         let counts = key_counts_at(game, t);
@@ -2306,6 +2365,9 @@ impl HudState {
         let mut rows: [(bool, f32, bool, u32); 3] = [(false, 1.0, false, 0); 3];
         for k in 0..3 {
             let anim = &mut self.l_keys[k];
+            if counts[k] == 0 && !state[k] {
+                anim.activated = false;
+            }
             if state[k] != anim.pressed {
                 if state[k] {
                     anim.press_t = t;
@@ -2314,12 +2376,15 @@ impl HudState {
                     anim.release_t = t;
                 }
                 anim.pressed = state[k];
+            } else if counts[k] > 0 {
+                anim.activated = true;
             }
-            // Container squash while pressed (160ms Out both ways).
+            // Container squash while pressed (`LegacyKeyCounter.cs:106`: 0.8x,
+            // 160ms Out both ways, scaling both sprite and count text).
             let press_s = if anim.pressed {
-                value_at(t, anim.press_t, anim.press_t + 160.0, 1.0, 0.75, Easing::Out)
+                value_at(t, anim.press_t, anim.press_t + 160.0, 1.0, 0.8, Easing::Out)
             } else {
-                value_at(t, anim.release_t, anim.release_t + 160.0, 0.75, 1.0, Easing::Out)
+                value_at(t, anim.release_t, anim.release_t + 160.0, 0.8, 1.0, Easing::Out)
             } as f32;
             rows[k] = (anim.pressed, press_s, anim.activated, counts[k]);
         }
@@ -2331,27 +2396,15 @@ impl HudState {
         // Display container: CentreRight anchor, TopRight origin, (0, -64).
         let tr = [m.screen_w, m.screen_h * 0.5 - 64.0 * v];
 
-        // Background strip: Sprite anchored TopRight/origin TopLeft,
-        // Scale (1.05, 1), Rotation 90 - scale applies first, then the
-        // Background strip: `Sprite { Anchor TopRight, Origin TopLeft,
-        // Scale (1.05, 1), Rotation 90 }`. Verified against framework
-        // source (`DrawInfo.ApplyTransform` + `MatrixExtensions.RotateFromLeft`,
-        // row-vector: point -> scale -> rotate -> translate; +90° maps
-        // (x, y) -> (-y, x), clockwise on the y-down screen):
-        // local [0..sx]x[0..sy] (Origin TopLeft) lands on bbox
-        // x[pivot.x - sy, pivot.x], y[pivot.y, pivot.y + sx] - i.e. the
-        // texture WIDTH runs DOWN (u axis -> (0,1)) and the HEIGHT runs
-        // LEFT (v axis -> (-1, 0)); the texture's top edge hugs the
-        // container's right edge.
         if let Some(bg) = hud.input_bg.as_ref() {
             let w = bg.display_width() * 1.05 * v; // u: vertical length
             let h = bg.display_height() * v;       // v: horizontal thickness
-            let centre = [tr[0] - h * 0.5, tr[1] + w * 0.5];
+            let centre = [tr[0] + 1.0 * v - h * 0.5, tr[1] + w * 0.5];
             list.image(assets.atlas, bg.region, centre, [w, h], 90.0, Colour::WHITE, Blend::Alpha);
         }
 
-        // Key flow: TopRight anchor, X -1.5, Y +7, vertical, spacing 1.8.
-        let flow_tr = [tr[0] - 1.5 * v, tr[1] + 7.0 * v];
+        // Key flow (`LegacyKeyCounterDisplay.cs`): X = 0, Y = 7.35, spacing = 1.2.
+        let flow_tr = [tr[0], tr[1] + 7.35 * v];
 
         for k in 0..3 {
             let (pressed, press_s, activated, count) = rows[k];
@@ -2369,19 +2422,18 @@ impl HudState {
             }
 
             // Overlay text: key name until the first press, then the
-            // cumulative count (`ScoreEntry` digits), centred in the box.
-            // Deviation: lazer blanks the box when the skin ships no
-            // entry digits (`LegacyGlyphStore` finds nothing); we keep the
-            // key NAME instead of losing the count display entirely.
+            // cumulative count (`ScoreEntry` digits), centred in the box and
+            // scaled with `press_s` (`keyContainer` wraps both sprite and text).
             let show_name = !activated || hud.entry.is_none();
             if !show_name {
                 let font = hud.entry.as_ref().unwrap();
                 let text = format!("{}", count);
-                let run_w = font.run_width(&text, false) * v;
-                let baseline = centre[1] + font.max_digit_h() * 0.5 * v;
-                font.draw_left(list, assets.atlas, &text, centre[0] - run_w * 0.5, baseline, v, text_colour, Blend::Alpha, false);
+                let tk = v * press_s;
+                let run_w = font.run_width(&text, false) * tk;
+                let baseline = centre[1] + font.max_digit_h() * 0.5 * tk;
+                font.draw_left(list, assets.atlas, &text, centre[0] - run_w * 0.5, baseline, tk, text_colour, Blend::Alpha, false);
             } else {
-                let size = 20.0 * v;
+                let size = 20.0 * v * press_s;
                 draw_ttf_text(
                     list,
                     assets.atlas,
@@ -2526,5 +2578,23 @@ mod tests {
         assert!(c.alpha > 0.0 && c.alpha < 1.0, "落地后 100ms 淡出进行中");
         c.tick(1600.0);
         assert_eq!(c.alpha, 0.0, "淡出完成");
+    }
+
+    #[test]
+    fn legacy_combo_break_preserves_pop_and_zero_to_one_fades_cleanly() {
+        let mut c = LegacyCombo::new();
+        // 0 -> 1 then miss 50ms later (before 160ms delayed +1 fires):
+        // big_pop must survive and zero_fade starts directly without bogus roll.
+        c.update(1, 100.0);
+        assert_eq!(c.big_pop, Some((100.0, 1)));
+        c.tick(150.0);
+        c.update(0, 150.0);
+        assert_eq!(c.big_pop, Some((100.0, 1)), "break must not kill in-flight big_pop");
+        assert!(c.roll.is_none(), "displayed == 0 should not create a bogus roll");
+        assert_eq!(c.zero_fade, Some(150.0), "0 -> 1 -> 0 fades out directly over 100ms");
+        c.tick(200.0);
+        assert!((c.alpha - 0.5).abs() < 1e-6);
+        c.tick(250.0);
+        assert_eq!(c.alpha, 0.0);
     }
 }

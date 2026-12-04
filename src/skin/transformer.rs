@@ -23,9 +23,16 @@ use super::{Skin, SkinTextureSource};
 pub struct ResolvedSkin {
     legacy: Option<LegacySkin>,
     builtin: ArgonSkin,
+    argon_pro_samples: bool,
 }
 
 impl ResolvedSkin {
+    /// Select ArgonPro (`true`, default) vs plain Argon (`false`) for built-in
+    /// sample resolution (`--skin argon-pro` vs `--skin argon`).
+    pub fn set_argon_pro_samples(&mut self, argon_pro: bool) {
+        self.argon_pro_samples = argon_pro;
+    }
+
     /// The user legacy skin, when one is loaded.
     pub fn legacy(&self) -> Option<&LegacySkin> {
         self.legacy.as_ref()
@@ -77,6 +84,10 @@ impl Skin for ResolvedSkin {
 
     fn is_legacy(&self) -> bool {
         self.legacy.is_some()
+    }
+
+    fn use_argon_pro_samples(&self) -> bool {
+        self.argon_pro_samples
     }
 
     /// Ask the user skin first; on a miss fall back to the default skin
@@ -158,9 +169,9 @@ pub fn load_skin(path: Option<&Path>) -> Result<ResolvedSkin, String> {
                 legacy.configuration().effective_legacy_version(),
                 legacy.texture_count()
             );
-            Ok(ResolvedSkin { legacy: Some(legacy), builtin })
+            Ok(ResolvedSkin { legacy: Some(legacy), builtin, argon_pro_samples: true })
         }
-        None => Ok(ResolvedSkin { legacy: None, builtin }),
+        None => Ok(ResolvedSkin { legacy: None, builtin, argon_pro_samples: true }),
     }
 }
 
