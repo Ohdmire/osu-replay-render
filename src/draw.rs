@@ -267,6 +267,10 @@ pub const MODE_SPINNER_GLOW: f32 = 17.0;
 pub const MODE_RRECT_SHADOW: f32 = 18.0;
 /// Rounded-rectangle border only (`BorderThickness`), colour2.x = width.
 pub const MODE_RRECT_BORDER: f32 = 19.0;
+/// `ArgonHealthDisplayBar` (`sh_ArgonBarPath.fs` + `sh_ArgonBarPathUtils.h`).
+pub const MODE_ARGON_BAR: f32 = 20.0;
+/// `ArgonHealthDisplayBackground` (`sh_ArgonBarPathBackground.fs`).
+pub const MODE_ARGON_BAR_BG: f32 = 21.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -592,6 +596,112 @@ impl DrawList {
             corner([hw + pad, -hh - pad], top),
             corner([hw + pad, hh + pad], bottom),
             corner([-hw - pad, hh + pad], bottom),
+        ]);
+    }
+
+    /// Sheared rounded rectangle with top-left origin (`ArgonWedgePiece`:
+    /// `Shear = (shear_x, 0)`, `CornerRadius = radius`, vertical gradient).
+    /// Matches osu-framework `DrawInfo.ApplyTransform` (`ShearFromLeft(-shear)`):
+    /// local `(x, y)` maps to `(top_left.x + x - shear_x * y, top_left.y + y)`.
+    pub fn sheared_rounded_rect(
+        &mut self,
+        top_left: [f32; 2],
+        size: [f32; 2],
+        shear_x: f32,
+        radius: f32,
+        top: Colour,
+        bottom: Colour,
+        blend: Blend,
+    ) {
+        let hw = size[0] * 0.5;
+        let hh = size[1] * 0.5;
+        let pad = 1.5;
+        let corner = |lx: f32, ly: f32, col: Colour| {
+            let x = lx + hw;
+            let y = ly + hh;
+            Vertex {
+                pos: [top_left[0] + x - shear_x * y, top_left[1] + y],
+                local: [lx, ly],
+                color: [col.r, col.g, col.b, col.a],
+                color2: [hw, hh, 0.0, 0.0],
+                uv: [0.0; 4],
+                aux: [MODE_ROUNDED, radius, 0.0, 0.0],
+            }
+        };
+        self.set_blend(blend);
+        self.quad([
+            corner(-hw - pad, -hh - pad, top),
+            corner(hw + pad, -hh - pad, top),
+            corner(hw + pad, hh + pad, bottom),
+            corner(-hw - pad, hh + pad, bottom),
+        ]);
+    }
+
+    /// `ArgonHealthDisplayBackground` (`sh_ArgonBarPathBackground.fs`):
+    /// curved track in local virtual coordinates `size_local`, mapped onto
+    /// the screen quad `[top_left_screen, top_left_screen + size_screen]`.
+    pub fn argon_health_bg(
+        &mut self,
+        top_left_screen: [f32; 2],
+        size_screen: [f32; 2],
+        size_local: [f32; 2],
+        path_radius: f32,
+    ) {
+        let [x0, y0] = top_left_screen;
+        let [sw, sh] = size_screen;
+        let [lw, lh] = size_local;
+        let corner = |px: f32, py: f32, lx: f32, ly: f32| Vertex {
+            pos: [px, py],
+            local: [lx, ly],
+            color: [1.0, 1.0, 1.0, 1.0],
+            color2: [0.0; 4],
+            uv: [lw, lh, 0.0, 1.0],
+            aux: [MODE_ARGON_BAR_BG, path_radius, 0.0, 0.0],
+        };
+        self.set_blend(Blend::Alpha);
+        self.quad([
+            corner(x0, y0, 0.0, 0.0),
+            corner(x0 + sw, y0, lw, 0.0),
+            corner(x0 + sw, y0 + sh, lw, lh),
+            corner(x0, y0 + sh, 0.0, lh),
+        ]);
+    }
+
+    /// `ArgonHealthDisplayBar` (`sh_ArgonBarPath.fs`): curved health/glow
+    /// segment over `progress_range` in local virtual coordinates `size_local`,
+    /// with horizontal vertex-alpha gradient `[alpha_left .. alpha_right]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn argon_health_bar(
+        &mut self,
+        top_left_screen: [f32; 2],
+        size_screen: [f32; 2],
+        size_local: [f32; 2],
+        progress_range: [f32; 2],
+        path_radius: f32,
+        glow_portion: f32,
+        bar_colour: Colour,
+        glow_colour: Colour,
+        alpha_left: f32,
+        alpha_right: f32,
+        blend: Blend,
+    ) {
+        let [x0, y0] = top_left_screen;
+        let [sw, sh] = size_screen;
+        let [lw, lh] = size_local;
+        let corner = |px: f32, py: f32, lx: f32, ly: f32, va: f32| Vertex {
+            pos: [px, py],
+            local: [lx, ly],
+            color: [bar_colour.r, bar_colour.g, bar_colour.b, bar_colour.a],
+            color2: [glow_colour.r, glow_colour.g, glow_colour.b, glow_colour.a],
+            uv: [lw, lh, progress_range[0], progress_range[1]],
+            aux: [MODE_ARGON_BAR, path_radius, glow_portion, va],
+        };
+        self.set_blend(blend);
+        self.quad([
+            corner(x0, y0, 0.0, 0.0, alpha_left),
+            corner(x0 + sw, y0, lw, 0.0, alpha_right),
+            corner(x0 + sw, y0 + sh, lw, lh, alpha_right),
+            corner(x0, y0 + sh, 0.0, lh, alpha_left),
         ]);
     }
 

@@ -112,6 +112,224 @@ fn distToSeg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return distance(p, closest);
 }
 
+// Exact port of osu!'s `sh_ArgonBarPathUtils.h` (ArgonHealthDisplay curved path SDF).
+const ARGON_PI: f32 = 3.1415926536;
+const ARGON_HALF_PI: f32 = 1.57079632679;
+const ARGON_TWO_PI: f32 = 6.28318530718;
+
+fn argonDstToLine(start: vec2<f32>, end: vec2<f32>, pixelPos: vec2<f32>) -> f32 {
+    let lineLength = distance(end, start);
+    if (lineLength < 0.001) {
+        return distance(pixelPos, start);
+    }
+    let a = (end - start) / lineLength;
+    let closest = clamp(dot(a, pixelPos - start), 0.0, lineLength) * a + start;
+    return distance(closest, pixelPos);
+}
+
+fn argonDstToArc(arcPos: vec2<f32>, radius: f32, angle: f32, pixelPosIn: vec2<f32>, rotation: f32) -> f32 {
+    var pixelPos = pixelPosIn - arcPos;
+    var pixelAngle = atan2(-pixelPos.y, -pixelPos.x) - ARGON_HALF_PI + rotation;
+    if (pixelAngle < 0.0) {
+        pixelAngle += ARGON_TWO_PI;
+    }
+    let cs = vec2<f32>(cos(pixelAngle - ARGON_HALF_PI), sin(pixelAngle - ARGON_HALF_PI));
+    pixelPos = cs * length(pixelPos);
+
+    pixelPos.x = abs(pixelPos.x);
+    let sc = vec2<f32>(sin(angle * 0.5), cos(angle * 0.5));
+    if (sc.y * pixelPos.x > sc.x * pixelPos.y) {
+        return length(pixelPos - sc * radius);
+    }
+    return abs(length(pixelPos) - radius);
+}
+
+fn argonDstToTopLine(
+    progressRangeIn: vec2<f32>,
+    p1: vec2<f32>,
+    arc1Start: vec2<f32>,
+    progressArc1Start: f32,
+    pixelAbsolutePos: vec2<f32>,
+) -> f32 {
+    var pr = progressRangeIn;
+    if (pr.x > progressArc1Start) {
+        return 1000.0;
+    }
+    if (progressArc1Start < 0.001) {
+        return distance(pixelAbsolutePos, arc1Start);
+    }
+    pr.y = min(pr.y, progressArc1Start);
+    let startPos = mix(p1, arc1Start, pr.x / progressArc1Start);
+    let endPos = mix(p1, arc1Start, pr.y / progressArc1Start);
+    return argonDstToLine(startPos, endPos, pixelAbsolutePos);
+}
+
+fn argonDstToTopArc(
+    progressRangeIn: vec2<f32>,
+    radius: f32,
+    progressArc1Start: f32,
+    progressArc1End: f32,
+    arcCentre: vec2<f32>,
+    slashAngle: f32,
+    fullArcAngle: f32,
+    pixelAbsolutePos: vec2<f32>,
+) -> f32 {
+    var pr = progressRangeIn;
+    if (pr.x > progressArc1End || pr.y < progressArc1Start) {
+        return 1000.0;
+    }
+    if (progressArc1End - progressArc1Start < 0.001) {
+        return distance(pixelAbsolutePos, vec2<f32>(arcCentre.x, arcCentre.y - radius));
+    }
+    pr.x = max(pr.x, progressArc1Start);
+    pr.y = min(pr.y, progressArc1End);
+    let currentArcAngle = fullArcAngle * (pr.y - pr.x) / (progressArc1End - progressArc1Start);
+    let rotationOffset = fullArcAngle * (pr.x - progressArc1Start) / (progressArc1End - progressArc1Start);
+    return argonDstToArc(
+        arcCentre,
+        radius,
+        currentArcAngle,
+        pixelAbsolutePos,
+        ARGON_HALF_PI + (slashAngle + fullArcAngle - currentArcAngle) * 0.5 - rotationOffset,
+    );
+}
+
+fn argonDstToSlash(
+    progressRangeIn: vec2<f32>,
+    arc1End: vec2<f32>,
+    arc2Start: vec2<f32>,
+    progressArc1End: f32,
+    progressArc2Start: f32,
+    pixelAbsolutePos: vec2<f32>,
+) -> f32 {
+    var pr = progressRangeIn;
+    if (pr.x > progressArc2Start || pr.y < progressArc1End) {
+        return 1000.0;
+    }
+    let span = max(progressArc2Start - progressArc1End, 0.000001);
+    pr.x = max(pr.x, progressArc1End);
+    pr.y = min(pr.y, progressArc2Start);
+    let startPos = mix(arc1End, arc2Start, (pr.x - progressArc1End) / span);
+    let endPos = mix(arc1End, arc2Start, (pr.y - progressArc1End) / span);
+    return argonDstToLine(startPos, endPos, pixelAbsolutePos);
+}
+
+fn argonDstToBottomArc(
+    progressRangeIn: vec2<f32>,
+    radius: f32,
+    progressArc2Start: f32,
+    progressArc2End: f32,
+    arcCentre: vec2<f32>,
+    slashAngle: f32,
+    fullArcAngle: f32,
+    pixelAbsolutePos: vec2<f32>,
+) -> f32 {
+    var pr = progressRangeIn;
+    if (pr.x > progressArc2End || pr.y < progressArc2Start) {
+        return 1000.0;
+    }
+    if (progressArc2End - progressArc2Start < 0.001) {
+        return distance(pixelAbsolutePos, vec2<f32>(arcCentre.x, arcCentre.y + radius));
+    }
+    pr.x = max(pr.x, progressArc2Start);
+    pr.y = min(pr.y, progressArc2End);
+    let currentArcAngle = fullArcAngle * (pr.y - pr.x) / (progressArc2End - progressArc2Start);
+    let rotationOffset = fullArcAngle * (pr.x - progressArc2Start) / (progressArc2End - progressArc2Start);
+    return argonDstToArc(
+        arcCentre,
+        radius,
+        currentArcAngle,
+        pixelAbsolutePos,
+        ARGON_PI + ARGON_HALF_PI + (slashAngle - fullArcAngle + currentArcAngle) * 0.5 + rotationOffset,
+    );
+}
+
+fn argonDstToBottomLine(
+    progressRangeIn: vec2<f32>,
+    arc2End: vec2<f32>,
+    p4: vec2<f32>,
+    progressArc2End: f32,
+    pixelAbsolutePos: vec2<f32>,
+) -> f32 {
+    var pr = progressRangeIn;
+    if (pr.y < progressArc2End) {
+        return 1000.0;
+    }
+    if (1.0 - progressArc2End < 0.001) {
+        return distance(pixelAbsolutePos, arc2End);
+    }
+    pr.x = max(pr.x, progressArc2End);
+    let startPos = mix(arc2End, p4, (pr.x - progressArc2End) / (1.0 - progressArc2End));
+    let endPos = mix(arc2End, p4, (pr.y - progressArc2End) / (1.0 - progressArc2End));
+    return argonDstToLine(startPos, endPos, pixelAbsolutePos);
+}
+
+fn argonBarTexturePos(size: vec2<f32>, progressRange: vec2<f32>, pathRadius: f32, pixelAbsolutePos: vec2<f32>) -> f32 {
+    let p1 = vec2<f32>(min(pathRadius, size.x * 0.5), min(pathRadius, size.y * 0.5));
+    let p4 = vec2<f32>(max(size.x - pathRadius, size.x * 0.5), max(size.y - pathRadius, size.y * 0.5));
+
+    if (p4.y == p1.y) {
+        return argonDstToLine(
+            vec2<f32>(p1.x + progressRange.x * (p4.x - p1.x), p1.y),
+            vec2<f32>(p1.x + progressRange.y * (p4.x - p1.x), p1.y),
+            pixelAbsolutePos,
+        );
+    }
+
+    let curve_start_offset = 70.0;
+    let curve_end_offset = 40.0;
+    let curve_smoothness = 10.0;
+
+    var topWidth = max(size.x - pathRadius - curve_start_offset, p1.x) - p1.x;
+    var bottomWidth = p4.x - max(size.x - pathRadius - curve_end_offset, p1.x);
+
+    if (topWidth < bottomWidth) {
+        let newWidth = (topWidth + bottomWidth) * 0.5;
+        topWidth = newWidth;
+        bottomWidth = newWidth;
+    }
+
+    let p2 = vec2<f32>(p1.x + topWidth, p1.y);
+    let p3 = vec2<f32>(p4.x - bottomWidth, p4.y);
+
+    let slashLength = distance(p2, p3);
+    let roundOffset = min(min(topWidth, slashLength * 0.5), curve_smoothness);
+
+    let arc1Start = vec2<f32>(p2.x - roundOffset, p2.y);
+    let arc1End = mix(p2, p3, roundOffset / slashLength);
+    let arc2Start = mix(p2, p3, 1.0 - roundOffset / slashLength);
+    let arc2End = vec2<f32>(p3.x + roundOffset, p3.y);
+
+    var slashAngle = atan2(p2.y - p3.y, p2.x - p3.x) - ARGON_HALF_PI;
+    if (slashAngle < 0.0) {
+        slashAngle += ARGON_TWO_PI;
+    }
+    slashAngle = ARGON_TWO_PI - ARGON_HALF_PI - slashAngle;
+
+    let arcAngle = (ARGON_HALF_PI - slashAngle * 0.5) * 2.0;
+    let arcRadius = roundOffset * tan(slashAngle * 0.5);
+    let arcLength = arcAngle * arcRadius;
+
+    let length1 = arc1Start.x - p1.x;
+    let length2 = distance(arc1End, arc2Start);
+    let length3 = p4.x - arc2End.x;
+    let totalLength = length1 + length2 + length3 + arcLength * 2.0;
+
+    let progressArc1Start = length1 / totalLength;
+    let progressArc1End = (length1 + arcLength) / totalLength;
+    let progressArc2Start = (length1 + arcLength + length2) / totalLength;
+    let progressArc2End = (length1 + length2 + arcLength * 2.0) / totalLength;
+    let arc1Centre = vec2<f32>(p2.x - roundOffset, p2.y + arcRadius);
+    let arc2Centre = vec2<f32>(p3.x + roundOffset, p3.y - arcRadius);
+
+    var minDst = argonDstToTopLine(progressRange, p1, arc1Start, progressArc1Start, pixelAbsolutePos);
+    minDst = min(minDst, argonDstToTopArc(progressRange, arcRadius, progressArc1Start, progressArc1End, arc1Centre, slashAngle, arcAngle, pixelAbsolutePos));
+    minDst = min(minDst, argonDstToSlash(progressRange, arc1End, arc2Start, progressArc1End, progressArc2Start, pixelAbsolutePos));
+    minDst = min(minDst, argonDstToBottomArc(progressRange, arcRadius, progressArc2Start, progressArc2End, arc2Centre, slashAngle, arcAngle, pixelAbsolutePos));
+    minDst = min(minDst, argonDstToBottomLine(progressRange, arc2End, p4, progressArc2End, pixelAbsolutePos));
+    return minDst;
+}
+
 @fragment
 fn fs_body_pre(in: VsOut2) -> @location(0) f32 {
     let p = vec2<f32>(in.pos.x, in.pos.y);
@@ -377,6 +595,49 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
         let a = aa(-d) * in.color.a;
         c = vec4<f32>(in.color.rgb * a, a);
+    } else if (mode == 20.0) {
+        // Exact port of osu!'s `sh_ArgonBarPath.fs` (`ArgonHealthDisplayBar`).
+        let size = in.uv.xy;
+        let progressRange = vec2<f32>(min(in.uv.z, in.uv.w), in.uv.w);
+        let pathRadius = in.aux.y;
+        let glowPortion = in.aux.z;
+        let vAlpha = in.aux.w;
+        let barColour = in.color;
+        let glowColour = in.color2;
+        let absGlow = pathRadius * glowPortion;
+        let d = clamp(argonBarTexturePos(size, progressRange, pathRadius, in.local), 0.0, pathRadius);
+        var col: vec4<f32>;
+        if (d < pathRadius - absGlow - 1.0) {
+            col = barColour;
+        } else if (d < pathRadius - absGlow) {
+            col = mix(glowColour, barColour, pathRadius - absGlow - d);
+        } else {
+            var mv = 1.0 - (d - pathRadius + absGlow) / absGlow;
+            mv = mv * mv;
+            mv = mv * mv;
+            mv = mv * mv;
+            col = vec4<f32>(glowColour.rgb, glowColour.a * mv);
+        }
+        let a = col.a * vAlpha;
+        c = vec4<f32>(col.rgb * a, a);
+    } else if (mode == 21.0) {
+        // Exact port of osu!'s `sh_ArgonBarPathBackground.fs` (`ArgonHealthDisplayBackground`).
+        let size = in.uv.xy;
+        let pathRadius = in.aux.y;
+        let d = argonBarTexturePos(size, vec2<f32>(0.0, 1.0), pathRadius, in.local);
+        let rel = clamp(d / pathRadius, 0.0, 1.5);
+        let bgCol = mix(vec4<f32>(0.0, 0.0, 0.0, 0.2), vec4<f32>(1.0, 1.0, 1.0, 0.8), rel / 1.5);
+        var col: vec4<f32>;
+        if (d > pathRadius - 1.0) {
+            let edge = clamp(d - (pathRadius - 1.0), 0.0, 1.0);
+            col = mix(vec4<f32>(1.0), vec4<f32>(1.0, 1.0, 1.0, 0.0), edge);
+        } else if (d > pathRadius - 2.0) {
+            col = mix(bgCol, vec4<f32>(1.0), d - (pathRadius - 2.0));
+        } else {
+            col = bgCol;
+        }
+        let a = col.a * in.color.a;
+        c = vec4<f32>(col.rgb * a, a);
     } else {
         // Flat colour.
         c = vec4<f32>(in.color.rgb * in.color.a, in.color.a);

@@ -688,6 +688,11 @@ pub struct GameData {
     /// `onNewJudgement` miss condition; `IgnoreMiss` carries no health
     /// delta and is excluded). Feeds the health bar's red miss display.
     pub miss_times: Vec<f64>,
+    /// Judgement times of every successful non-`IgnoreHit` judgement
+    /// (`HealthDisplay.onNewJudgement`: `judgement.IsHit && judgement.Type !=
+    /// HitResult.IgnoreHit`). Feeds `ArgonHealthDisplay.Flash()` and
+    /// `LegacyHealthDisplay.Flash()`.
+    pub hit_times: Vec<f64>,
     /// Hidden mod (`OsuModHidden`, visual only — HD changes no judgement).
     /// Objects fade out before their hit time; approach circles are hidden
     /// except on the first object.
@@ -1045,11 +1050,15 @@ pub fn build(
     // Timeline -> per-object judgement states + display events.
     let mut events: Vec<EventView> = Vec::new();
     let mut miss_times: Vec<f64> = Vec::new();
+    let mut hit_times: Vec<f64> = Vec::new();
     let mut spinner_ticks: Vec<(usize, f64, bool)> = Vec::new();
     let mut spinner_max_ticks: Vec<(usize, f64)> = Vec::new();
     for entry in &engine.timeline {
         if matches!(entry.result, HitResult::Miss | HitResult::LargeTickMiss | HitResult::SmallTickMiss) {
             miss_times.push(entry.time);
+        }
+        if osu_replay_judge::score::hit_result_ext::is_hit(entry.result) && entry.result != HitResult::IgnoreHit {
+            hit_times.push(entry.time);
         }
         let obj = &mut objects[entry.object_index];
         let label = entry.label.as_str();
@@ -1081,51 +1090,62 @@ pub fn build(
             }
         }
 
-        // Decide display.
-        let position = match label {
-            "circle" => obj.position,
-            "head" => obj.position,
-            "slider" => obj.end_position,
-            "spinner" => obj.position,
-            "tick" | "repeat" | "tail" if nested_idx.is_some() => obj
-                .nested
+        // Decide display. Note nested labels from `osu-replay-judge` are
+        // `"tick{i}"` / `"repeat{i}"` (not bare `"tick"` / `"repeat"`), and
+        // non-classic slider tails emit `"tail"` with `IgnoreMiss` on miss.
+        let is_nested_tick_or_repeat = nested_idx.is_some();
+        let position = if is_nested_tick_or_repeat {
+            obj.nested
                 .get(nested_idx.unwrap())
                 .map(|n| n.position)
-                .unwrap_or(obj.position),
-            _ => obj.position,
+                .unwrap_or(obj.position)
+        } else {
+            match label {
+                "circle" | "head" | "spinner" => obj.position,
+                "slider" | "tail" => obj.end_position,
+                _ => obj.position,
+            }
         };
 
-        let (display, scale) = match label {
-            "circle" | "spinner" => (JudgementDisplay::Text, obj.scale),
-            "head" => {
-                if classic {
-                    // Classic slider heads are LargeTickHit/Miss.
-                    if entry.result == HitResult::LargeTickMiss {
+        let (display, scale) = if is_nested_tick_or_repeat {
+            if entry.result == HitResult::LargeTickMiss {
+                (JudgementDisplay::TickMiss, obj.scale)
+            } else {
+                (JudgementDisplay::None, obj.scale)
+            }
+        } else {
+            match label {
+                "circle" | "spinner" => (JudgementDisplay::Text, obj.scale),
+                "head" => {
+                    if classic {
+                        // Classic slider heads are LargeTickHit/Miss.
+                        if entry.result == HitResult::LargeTickMiss {
+                            (JudgementDisplay::TickMiss, obj.scale)
+                        } else {
+                            (JudgementDisplay::None, obj.scale)
+                        }
+                    } else {
+                        (JudgementDisplay::Text, obj.scale)
+                    }
+                }
+                "slider" => {
+                    if classic {
+                        (JudgementDisplay::Text, obj.scale)
+                    } else if entry.result == HitResult::IgnoreMiss {
                         (JudgementDisplay::TickMiss, obj.scale)
                     } else {
                         (JudgementDisplay::None, obj.scale)
                     }
-                } else {
-                    (JudgementDisplay::Text, obj.scale)
                 }
-            }
-            "slider" => {
-                if classic {
-                    (JudgementDisplay::Text, obj.scale)
-                } else if entry.result == HitResult::IgnoreMiss {
-                    (JudgementDisplay::TickMiss, obj.scale)
-                } else {
-                    (JudgementDisplay::None, obj.scale)
+                "tail" => {
+                    if !classic && entry.result == HitResult::IgnoreMiss {
+                        (JudgementDisplay::TickMiss, obj.scale)
+                    } else {
+                        (JudgementDisplay::None, obj.scale)
+                    }
                 }
+                _ => (JudgementDisplay::None, obj.scale),
             }
-            "tick" | "repeat" => {
-                if entry.result == HitResult::LargeTickMiss {
-                    (JudgementDisplay::TickMiss, obj.scale)
-                } else {
-                    (JudgementDisplay::None, obj.scale)
-                }
-            }
-            _ => (JudgementDisplay::None, obj.scale),
         };
 
         if display != JudgementDisplay::None {
@@ -1142,6 +1162,8 @@ pub fn build(
             });
         }
     }
+    miss_times.sort_by(|a, b| a.total_cmp(b));
+    hit_times.sort_by(|a, b| a.total_cmp(b));
 
     // Health: the judge engine's `HealthProcessor` pass (drain rate solved
     // off the perfect-play simulation, per-judgement HP curve with the
@@ -1304,6 +1326,7 @@ pub fn build(
         results_hit_events,
         pp_events: Vec::new(),
         miss_times,
+        hit_times,
         hidden: mods.hidden,
         hd_first_object,
     })
