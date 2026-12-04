@@ -16,7 +16,357 @@ use crate::scene::{colour_for_result, draw_chevron, Assets, Mapper};
 use crate::skin::{texture::LegacyFont, Skin, SkinTexture};
 
 const WEDGE_COLOUR: u32 = 0x66CCFF;
-const HEALTH_GLOW: [u8; 4] = [126, 215, 253, 128];
+/// `ArgonHealthDisplay`: `main_bar_colour = Colour4.White`,
+/// `main_bar_glow_colour = FromHex("#7ED7FD").Opacity(0.5f)`.
+const ARGON_MAIN_BAR_COLOUR: Colour = Colour::WHITE;
+const ARGON_MAIN_BAR_GLOW_COLOUR: Colour = Colour {
+    r: 126.0 / 255.0,
+    g: 215.0 / 255.0,
+    b: 253.0 / 255.0,
+    a: 0.5,
+};
+const ARGON_MISS_BAR_MID: Colour = Colour { r: 1.0, g: 147.0 / 255.0, b: 147.0 / 255.0, a: 1.0 };
+const ARGON_MISS_BAR_END: Colour = Colour { r: 1.0, g: 93.0 / 255.0, b: 93.0 / 255.0, a: 1.0 };
+/// `new Colour4(253, 0, 0, 255).Lighten(0.2f)` (`Colour4.Lighten` multiplies
+/// RGB by `1 + 0.2`, clamping R to 1.0).
+const ARGON_MISS_GLOW_START: Colour = Colour { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+const ARGON_MISS_GLOW_END: Colour = Colour { r: 253.0 / 255.0, g: 0.0, b: 0.0, a: 1.0 };
+/// `FailingLayer` uses `OsuColour.Red` (`#ED1121`).
+const FAILING_LAYER_COLOUR: u32 = 0xED1121;
+
+/// Two-stage colour transform chain in linear RGB space, matching
+/// osu-framework `TransformTo(...).Then().TransformTo(...)` on `Colour4`.
+#[derive(Clone, Copy)]
+struct ColourSeg {
+    start: f64,
+    end: f64,
+    from: Colour,
+    to: Colour,
+    easing: Easing,
+}
+
+#[derive(Clone, Copy)]
+struct ColourAnim {
+    base: Colour,
+    seg0: Option<ColourSeg>,
+    seg1: Option<ColourSeg>,
+}
+
+impl ColourAnim {
+    fn new(c: Colour) -> Self {
+        Self { base: c, seg0: None, seg1: None }
+    }
+
+    fn eval(&self, t: f64) -> Colour {
+        if let Some(s1) = self.seg1
+            && t >= s1.start
+        {
+            if t >= s1.end {
+                return s1.to;
+            }
+            let f = value_at(t, s1.start, s1.end, 0.0, 1.0, s1.easing) as f32;
+            return Colour::lerp_linear(s1.from, s1.to, f);
+        }
+        if let Some(s0) = self.seg0 {
+            if t >= s0.end {
+                return s0.to;
+            }
+            let f = value_at(t, s0.start, s0.end, 0.0, 1.0, s0.easing) as f32;
+            return Colour::lerp_linear(s0.from, s0.to, f);
+        }
+        self.base
+    }
+
+    fn transform_to(&mut self, t: f64, to: Colour, dur: f64, easing: Easing) {
+        let from = self.eval(t);
+        self.base = to;
+        self.seg0 = Some(ColourSeg { start: t, end: t + dur, from, to, easing });
+        self.seg1 = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transform_chain(
+        &mut self,
+        t: f64,
+        mid: Colour,
+        dur0: f64,
+        e0: Easing,
+        end: Colour,
+        dur1: f64,
+        e1: Easing,
+    ) {
+        let from = self.eval(t);
+        self.base = end;
+        self.seg0 = Some(ColourSeg { start: t, end: t + dur0, from, to: mid, easing: e0 });
+        self.seg1 = Some(ColourSeg { start: t + dur0, end: t + dur0 + dur1, from: mid, to: end, easing: e1 });
+    }
+
+    fn snap_and_transform(&mut self, t: f64, snap: Colour, to: Colour, dur: f64, easing: Easing) {
+        self.base = to;
+        self.seg0 = Some(ColourSeg { start: t, end: t + dur, from: snap, to, easing });
+        self.seg1 = None;
+    }
+}
+
+/// Complete state machine for `HealthDisplay` + `ArgonHealthDisplay`.
+struct ArgonHealthState {
+    health_bar_value: f64,
+    glow_bar_value: f64,
+    main_alpha: f64,
+    glow_alpha: f64,
+    /// Active `TransformTo(healthBarValue, target, dur, OutQuint)`.
+    health_bar_anim: Option<(f64, f64, f64, f64)>,
+    /// Active `TransformTo(glowBarValue, target, dur, OutQuint)`.
+    glow_bar_anim: Option<(f64, f64, f64, f64)>,
+    /// Scheduled `resetMissBarDelegate` timestamp (`trigger_t + 500ms`).
+    /// `Some(_)` equals `displayingMiss == true`.
+    miss_reset_at: Option<f64>,
+    pending_miss: bool,
+    bar_colour: ColourAnim,
+    glow_colour: ColourAnim,
+    /// `HealthDisplay.lastValue` for the `Precision.AlmostEquals(..., 0.001)`
+    /// `HealthChanged` check.
+    last_value: f64,
+    /// `HealthDisplay.initialHealthValue` (snapshotted on first update).
+    initial_health: Option<f64>,
+    init_done: bool,
+    init_last_step: i32,
+    miss_events_done: usize,
+    hit_events_done: usize,
+    last_t: f64,
+}
+
+impl ArgonHealthState {
+    fn new() -> Self {
+        Self {
+            health_bar_value: 0.0,
+            glow_bar_value: 0.0,
+            main_alpha: 0.0,
+            glow_alpha: 0.0,
+            health_bar_anim: None,
+            glow_bar_anim: None,
+            miss_reset_at: None,
+            pending_miss: false,
+            bar_colour: ColourAnim::new(ARGON_MAIN_BAR_COLOUR),
+            glow_colour: ColourAnim::new(ARGON_MAIN_BAR_GLOW_COLOUR),
+            last_value: 0.0,
+            initial_health: None,
+            init_done: false,
+            init_last_step: -1,
+            miss_events_done: 0,
+            hit_events_done: 0,
+            last_t: f64::NEG_INFINITY,
+        }
+    }
+
+    fn displaying_miss(&self) -> bool {
+        self.miss_reset_at.is_some()
+    }
+
+    fn flash(&mut self, t: f64) {
+        if !self.displaying_miss() {
+            self.glow_colour.transform_chain(
+                t,
+                Colour::WHITE,
+                30.0,
+                Easing::OutQuint,
+                ARGON_MAIN_BAR_GLOW_COLOUR,
+                300.0,
+                Easing::OutQuint,
+            );
+        }
+    }
+
+    fn trigger_miss_display(&mut self, t: f64) {
+        self.miss_reset_at = Some(t + 500.0);
+        self.bar_colour.transform_chain(
+            t,
+            ARGON_MISS_BAR_MID,
+            100.0,
+            Easing::OutQuint,
+            ARGON_MISS_BAR_END,
+            800.0,
+            Easing::OutQuint,
+        );
+        self.glow_colour.snap_and_transform(
+            t,
+            ARGON_MISS_GLOW_START,
+            ARGON_MISS_GLOW_END,
+            800.0,
+            Easing::OutQuint,
+        );
+    }
+
+    fn finish_miss_display(&mut self, t: f64, current: f64) {
+        if !self.displaying_miss() {
+            return;
+        }
+        if current > 0.0 {
+            self.bar_colour.transform_to(t, ARGON_MAIN_BAR_COLOUR, 300.0, Easing::In);
+            self.glow_colour.transform_to(t, ARGON_MAIN_BAR_GLOW_COLOUR, 300.0, Easing::In);
+        }
+        self.miss_reset_at = None;
+    }
+
+    fn finish_initial_animation(&mut self, t: f64, value: f64) {
+        if self.init_done {
+            return;
+        }
+        self.init_done = true;
+        self.health_bar_anim = Some((t, t + 500.0, self.health_bar_value, value));
+        self.glow_bar_anim = Some((t, t + 250.0, self.glow_bar_value, value));
+    }
+
+    fn update(&mut self, miss_times: &[f64], hit_times: &[f64], health: f64, t: f64) {
+        let cold_start = !self.last_t.is_finite();
+        let seek_back = self.last_t.is_finite() && t < self.last_t;
+        if seek_back {
+            *self = Self::new();
+        }
+
+        // Cold seek directly into mid-song: snap directly to current health
+        // instead of replaying the 3s opening animation.
+        if (cold_start || seek_back) && t > 3000.0 {
+            self.health_bar_value = health;
+            self.glow_bar_value = health;
+            self.main_alpha = if health > 0.0 { 1.0 } else { 0.0 };
+            self.glow_alpha = if health > 0.0 { 1.0 } else { 0.0 };
+            self.last_value = health;
+            self.initial_health = Some(health);
+            self.init_done = true;
+            self.miss_events_done = miss_times.partition_point(|&mt| mt <= t);
+            self.hit_events_done = hit_times.partition_point(|&ht| ht <= t);
+            self.last_t = t;
+            return;
+        }
+
+        let dt = if self.last_t.is_finite() && t > self.last_t {
+            (t - self.last_t).min(100.0)
+        } else {
+            0.0
+        };
+        let initial_health = *self.initial_health.get_or_insert(health);
+
+        // 1. Consume new judgements since previous frame.
+        let miss_n = miss_times.partition_point(|&mt| mt <= t);
+        if self.miss_events_done > miss_n {
+            self.miss_events_done = miss_n;
+        }
+        let had_new_miss = miss_n > self.miss_events_done;
+        let last_miss_t = if had_new_miss { Some(miss_times[miss_n - 1]) } else { None };
+        self.miss_events_done = miss_n;
+        if had_new_miss {
+            self.pending_miss = true;
+        }
+
+        let hit_n = hit_times.partition_point(|&ht| ht <= t);
+        if self.hit_events_done > hit_n {
+            self.hit_events_done = hit_n;
+        }
+        let last_hit_t = if hit_n > self.hit_events_done {
+            Some(hit_times[hit_n - 1])
+        } else {
+            None
+        };
+        self.hit_events_done = hit_n;
+
+        // 2. Fire scheduled 500ms miss-bar reset if due before/at `t`.
+        if let Some(reset_t) = self.miss_reset_at
+            && t >= reset_t
+        {
+            self.glow_bar_anim = Some((reset_t, reset_t + 300.0, self.glow_bar_value, health));
+            self.finish_miss_display(reset_t, health);
+        }
+
+        // 3. `HealthDisplay.Update`: opening 20 x 150ms (+0.05) fill, cancelled
+        //    if real health leaves `initialHealthValue`.
+        let current = if !self.init_done {
+            if (health - initial_health).abs() > 1e-9 || initial_health <= 0.0 {
+                self.finish_initial_animation(t, health);
+                health
+            } else {
+                let elapsed = t.max(0.0);
+                let step = (elapsed / 150.0).floor() as i32;
+                let init_val = (elapsed / 3000.0 * initial_health).clamp(0.0, initial_health);
+                if step > self.init_last_step && step > 0 {
+                    self.init_last_step = step;
+                    self.flash(t);
+                }
+                if init_val >= initial_health - 1e-9 {
+                    self.finish_initial_animation(t, initial_health);
+                    initial_health
+                } else {
+                    init_val
+                }
+            }
+        } else {
+            health
+        };
+
+        // 4. `HealthDisplay.onNewJudgement` -> `Scheduler.AddOnce(Flash)`.
+        if let Some(ht) = last_hit_t {
+            self.flash(ht);
+        }
+
+        // 5. `HealthDisplay.Update` -> `HealthChanged` when |Δ| > 0.001
+        //    (also flush `pending_miss` if health dropped or hit 0 on miss).
+        if (self.last_value - current).abs() > 0.001 || self.pending_miss {
+            if current >= self.glow_bar_value {
+                self.finish_miss_display(t, current);
+            }
+            if self.pending_miss {
+                self.trigger_miss_display(last_miss_t.unwrap_or(t));
+                self.pending_miss = false;
+            }
+            self.last_value = current;
+        }
+
+        // 6. Active `TransformTo` animations on `healthBarValue` / `glowBarValue`.
+        if let Some((a, b, from, to)) = self.health_bar_anim {
+            self.health_bar_value = value_at(t, a, b, from, to, Easing::OutQuint);
+            if t >= b {
+                self.health_bar_anim = None;
+            }
+        }
+        if let Some((a, b, from, to)) = self.glow_bar_anim {
+            self.glow_bar_value = value_at(t, a, b, from, to, Easing::OutQuint);
+            if t >= b {
+                self.glow_bar_anim = None;
+            }
+        }
+
+        // 7. `ArgonHealthDisplay.Update`: continuous exponential damping.
+        let damp = |prev: f64, target: f64, half_time: f64| -> f64 {
+            if dt <= 0.0 {
+                return prev;
+            }
+            prev + (target - prev) * (1.0 - 0.5f64.powf(dt / half_time))
+        };
+        if self.health_bar_anim.is_none() {
+            self.health_bar_value = damp(self.health_bar_value, current, 50.0);
+        }
+        if !self.displaying_miss() && self.glow_bar_anim.is_none() {
+            self.glow_bar_value = damp(self.glow_bar_value, current, 50.0);
+        }
+
+        self.main_alpha = damp(self.main_alpha, if current > 0.0 { 1.0 } else { 0.0 }, 40.0);
+        self.glow_alpha = damp(self.glow_alpha, if self.glow_bar_value > 0.0 { 1.0 } else { 0.0 }, 40.0);
+        self.last_t = t;
+    }
+}
+
+fn format_commas(n: u32) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
 
 /// Rolling counter (250ms OutQuad, matching `RollingCounter`).
 pub struct Rolling {
@@ -227,30 +577,11 @@ pub struct HudState {
     /// `combo == 0` tick shares its timestamp with the following +1, so
     /// consuming only the per-frame final value would skip it entirely.
     combo_events_done: usize,
-    /// Argon health bar (`HealthDisplay` initial fill + the per-frame
-    /// damps of `ArgonHealthDisplay.Update`).
-    /// Damped displayed bar value (`healthBarValue`, half-life 50ms).
-    hp_bar_value: f64,
-    /// Lagging glow value (`glowBarValue`); frozen while the miss display
-    /// holds, released to the current health over 300ms afterwards.
-    hp_glow_value: f64,
-    /// Bar alpha (`mainBar.Alpha`, half-life 40ms toward value > 0).
-    hp_alpha: f64,
-    /// Active miss display (`triggerMissDisplay`): trigger time + the
-    /// frozen glow value at that moment.
-    hp_miss: Option<(f64, f64)>,
-    /// Latest successful hit (`AddOnce(Flash)` glow pulse).
-    hp_flash: Option<f64>,
-    /// `game.events` consumed so far (miss / hit detection).
-    hp_events_done: usize,
-    /// Previous frame time (dt for the damps, backwards-seek detection).
-    hp_last_t: f64,
-    /// Whether the opening fill was active on the previous frame (its
-    /// cancel edge triggers the 500ms release tween).
-    hp_init_active: bool,
-    /// Post-fill release (`FinishInitialAnimation`): start time + bar
-    /// value at cancel, easing to the real health over 500ms OutQuint.
-    hp_release: Option<(f64, f64)>,
+    /// Argon health bar (`HealthDisplay` + `ArgonHealthDisplay` state machine).
+    argon_hp: ArgonHealthState,
+    /// Low-health red edge overlay (`FailingLayer`).
+    failing_alpha: f64,
+    failing_last_t: f64,
     classic_score: bool,
     /// UR bar (`BarHitErrorMeter` port): time of the first timed hit (starts
     /// the axis growth / marker / arrow appear animations).
@@ -320,15 +651,9 @@ impl HudState {
             last_combo_time: f64::NEG_INFINITY,
             combo_flash: None,
             combo_events_done: 0,
-            hp_bar_value: 0.0,
-            hp_glow_value: 0.0,
-            hp_alpha: 0.0,
-            hp_miss: None,
-            hp_flash: None,
-            hp_events_done: 0,
-            hp_last_t: f64::NEG_INFINITY,
-            hp_init_active: false,
-            hp_release: None,
+            argon_hp: ArgonHealthState::new(),
+            failing_alpha: 0.0,
+            failing_last_t: f64::NEG_INFINITY,
             classic_score: false,
             ur_first_t: None,
             ur_ema: 0.0,
@@ -386,6 +711,11 @@ impl HudState {
         if !self.visible {
             return;
         }
+
+        // `FailingLayer` (first child of `HUDOverlay`, behind HUD counters
+        // and health bar): additive red screen-edge glow below 20% HP.
+        let health = health_at(game, t);
+        self.draw_failing_layer(list, m, health, t);
 
         // Latest score state at/before t (full judgement timeline).
         let mut score = 0i64;
@@ -583,7 +913,7 @@ impl HudState {
             let col = match self.combo_flash {
                 Some(ft) if t < ft + 2000.0 => {
                     let f = value_at(t, ft, ft + 2000.0, 1.0, 0.0, Easing::OutQuint) as f32;
-                    Colour::lerp(Colour::WHITE, Colour::from_hex(0xFF0000), f)
+                    Colour::lerp_linear(Colour::WHITE, Colour::from_hex(0xFF0000), f)
                 }
                 _ => Colour::WHITE,
             };
@@ -689,9 +1019,8 @@ impl HudState {
         self.draw_mods(game, assets, list, m);
 
         // --- Health bar ------------------------------------------------------------
-        let health = health_at(game, t);
         if legacy_health {
-            self.draw_legacy_health(assets, list, m, health, t);
+            self.draw_legacy_health(game, assets, list, m, health, t);
         } else {
             self.draw_argon_health(game, list, m, health, t);
         }
@@ -732,7 +1061,8 @@ impl HudState {
         const COUNTER_W: f32 = 52.5;
         const COUNTER_H: f32 = 45.0;
         const SPACING: f32 = 2.0;
-        const LINE_H: f32 = 4.5;
+        // `ArgonKeyCounter.LINE_HEIGHT = 6f`, `indicator_press_offset = 4`.
+        const LINE_H: f32 = 6.0;
         const PRESS_OFFSET: f32 = 4.0;
         const NAME_SIZE: f32 = 15.0;
         const COUNT_SIZE: f32 = 21.0;
@@ -763,17 +1093,32 @@ impl HudState {
 
             let cx0 = x0 + (k as f32 * (COUNTER_W + SPACING)) * m.virt;
 
-            // Indicator line: brighten + slide down while held, ease back
-            // on release.
+            // Indicator line (`ArgonKeyCounter.Activate` / `Deactivate`):
+            // on press: FadeIn(10, OutQuint).MoveToY(0).Then().MoveToY(4, 60, OutQuint);
+            // on release: MoveToY(0, 250, OutQuart).FadeTo(0.5, 250, OutQuart).
             let (alpha, y_off) = if anim.pressed {
                 (
                     value_at(t, anim.press_t, anim.press_t + 10.0, 0.5, 1.0, Easing::OutQuint),
-                    value_at(t, anim.press_t, anim.press_t + 60.0, 0.0, 1.0, Easing::OutQuint),
+                    value_at(
+                        t,
+                        anim.press_t + 10.0,
+                        anim.press_t + 70.0,
+                        0.0,
+                        PRESS_OFFSET as f64,
+                        Easing::OutQuint,
+                    ),
                 )
             } else {
                 (
                     value_at(t, anim.release_t, anim.release_t + 250.0, 1.0, 0.5, Easing::OutQuart),
-                    value_at(t, anim.release_t, anim.release_t + 250.0, 1.0, 0.0, Easing::OutQuart),
+                    value_at(
+                        t,
+                        anim.release_t,
+                        anim.release_t + 250.0,
+                        PRESS_OFFSET as f64,
+                        0.0,
+                        Easing::OutQuart,
+                    ),
                 )
             };
             let r = LINE_H * 0.5 * m.virt;
@@ -792,7 +1137,7 @@ impl HudState {
             } else {
                 value_at(t, anim.release_t, anim.release_t + 200.0, 1.0, 0.0, Easing::OutQuart)
             };
-            let col = Colour::lerp(blue0, Colour::WHITE, f as f32);
+            let col = Colour::lerp_linear(blue0, Colour::WHITE, f as f32);
             let size = NAME_SIZE * m.virt;
             let (w, top, bottom) = ttf_measure(assets.bold, KEY_ACTIONS[k], size, 0.0);
             let ink_top = y0 + (LINE_H + PRESS_OFFSET) * m.virt;
@@ -809,11 +1154,8 @@ impl HudState {
                 Blend::Alpha,
             );
 
-            // Cumulative press count, bottom-left of the box: lazer anchors
-            // the TEXT LAYOUT bottom at the box bottom (countText
-            // BottomLeft), so the digit ink sits a font-descent (~5.5 units
-            // at Exo 2 21) above it — the same line the combo digits end on.
-            let text = format!("{}", counts[k]);
+            // Cumulative press count, bottom-left of the box (`ToString("#,0")`).
+            let text = format_commas(counts[k]);
             let size = COUNT_SIZE * m.virt;
             let (w, top, bottom) = ttf_measure(assets.bold, &text, size, 0.0);
             let ink_bottom = y0 + COUNTER_H * m.virt - 5.5 * m.virt;
@@ -1047,214 +1389,139 @@ impl HudState {
     }
 }
 
+/// `ArgonWedgePiece`: `Size = (380, 72)`, `Shear = (0.8, 0)`,
+/// `CornerRadius = 10`, vertical gradient `#66CCFF` opacity `0 -> 0.25`.
 fn draw_wedge(list: &mut DrawList, m: &Mapper, top_left_virtual: [f32; 2]) {
-    let w = 380.0;
-    let h = 72.0;
-    let shear = 0.8;
-    let v = |x: f32, y: f32| -> [f32; 2] { m.virt([top_left_virtual[0] + x + shear * y, top_left_virtual[1] + y]) };
-    let pts = [v(0.0, 0.0), v(w, 0.0), v(w, h), v(0.0, h)];
-
+    let v = m.virt;
+    let tl = m.virt(top_left_virtual);
     let top = Colour::from_hex(WEDGE_COLOUR).opacity(0.0);
     let bottom = Colour::from_hex(WEDGE_COLOUR).opacity(0.25);
-    list.quad_gradient(&pts, [top, top, bottom, bottom], Blend::Alpha);
+    list.sheared_rounded_rect(tl, [380.0 * v, 72.0 * v], 0.8, 10.0 * v, top, bottom, Blend::Alpha);
 }
 
-/// `ArgonHealthDisplay` port. Geometry per lazer's default layout: the
-/// container sits at (50, 20), 300 wide, `BarHeight` 30 + 2·MAIN_PATH_RADIUS
-/// padding → 50-tall content with the 20-unit path vertically centred
-/// (centre y = 45 local); a 45x3 `BoxElement` healthLine sits above-left of
-/// the bar start.
+/// `FailingLayer` (`osu.Game/Screens/Play/HUD/FailingLayer.cs`) &
+/// `ArgonHealthDisplay` (`osu.Game/Screens/Play/HUD/ArgonHealthDisplay.cs`).
 ///
-/// Behaviour ports:
-/// - `HealthDisplay.startInitialAnimation`: `Current` ramps 0→1 in twenty
-///   0.05 steps 150ms apart (linear, ~3000ms), Flashing each step; ANY real
-///   health loss cancels it (`FinishInitialAnimation`), letting the bar
-///   ease to the actual health.
-/// - `ArgonHealthDisplay.Update`: the displayed bar and glow values chase
-///   `Current` with `DampContinuously` (half-life 50ms); both bars' alpha
-///   (half-life 40ms) fades in from 0 as the value leaves 0.
-/// - `onNewJudgement` / `triggerMissDisplay`: a miss (negative increase)
-///   freezes the glow at its current value for 500ms — the lost-health
-///   segment [health, glow] turns red (255,147,147 over 100ms then
-///   (255,93,93) over the next 400ms) — then the glow releases to the
-///   current health over 300ms OutQuint while the colours restore (300ms
-///   In). Recovery past the glow value ends the display immediately.
-/// - `onNewJudgement` / `Flash` (successful hits): the glow colour pulses
-///   white for 30ms, easing back over 300ms.
+/// `ArgonHealthDisplay` layout (`ArgonSkin.cs`):
+/// - `healthLine` (`BoxElement`, 45x3, `CornerRadius = 0.5`, Origin CentreLeft,
+///   `Y = health.Y + MAIN_PATH_RADIUS = 30`).
+/// - `ArgonHealthDisplay`: `(50, 20)`, width `300`, `BarHeight = 30` + `20`
+///   padding -> `content.Size = (300, 50)`:
+///   1. `ArgonHealthDisplayBackground` (`sh_ArgonBarPathBackground.fs`, Alpha,
+///      full `[0, 1]` curved track, `pathRadius = 10`).
+///   2. `glowBar` (`sh_ArgonBarPath.fs`, Additive, padded outward by `-30` ->
+///      `(20, -10)` size `(360, 110)`, `PathRadius = 40`, `GlowPortion = 0.9`,
+///      horizontal alpha gradient `0.8 -> 1.0`, `ProgressRange = [hb, max(gb, hb)]`).
+///   3. `mainBar` (`sh_ArgonBarPath.fs`, Additive, `(50, 20)` size `(300, 50)`,
+///      `PathRadius = 10`, `GlowPortion = 0.6`, `ProgressRange = [0, hb]`).
 impl HudState {
-    fn draw_argon_health(&mut self, game: &GameData, list: &mut DrawList, m: &Mapper, health: f64, t: f64) {
-        // Frame time for the damps; a backwards seek (live preview) snaps
-        // the animated state instead of playing it out.
-        let dt = if t > self.hp_last_t { (t - self.hp_last_t).min(100.0) } else { 0.0 };
-        if t < self.hp_last_t {
-            self.hp_miss = None;
-            self.hp_release = None;
-            self.hp_events_done = game.miss_times.partition_point(|&mt| mt <= t);
-        }
-        self.hp_last_t = t;
+    fn draw_failing_layer(&mut self, list: &mut DrawList, m: &Mapper, health: f64, t: f64) {
+        const LOW_HEALTH_THRESHOLD: f64 = 0.20;
+        const MAX_ALPHA: f64 = 0.4;
+        const GRADIENT_SIZE: f32 = 0.2;
 
-        // Consume miss judgements (`HealthProcessor.NewJudgement` with a
-        // negative increase arms `pendingMissAnimation`).
-        let n = game.miss_times.partition_point(|&mt| mt <= t);
-        if self.hp_events_done > n {
-            self.hp_events_done = n;
+        if self.failing_last_t.is_finite() && t < self.failing_last_t {
+            self.failing_alpha = 0.0;
         }
-        for &mt in &game.miss_times[self.hp_events_done..n] {
-            // Re-triggering keeps the glow frozen where it is
-            // (`resetMissBarDelegate?.Cancel()` + re-schedule).
-            let frozen = self.hp_miss.map_or(self.hp_glow_value, |(_, g)| g);
-            self.hp_miss = Some((mt, frozen));
-        }
-        self.hp_events_done = n;
-
-        // Successful hits pulse the glow (`Scheduler.AddOnce(Flash)`):
-        // the latest displayed hit at/before t, still inside its 330ms
-        // (30 + 300) pulse window.
-        let hit_n = game.events.partition_point(|e| e.time <= t);
-        for e in game.events[..hit_n].iter().rev() {
-            if osu_replay_judge::score::hit_result_ext::is_hit(e.result) {
-                if t - e.time < 330.0 {
-                    self.hp_flash = Some(e.time);
-                }
-                break;
-            }
-        }
-
-        // Opening fill (`startInitialAnimation`): linear 0→1 over 3000ms
-        // (twenty +0.05 tweens of 150ms each); cancelled the moment the
-        // real health leaves full (`health.Value != initialHealthValue`).
-        let init_value = (t / 3000.0).clamp(0.0, 1.0);
-        let init_active = health >= 1.0 - 1e-9 && init_value < 1.0;
-        let current = if init_active { init_value } else { health };
-
-        // Cancel edge of the fill animation: `FinishInitialAnimation` snaps
-        // `Current` to the real health, then eases the DISPLAYED bar value
-        // over with `TransformTo(healthBarValue, value, 500, OutQuint)` (the
-        // glow variant runs 250ms). During that release the per-frame damp
-        // for the bar value is suspended, like lazer's transform winning
-        // over the Update-time damp.
-        if self.hp_init_active && !init_active && self.hp_last_t.is_finite() {
-            self.hp_release = Some((t, self.hp_bar_value));
-        }
-        self.hp_init_active = init_active;
-
-        // `Interpolation.DampContinuously(value, Current, 50, Elapsed)`.
-        let damp = |prev: f64, target: f64, half_time: f64| -> f64 {
-            if dt <= 0.0 {
-                return prev;
-            }
-            prev + (target - prev) * (1.0 - 0.5f64.powf(dt / half_time))
-        };
-        match self.hp_release {
-            Some((rt, from)) if t < rt + 500.0 => {
-                self.hp_bar_value = value_at(t, rt, rt + 500.0, from, health, Easing::OutQuint);
-            }
-            Some((rt, _)) => {
-                self.hp_release = None;
-                self.hp_bar_value = damp(self.hp_bar_value, current, 50.0);
-            }
-            None => self.hp_bar_value = damp(self.hp_bar_value, current, 50.0),
-        }
-        if self.hp_miss.is_none() {
-            self.hp_glow_value = damp(self.hp_glow_value, current, 50.0);
-        }
-        // Bar alphas damp toward (value > 0 ? 1 : 0), half-life 40.
-        self.hp_alpha = damp(self.hp_alpha, if current > 0.0 { 1.0 } else { 0.0 }, 40.0);
-
-        // Miss display lifecycle (`triggerMissDisplay`'s Delay(500)):
-        // recovery past the frozen glow ends it immediately
-        // (`finishMissDisplay` on HealthChanged); otherwise the glow
-        // releases to the current health over 300ms OutQuint.
-        let mut miss_age = f64::INFINITY;
-        if let Some((mt, frozen)) = self.hp_miss {
-            if health >= frozen - 1e-6 {
-                self.hp_miss = None;
-            } else {
-                miss_age = t - mt;
-                if miss_age >= 500.0 {
-                    self.hp_glow_value = value_at(t, mt + 500.0, mt + 800.0, frozen, health, Easing::OutQuint);
-                }
-                if miss_age >= 800.0 {
-                    self.hp_miss = None;
-                }
-            }
-        }
-
-        // Lost-segment colour (`glowBar.BarColour` transforms): white →
-        // (255,147,147) over 100ms → (255,93,93); the finish at +500ms
-        // restores it over 300ms Easing.In.
-        let seg_col = if miss_age.is_finite() {
-            let step1 = value_at(miss_age, 0.0, 100.0, 0.0, 1.0, Easing::OutQuint) as f32;
-            let step2 = value_at(miss_age, 100.0, 500.0, 0.0, 1.0, Easing::OutQuint) as f32;
-            let restore = value_at(miss_age, 500.0, 800.0, 0.0, 1.0, Easing::In) as f32;
-            let red = if miss_age < 100.0 {
-                Colour::lerp(Colour::WHITE, Colour::from_hex(0xFF9393), step1)
-            } else {
-                Colour::lerp(Colour::from_hex(0xFF9393), Colour::from_hex(0xFF5D5D), step2)
-            };
-            Colour::lerp(red, Colour::WHITE, restore)
+        let target = (MAX_ALPHA * (1.0 - health / LOW_HEALTH_THRESHOLD)).clamp(0.0, MAX_ALPHA);
+        if !self.failing_last_t.is_finite() {
+            self.failing_alpha = target;
         } else {
-            Colour::WHITE
-        };
+            let dt = (t - self.failing_last_t).clamp(0.0, 100.0);
+            // `Interpolation.Lerp(boxes.Alpha, target, Clock.ElapsedFrameTime * 0.01f)`
+            let k = (dt * 0.01).clamp(0.0, 1.0);
+            self.failing_alpha += (target - self.failing_alpha) * k;
+        }
+        self.failing_last_t = t;
 
-        // Glow flash on hits (`Flash`: GlowColour → white 30ms, back over
-        // 300ms OutQuint) - a white brightening of the trailing segment.
-        let flash_f = match self.hp_flash {
-            Some(ft) if t >= ft => {
-                let x = t - ft;
-                if x < 30.0 {
-                    1.0
-                } else if x < 330.0 {
-                    1.0 - value_at(x, 30.0, 330.0, 0.0, 1.0, Easing::OutQuint) as f32
-                } else {
-                    0.0
-                }
-            }
-            _ => 0.0,
-        };
-
-        let v = m.virt;
-        let alpha = self.hp_alpha as f32;
-        if alpha <= 0.003 {
+        let alpha = self.failing_alpha as f32;
+        if alpha <= 0.002 {
             return;
         }
+        let edge_w = m.screen_w * GRADIENT_SIZE;
+        let h = m.screen_h;
+        let c_on = Colour::from_hex(FAILING_LAYER_COLOUR).opacity(alpha);
+        let c_off = Colour::from_hex(FAILING_LAYER_COLOUR).opacity(0.0);
+        // Left edge box: GradientHorizontal(Red, Red.Opacity(0))
+        list.quad_gradient(
+            &[[0.0, 0.0], [edge_w, 0.0], [edge_w, h], [0.0, h]],
+            [c_on, c_off, c_off, c_on],
+            Blend::Additive,
+        );
+        // Right edge box: GradientHorizontal(Red.Opacity(0), Red)
+        let rx = m.screen_w - edge_w;
+        list.quad_gradient(
+            &[[rx, 0.0], [m.screen_w, 0.0], [m.screen_w, h], [rx, h]],
+            [c_off, c_on, c_on, c_off],
+            Blend::Additive,
+        );
+    }
 
-        // Path centre: `health.Y + MAIN_PATH_RADIUS` = 20 + 10. Both bars'
-        // paths share this centreline: the glowBar container pads outward by
-        // MAIN_PATH_RADIUS - glow_path_radius = -30, and its radius-40 path
-        // then centres at content top + (-30 + 40) = +10 as well, so the
-        // glow wraps the main bar exactly. The healthLine's Y formula
-        // (below) lands on this same line.
-        let left = m.virt([50.0, 20.0 + 10.0]);
-        let right_x = m.virt([350.0, 20.0 + 10.0])[0];
-        let radius = 10.0 * v;
+    fn draw_argon_health(&mut self, game: &GameData, list: &mut DrawList, m: &Mapper, health: f64, t: f64) {
+        self.argon_hp.update(&game.miss_times, &game.hit_times, health, t);
 
-        // healthLine (`BoxElement` 45x3, Origin CentreLeft, Y =
-        // health.Y + MAIN_PATH_RADIUS): the small white dash up-left of
-        // the bar start.
+        let v = m.virt;
+
+        // 1. `healthLine` (`BoxElement`: 45x3, CornerRadius = 0.5 -> r = 1.5,
+        //    Origin CentreLeft, X = 0, Y = health.Y + MAIN_PATH_RADIUS = 30).
+        //    Always visible (controlled by `showHealthBar`, not `mainBar.Alpha`).
         let hl = m.virt([0.0, 30.0]);
-        list.capsule([hl[0] + 1.5 * v, hl[1]], [hl[0] + 45.0 * v - 1.5 * v, hl[1]], 1.5 * v, Colour::WHITE.opacity(alpha), Blend::Alpha);
+        list.capsule(
+            [hl[0] + 1.5 * v, hl[1]],
+            [hl[0] + 45.0 * v - 1.5 * v, hl[1]],
+            1.5 * v,
+            Colour::WHITE,
+            Blend::Alpha,
+        );
 
-        let hx = left[0] + (right_x - left[0]) * self.hp_bar_value.clamp(0.0, 1.0) as f32;
-        let gx = left[0] + (right_x - left[0]) * self.hp_glow_value.clamp(0.0, 1.0) as f32;
+        // 2. `ArgonHealthDisplayBackground` (`content.Size = (300, 50)` at (50, 20)).
+        let bar_tl = m.virt([50.0, 20.0]);
+        list.argon_health_bg(bar_tl, [300.0 * v, 50.0 * v], [300.0, 50.0], 10.0);
 
-        // Glow bar (additive, behind the fill): spans [health, glow]. A
-        // thin white trail while draining, the red lost-health area while
-        // the miss display holds.
-        if gx > hx + 0.5 {
-            let base = if miss_age.is_finite() {
-                seg_col
-            } else {
-                Colour::rgba_bytes(HEALTH_GLOW[0], HEALTH_GLOW[1], HEALTH_GLOW[2], 110)
-            };
-            let col = Colour::lerp(base, Colour::WHITE, flash_f * 0.8);
-            list.capsule([hx, left[1]], [gx, left[1]], radius * 1.6, col.opacity(alpha * 0.5), Blend::Additive);
+        let hb = self.argon_hp.health_bar_value.clamp(0.0, 1.0) as f32;
+        let gb = self.argon_hp.glow_bar_value.clamp(0.0, 1.0) as f32;
+
+        // 3. `glowBar` (expanded by MAIN_PATH_RADIUS - glow_path_radius = -30
+        //    on all sides -> top-left (20, -10), size (360, 110), PathRadius = 40,
+        //    GlowPortion = (40 - 10*(1 - 0.6)) / 40 = 0.9, Additive,
+        //    Colour = GradientHorizontal(White.Opacity(0.8), White)).
+        let glow_a = self.argon_hp.glow_alpha.clamp(0.0, 1.0) as f32;
+        if glow_a > 0.003 {
+            let glow_tl = m.virt([20.0, -10.0]);
+            let bar_col = self.argon_hp.bar_colour.eval(t);
+            let glow_col = self.argon_hp.glow_colour.eval(t);
+            list.argon_health_bar(
+                glow_tl,
+                [360.0 * v, 110.0 * v],
+                [360.0, 110.0],
+                [hb, gb.max(hb)],
+                40.0,
+                0.9,
+                bar_col,
+                glow_col,
+                0.8 * glow_a,
+                glow_a,
+                Blend::Additive,
+            );
         }
 
-        // Main bar (white, additive).
-        if hx > left[0] + 0.5 {
-            list.capsule(left, [hx, left[1]], radius, Colour::WHITE.opacity(0.9 * alpha), Blend::Additive);
-            list.capsule(left, [hx, left[1]], radius * 0.5, Colour::WHITE.opacity(alpha), Blend::Additive);
+        // 4. `mainBar` ((50, 20), size (300, 50), PathRadius = 10,
+        //    GlowPortion = 0.6, Additive, BarColour = White, GlowColour = #7ED7FD @ 0.5).
+        let main_a = self.argon_hp.main_alpha.clamp(0.0, 1.0) as f32;
+        if main_a > 0.003 {
+            list.argon_health_bar(
+                bar_tl,
+                [300.0 * v, 50.0 * v],
+                [300.0, 50.0],
+                [0.0, hb],
+                10.0,
+                0.6,
+                ARGON_MAIN_BAR_COLOUR,
+                ARGON_MAIN_BAR_GLOW_COLOUR,
+                main_a,
+                main_a,
+                Blend::Additive,
+            );
         }
     }
 }
@@ -1648,12 +1915,20 @@ struct LegacyHealth {
     prev_hp: f64,
     bulge: Option<f64>,
     flash: Option<(f64, bool)>,
+    hits_done: usize,
     last_t: f64,
 }
 
 impl LegacyHealth {
     fn new() -> LegacyHealth {
-        LegacyHealth { fill_w: 0.0, prev_hp: 1.0, bulge: None, flash: None, last_t: f64::NEG_INFINITY }
+        LegacyHealth {
+            fill_w: 0.0,
+            prev_hp: 1.0,
+            bulge: None,
+            flash: None,
+            hits_done: 0,
+            last_t: f64::NEG_INFINITY,
+        }
     }
 }
 
@@ -1866,9 +2141,10 @@ impl HudState {
     /// old-style / (7.5,7.8)·1.6 new-style, and the marker riding the
     /// fill's leading edge. New style tints fill+marker by HP and blends
     /// the marker additively above half; old style swaps
-    /// ki/kidanger/kidanger2 at 0.5/0.2. Damage flashes the marker
-    /// (additive burst, 120ms Out); gains bulge it (1.2 → 0.8, 150ms).
-    fn draw_legacy_health(&mut self, assets: &Assets, list: &mut DrawList, m: &Mapper, hp: f64, t: f64) {
+    /// ki/kidanger/kidanger2 at 0.5/0.2. Successful hits flash the marker
+    /// (scale → 2.0 epic / 1.6 normal, 120ms Out) and bulge it; health
+    /// gains also bulge it (`1.2 → 0.8`, 150ms linear).
+    fn draw_legacy_health(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, m: &Mapper, hp: f64, t: f64) {
         // Snapshot the skin pieces (cheap: textures are Copy handles, the
         // animation a small frame vec) so the health state can be mutated
         // below without aliasing `self.legacy`.
@@ -1890,11 +2166,26 @@ impl HudState {
 
         let v = m.virt;
         let state = &mut self.l_health;
+        if state.last_t.is_finite() && t < state.last_t {
+            state.bulge = None;
+            state.flash = None;
+            state.hits_done = game.hit_times.partition_point(|&ht| ht <= t);
+        }
 
-        // Health-change edges (`HealthChanged(increase)` → Bulge / Flash).
-        if hp < state.prev_hp - 1e-9 {
-            state.flash = Some((t, hp >= 0.5));
-        } else if hp > state.prev_hp + 1e-9 {
+        // `HealthDisplay.onNewJudgement` -> `LegacyHealthDisplay.Flash()` on
+        // successful hits (which also calls `Bulge()`).
+        let hit_n = game.hit_times.partition_point(|&ht| ht <= t);
+        if state.hits_done > hit_n {
+            state.hits_done = hit_n;
+        }
+        if hit_n > state.hits_done {
+            let ht = game.hit_times[hit_n - 1];
+            state.flash = Some((ht, hp >= 0.5));
+            state.bulge = Some(ht);
+            state.hits_done = hit_n;
+        }
+        // `HealthChanged(increase)`: gains also bulge the marker.
+        if hp > state.prev_hp + 0.001 {
             state.bulge = Some(t);
         }
         state.prev_hp = hp;
@@ -1942,17 +2233,11 @@ impl HudState {
         let marker_x = fill_x + fill_w;
         let marker_y = if new_style { fill_y + fill_h * 0.5 } else { fill_y };
 
-        // Bulge animation factor (`Main.ScaleTo(1.2)` then → 0.8, 150ms).
+        // Bulge animation factor (`Main.ScaleTo(1.2f).Then().ScaleTo(0.8f, 150)`):
+        // once bulged, settles at 0.8 (does not snap back to 1.0).
         let bulge_s = match state.bulge {
-            Some(b) => {
-                let x = t - b;
-                if x < 0.0 || x > 150.0 {
-                    1.0
-                } else {
-                    value_at(x, 0.0, 150.0, 1.2, 0.8, Easing::Linear) as f32
-                }
-            }
-            None => 1.0,
+            Some(b) if t >= b => value_at(t - b, 0.0, 150.0, 1.2, 0.8, Easing::Linear) as f32,
+            _ => 1.0,
         };
 
         // Pick the marker texture + tint + blend mode for this style/HP.
@@ -1976,11 +2261,12 @@ impl HudState {
             let mh = marker.display_height() * v * bulge_s;
             list.image(assets.atlas, marker.region, [marker_x, marker_y], [mw, mh], 0.0, tint, blend);
 
-            // Flash: additive copy of the current marker texture bursting
-            // out (scale → 2 epic / 1.6, FadeOutFromOne, 120ms Out).
+            // Flash: copy of the current marker texture bursting out
+            // (`explode.Blending = isEpic ? Additive : Inherit`,
+            // scale 1 → 2 epic / 1.6 normal, FadeOutFromOne, 120ms Out).
             if let Some((start, epic)) = state.flash {
                 let x = t - start;
-                if x < 120.0 {
+                if x >= 0.0 && x < 120.0 {
                     let a = value_at(x, 0.0, 120.0, 1.0, 0.0, Easing::Out) as f32;
                     let s = value_at(x, 0.0, 120.0, 1.0, if epic { 2.0 } else { 1.6 }, Easing::Out) as f32;
                     let ew = marker.display_width() * v * s;
@@ -1992,7 +2278,7 @@ impl HudState {
                         [ew, eh],
                         0.0,
                         tint.opacity(a),
-                        Blend::Additive,
+                        if epic { Blend::Additive } else { Blend::Alpha },
                     );
                 }
             }
@@ -2115,7 +2401,85 @@ impl HudState {
 
 #[cfg(test)]
 mod tests {
-    use super::LegacyCombo;
+    use super::{
+        ArgonHealthState, LegacyCombo, ARGON_MAIN_BAR_COLOUR, ARGON_MAIN_BAR_GLOW_COLOUR,
+        ARGON_MISS_BAR_END, ARGON_MISS_GLOW_END, ARGON_MISS_GLOW_START,
+    };
+
+    #[test]
+    fn argon_health_miss_hold_release_and_recovery() {
+        let mut hp = ArgonHealthState::new();
+        // Start mid-song at 0.8 HP (snaps past initial fill).
+        hp.update(&[], &[], 0.8, 5000.0);
+        assert!((hp.health_bar_value - 0.8).abs() < 1e-6);
+        assert!((hp.glow_bar_value - 0.8).abs() < 1e-6);
+        assert!(!hp.displaying_miss());
+
+        // Miss at t = 5100 drops HP to 0.5: glowBarValue freezes at ~0.8,
+        // barColour & glowColour switch to red.
+        let misses = [5100.0];
+        let hits = [5200.0];
+        hp.update(&misses, &[], 0.5, 5100.0);
+        assert!(hp.displaying_miss());
+        assert!((hp.glow_bar_value - 0.8).abs() < 1e-6);
+        let gc0 = hp.glow_colour.eval(5100.0);
+        assert!((gc0.r - ARGON_MISS_GLOW_START.r).abs() < 1e-4);
+        assert!(gc0.g < 0.01 && gc0.b < 0.01 && (gc0.a - 1.0).abs() < 1e-4);
+
+        // During the 500ms hold, a hit at 5200 must NOT override the red glow
+        // (`if (!displayingMiss)`), and glowBarValue stays frozen while
+        // healthBarValue damps down toward 0.5.
+        for ms in (5116..=5580).step_by(16) {
+            hp.update(&misses, &hits, 0.5, ms as f64);
+        }
+        assert!(hp.displaying_miss());
+        assert!((hp.glow_bar_value - 0.8).abs() < 1e-6);
+        assert!(hp.health_bar_value < 0.52);
+        let bc_mid = hp.bar_colour.eval(5580.0);
+        assert!(bc_mid.r > 0.99 && bc_mid.g < 0.55 && bc_mid.g >= ARGON_MISS_BAR_END.g - 0.05);
+        let gc_mid = hp.glow_colour.eval(5580.0);
+        assert!(gc_mid.r >= ARGON_MISS_GLOW_END.r - 0.01 && gc_mid.g < 0.01);
+
+        // At t = 5600 (+500ms), miss display finishes: glowBarValue eases to
+        // 0.5 over 300ms OutQuint, and bar/glow colours ease back over 300ms In.
+        hp.update(&misses, &hits, 0.5, 5600.0);
+        assert!(!hp.displaying_miss());
+        hp.update(&misses, &hits, 0.5, 5950.0);
+        assert!((hp.glow_bar_value - 0.5).abs() < 0.02);
+        let bc_done = hp.bar_colour.eval(5950.0);
+        let gc_done = hp.glow_colour.eval(5950.0);
+        assert!((bc_done.g - ARGON_MAIN_BAR_COLOUR.g).abs() < 1e-4);
+        assert!((gc_done.b - ARGON_MAIN_BAR_GLOW_COLOUR.b).abs() < 1e-4);
+        assert!((gc_done.a - ARGON_MAIN_BAR_GLOW_COLOUR.a).abs() < 1e-4);
+    }
+
+    #[test]
+    fn argon_health_zero_hp_keeps_red_miss_colour() {
+        let mut hp = ArgonHealthState::new();
+        hp.update(&[], &[], 0.3, 5000.0);
+        let misses = [5100.0];
+        hp.update(&misses, &[], 0.0, 5100.0);
+        assert!(hp.displaying_miss());
+        // After 500ms at 0 HP, `finishMissDisplay` sees `Current == 0` so it
+        // does NOT restore bar/glow colour back to white/cyan.
+        hp.update(&misses, &[], 0.0, 5650.0);
+        assert!(!hp.displaying_miss());
+        let gc = hp.glow_colour.eval(6000.0);
+        assert!(gc.r > 0.95 && gc.g < 0.01 && gc.b < 0.01);
+    }
+
+    #[test]
+    fn argon_health_hit_flash_pulses_white_and_recovers() {
+        let mut hp = ArgonHealthState::new();
+        hp.update(&[], &[], 0.9, 5000.0);
+        let hits = [5100.0];
+        hp.update(&[], &hits, 0.9, 5100.0);
+        let peak = hp.glow_colour.eval(5130.0);
+        assert!(peak.r > 0.99 && peak.g > 0.99 && peak.b > 0.99 && peak.a > 0.99);
+        let settled = hp.glow_colour.eval(5450.0);
+        assert!((settled.r - ARGON_MAIN_BAR_GLOW_COLOUR.r).abs() < 1e-4);
+        assert!((settled.a - ARGON_MAIN_BAR_GLOW_COLOUR.a).abs() < 1e-4);
+    }
 
     /// 密集流(<160ms 间隔)里 scheduled +1 永远被下一次增量作废;lazer 在
     /// `DisplayedCount = prev` 的 setter 增量路径追平 —— 每次命中后文字

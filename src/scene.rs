@@ -206,15 +206,17 @@ fn slider_body_shake_dx(obj: &ObjView, t: f64) -> f32 {
 }
 
 pub fn colour_for_result(result: HitResult) -> Colour {
+    // `OsuColour.ForHitResult` (`osu.Game/Graphics/OsuColour.cs`).
     match result {
-        HitResult::Miss | HitResult::LargeTickMiss | HitResult::IgnoreMiss => {
-            Colour::from_hex(0xFF0000)
-        }
+        HitResult::Miss | HitResult::LargeTickMiss => Colour::from_hex(0xED1121),
+        HitResult::IgnoreMiss => Colour::from_hex(0x808080),
         HitResult::Meh => Colour::from_hex(0xFFCC22),
         HitResult::Ok => Colour::from_hex(0x88B300),
         HitResult::Good => Colour::from_hex(0xB3D944),
-        HitResult::Great | HitResult::Perfect | HitResult::SmallTickHit | HitResult::LargeTickHit
-        | HitResult::SliderTailHit => Colour::from_hex(0x66CCFF),
+        HitResult::Great | HitResult::SmallTickHit | HitResult::LargeTickHit | HitResult::SliderTailHit => {
+            Colour::from_hex(0x66CCFF)
+        }
+        HitResult::Perfect => Colour::from_hex(0x99EEFF),
         _ => Colour::from_hex(0x99EEFF),
     }
 }
@@ -807,7 +809,8 @@ pub struct SceneState {
     pub show_cursor_ripples: bool,
     cursor_expand: f64,
     cursor_anim: Option<(f64, f64, f64, f64, Easing)>,
-    was_pressed: bool,
+    prev_left: bool,
+    prev_right: bool,
     trail: Vec<TrailPart>,
     ripples: Vec<CursorRipple>,
     slider_anims: Vec<SliderAnim>,
@@ -894,7 +897,8 @@ impl SceneState {
             show_cursor_ripples: false,
             cursor_expand: 1.0,
             cursor_anim: None,
-            was_pressed: false,
+            prev_left: false,
+            prev_right: false,
             trail: Vec::new(),
             ripples: Vec::new(),
             slider_anims: (0..game.objects.len()).map(|_| SliderAnim::new()).collect(),
@@ -953,7 +957,8 @@ impl SceneState {
         self.trail.clear();
         self.ripples.clear();
         self.cursor_anim = None;
-        self.was_pressed = false;
+        self.prev_left = false;
+        self.prev_right = false;
     }
 
     pub fn build_frame(
@@ -1002,16 +1007,19 @@ impl SceneState {
             self.legacy = Some(LegacyCache::new(assets.skin, &game.custom_colours));
         }
 
-        // Cursor expand animation. `CursorExpand: 0` skins disable the pop
-        // entirely (`OsuCursor.Expand` early-returns). Legacy cursors pop
-        // to 1.3 over 100ms Out both ways (`LegacyCursor`); argon to 1.2
-        // with an elastic pop.
+        // Cursor expand animation (`OsuCursorContainer` + `SkinnableCursor`).
+        // `downCount` semantics: pressing the second key while the first is
+        // already held re-triggers `Expand()` (resetting from 1.0 -> 1.2 over
+        // 400ms OutElasticHalf on Argon) and spawns a ripple; `Contract()`
+        // fires only when all keys are released.
         let cursor_screen = self.mapper.pf([snap.cursor.x, snap.cursor.y]);
+        let was_pressed = self.prev_left || self.prev_right;
         let pressed = snap.left || snap.right;
-        // `CursorRippleVisualiser.OnPressed`: a ripple on each press edge
-        // (not while held, not while rewinding — the host clock only moves
-        // forward here).
-        if self.show_cursor && self.show_cursor_ripples && pressed && !self.was_pressed {
+        let new_press = (snap.left && !self.prev_left) || (snap.right && !self.prev_right);
+        self.prev_left = snap.left;
+        self.prev_right = snap.right;
+
+        if self.show_cursor && self.show_cursor_ripples && new_press {
             self.ripples.push(CursorRipple {
                 pos: cursor_screen,
                 t0: t,
@@ -1019,18 +1027,22 @@ impl SceneState {
             });
         }
         let expand_enabled = self.legacy.as_ref().map(|l| l.cursor_expand).unwrap_or(true);
-        if expand_enabled && pressed != self.was_pressed {
-            let (target, dur, easing) = if self.legacy.is_some() {
-                (if pressed { 1.3 } else { 1.0 }, 100.0, Easing::Out)
-            } else if pressed {
-                (1.2, 400.0, Easing::OutElasticHalf)
-            } else {
-                (1.0, 400.0, Easing::OutQuad)
-            };
-            self.cursor_anim = Some((t, t + dur, self.cursor_expand, target, easing));
-            self.was_pressed = pressed;
-        } else {
-            self.was_pressed = pressed;
+        if expand_enabled {
+            if new_press {
+                if self.legacy.is_some() {
+                    self.cursor_anim = Some((t, t + 100.0, self.cursor_expand, 1.3, Easing::Out));
+                } else {
+                    // `SkinnableCursor.Expand`: `ScaleTo(1f).ScaleTo(1.2f, 400, OutElasticHalf)`.
+                    self.cursor_anim = Some((t, t + 400.0, 1.0, 1.2, Easing::OutElasticHalf));
+                }
+            } else if !pressed && was_pressed {
+                let (dur, easing) = if self.legacy.is_some() {
+                    (100.0, Easing::Out)
+                } else {
+                    (400.0, Easing::OutQuad)
+                };
+                self.cursor_anim = Some((t, t + dur, self.cursor_expand, 1.0, easing));
+            }
         }
         if let Some((a, b, from, to, e)) = self.cursor_anim {
             self.cursor_expand = value_at(t, a, b, from, to, e);
@@ -1535,7 +1547,7 @@ impl SceneState {
         }
 
         let head = obj.head_judged.map(|(time, r)| (time, hit_result_ext::is_hit(r)));
-        let head_hit = head.map(|h| h.1).unwrap_or(false);
+        let head_hit = head.map(|(ht, hit)| hit && t >= ht).unwrap_or(false);
 
         let mut alpha = value_at(t, appear, appear + obj.fade_in, 0.0, 1.0, Easing::Linear);
         if body_judged {
@@ -1560,9 +1572,10 @@ impl SceneState {
         // --- Follow circle animation state ---------------------------------
         let anim = &mut self.slider_anims[obj.index];
 
-        // Tick pulse: ticks hit while tracking.
+        // Tick & repeat pulse (`FollowCircle.OnSliderTick` fires on both
+        // `DrawableSliderTick` and `DrawableSliderRepeat`).
         for n in &obj.nested {
-            if n.kind == NestedKind::Tick {
+            if matches!(n.kind, NestedKind::Tick | NestedKind::Repeat) {
                 if let Some((jt, r)) = n.judged {
                     if hit_result_ext::is_hit(r) && self.last_t < jt && jt <= t {
                         if anim.follow_scale >= FOLLOW_AREA as f64 * 0.98 {
@@ -1580,7 +1593,7 @@ impl SceneState {
         }
 
         // Tracking transitions.
-        let slider_ended = t >= obj.end_time;
+        let slider_ended = t >= obj.end_time || (body_judged && body_hit && t >= bt);
         if tracking && !anim.was_tracking {
             // OnSliderPress. `FollowCircle.load` schedules the press at
             // `max(Time.Current, StartTime)`: an early head hit pops the
@@ -1739,7 +1752,7 @@ impl SceneState {
                     Easing::OutQuad,
                 ) as f32;
             }
-            if body_judged && body_hit && head_hit && t > bt {
+            if body_judged && body_hit && head_hit && self.snaking_out && t > bt {
                 fade *= value_at(t, bt, bt + 40.0, 1.0, 0.0, Easing::Linear) as f32;
             }
             let cap_r = path_radius * m.pf;
@@ -1785,6 +1798,15 @@ impl SceneState {
             list.mark_body();
         }
 
+        // Parent end fade (`DrawableSlider.UpdateHitStateTransforms`: 240ms
+        // fade-out at `bt` applies to all slider children: ticks, repeats,
+        // follow circle).
+        let slider_end_fade = if body_judged {
+            value_at(t, bt, bt + 240.0, 1.0, 0.0, Easing::Linear)
+        } else {
+            1.0
+        };
+
         // --- Ticks ---------------------------------------------------------------
         for n in &obj.nested {
             if n.kind != NestedKind::Tick {
@@ -1803,6 +1825,7 @@ impl SceneState {
                 t,
                 self.hidden,
                 body_dx,
+                slider_end_fade,
             );
         }
 
@@ -1852,7 +1875,21 @@ impl SceneState {
                     };
                     st.0 = true;
                 }
-                draw_repeat_arrow(self.legacy.as_ref(), assets, list, m, obj, pos, n.time, n.judged, t, st.1);
+                draw_repeat_arrow(
+                    self.legacy.as_ref(),
+                    assets,
+                    list,
+                    m,
+                    obj,
+                    pos,
+                    n.time,
+                    n.judged,
+                    t,
+                    st.1,
+                    self.snaking_in,
+                    self.hidden,
+                    slider_end_fade,
+                );
                 ri += 1;
             }
         }
@@ -1973,23 +2010,26 @@ impl SceneState {
                         Blend::Alpha,
                     );
                 }
-            } else if follow_alpha_now > 0.003 {
-                // Follow circle (under the ball): border 4, additive.
+            } else if follow_alpha_now * slider_end_fade > 0.003 {
+                // Follow circle (under the ball): `ArgonFollowCircle` border 4
+                // scales with `this.Scale` (`follow_scale_now`), additive,
+                // modulated by parent slider's end fade.
+                let fa = (follow_alpha_now * slider_end_fade) as f32;
                 let fr = 64.0 * obj.scale * follow_scale_now as f32 * m.pf;
                 let fcol = obj.colour;
                 list.disc(
                     ball_pos_screen,
                     fr,
-                    fcol.opacity(0.3 * follow_alpha_now as f32),
-                    fcol.darken(0.5).opacity(0.3 * follow_alpha_now as f32),
+                    fcol.opacity(0.3 * fa),
+                    fcol.darken(0.5).opacity(0.3 * fa),
                     Blend::Additive,
                 );
                 list.ring(
                     ball_pos_screen,
                     fr,
-                    4.0 * s,
-                    fcol.opacity(follow_alpha_now as f32),
-                    fcol.darken(0.5).opacity(follow_alpha_now as f32),
+                    4.0 * s * follow_scale_now as f32,
+                    fcol.opacity(fa),
+                    fcol.darken(0.5).opacity(fa),
                     Blend::Additive,
                 );
             }
@@ -2059,14 +2099,23 @@ impl SceneState {
                         Colour::WHITE.opacity(ball_alpha as f32),
                         Blend::Alpha,
                     );
-                    // Icon: two round-capped strokes forming the angle bracket.
-                    // On slider end the icon also shrinks to 0.9x over 200ms
-                    // OutQuint (`icon.ScaleTo(defaultIconScale * 0.9, ...)`).
-                    let icon_scale = if body_judged {
+                    // Icon: `ArgonSliderBall` pops in `0 -> 1` over 200ms
+                    // OutElasticHalf at `StartTime`, and shrinks to 0.9x over
+                    // 200ms OutQuint at slider end (`bt`).
+                    let start_pop = value_at(
+                        t,
+                        obj.start_time,
+                        obj.start_time + 200.0,
+                        0.0,
+                        1.0,
+                        Easing::OutElasticHalf,
+                    ) as f32;
+                    let end_shrink = if body_judged && t >= bt {
                         value_at(t, bt, bt + 200.0, 1.0, 0.9, Easing::OutQuint) as f32
                     } else {
                         1.0
                     };
+                    let icon_scale = start_pop * end_shrink;
                     let unit = obj.scale * m.pf * icon_scale;
                     let thickness = 2.65 * unit;
                     let tip = [ball_pos_screen[0] + cr * 5.5 * unit, ball_pos_screen[1] + sr * 5.5 * unit];
@@ -2989,7 +3038,8 @@ fn draw_circle_piece_argon(
     // `outerGradient.FadeColour(Color4.White, 80)` mix factor (linear).
     let mut outer_grad_white = 0.0f32;
 
-    if judged && hit {
+    let is_hit_now = judged && hit && t >= ht;
+    if is_hit_now {
         // Port of `ArgonMainCirclePiece.updateStateTransforms` (Hit).
         // Fill layers hide over 150ms OutQuint; the number over 75ms.
         outer_fill_a *= value_at(x, 0.0, 150.0, 1.0, 0.0, Easing::OutQuint) as f32;
@@ -3005,7 +3055,16 @@ fn draw_circle_piece_argon(
         // passes no easing), starting on the delayed sequence.
         outer_grad_white = value_at(delayed, 0.0, 80.0, 0.0, 1.0, Easing::Linear) as f32;
         outer_grad_a *= value_at(delayed, 80.0, 230.0, 1.0, 0.0, Easing::Linear) as f32;
-        border_size = 128.0 * value_at(x, 0.0, 400.0, 1.0, 0.8, Easing::OutElasticHalf) + BORDER_THICKNESS as f64;
+        // `border.ResizeTo(128 * 0.8 + BORDER_THICKNESS, 400, OutElasticHalf)`
+        // from its initial size of 128 (NOT `128 + BORDER_THICKNESS` before hit!).
+        border_size = value_at(
+            x,
+            0.0,
+            400.0,
+            128.0,
+            128.0 * 0.8 + BORDER_THICKNESS as f64,
+            Easing::OutElasticHalf,
+        );
         // Flash: pops in over 150ms OutQuint then straight back out over
         // 150ms (`flash.FadeTo(1, 150, OutQuint).Then().FadeOut(150,
         // OutQuint)`) - the colour block is gone by 300ms, well before the
@@ -3014,9 +3073,11 @@ fn draw_circle_piece_argon(
             * value_at(x, 150.0, 300.0, 1.0, 0.0, Easing::OutQuint);
     }
 
+    // `ArgonMainCirclePiece.cs:140`: `outerFill.Colour = innerFill.Colour = colour.Darken(4)`.
+    let dark_fill = accent.darken(4.0);
     if with_outer_fill && outer_fill_a > 0.003 {
         let r = (128.0 - 1.0) * 0.5;
-        list.disc(centre, r * s, Colour::BLACK.opacity(outer_fill_a), Colour::BLACK.opacity(outer_fill_a), Blend::Alpha);
+        list.disc(centre, r * s, dark_fill.opacity(outer_fill_a), dark_fill.opacity(outer_fill_a), Blend::Alpha);
     }
     if outer_grad_a > 0.003 {
         // GradientVertical(accent, accent.Darken(0.1)) blended to pure white
@@ -3029,7 +3090,7 @@ fn draw_circle_piece_argon(
         list.disc(centre, INNER_GRADIENT_SIZE * 0.5 * s, accent.darken(0.5).opacity(inner_grad_a), accent.darken(0.6).opacity(inner_grad_a), Blend::Alpha);
     }
     if inner_fill_a > 0.003 {
-        list.disc(centre, INNER_FILL_SIZE * 0.5 * s, Colour::BLACK.opacity(inner_fill_a), Colour::BLACK.opacity(inner_fill_a), Blend::Alpha);
+        list.disc(centre, INNER_FILL_SIZE * 0.5 * s, dark_fill.opacity(inner_fill_a), dark_fill.opacity(inner_fill_a), Blend::Alpha);
     }
 
     // Number (lazer child order: under the flash, over the fills).
@@ -3051,7 +3112,7 @@ fn draw_circle_piece_argon(
 
     // Border ring (topmost layer, per lazer child order).
     let br = (border_size as f32) * 0.5;
-    if judged && hit {
+    if is_hit_now {
         // `border.TransformTo(BorderColour, GradientVertical(accent.Opacity(0.5),
         // accent.Opacity(0)), 800)`: per-corner linear-space colour
         // interpolation. The whole ring is then uniformly multiplied by the
@@ -3065,6 +3126,7 @@ fn draw_circle_piece_argon(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_slider_tick(
     legacy: Option<&LegacyCache>,
     assets: &Assets,
@@ -3078,11 +3140,14 @@ fn draw_slider_tick(
     t: f64,
     hidden: bool,
     dx: f32,
+    parent_alpha: f64,
 ) {
+    // `SliderTick.ApplyDefaultsToSelf`: `TimePreempt = (StartTime - SpanStartTime) / 2 + offset`.
     let span_duration = obj.duration / obj.span_count.max(1) as f64;
+    let span_start = obj.start_time + span_index as f64 * span_duration;
     let offset = if span_index > 0 { 200.0 } else { obj.preempt * 0.66 };
-    let tick_preempt = span_duration / 2.0 + offset;
-    let appear = time - tick_preempt.max(0.0);
+    let tick_preempt = ((time - span_start) / 2.0 + offset).max(0.0);
+    let appear = time - tick_preempt;
     if t < appear {
         return;
     }
@@ -3092,7 +3157,7 @@ fn draw_slider_tick(
         None => (None, false),
     };
 
-    let mut alpha = value_at(t, appear, appear + 150.0, 0.0, 1.0, Easing::Linear);
+    let mut alpha = value_at(t, appear, appear + 150.0, 0.0, 1.0, Easing::Linear) * parent_alpha;
     let mut scale = value_at(t, appear, appear + 600.0, 0.5, 1.0, Easing::OutElasticHalf);
     if let Some(jt) = j_time {
         if t > jt {
@@ -3102,10 +3167,9 @@ fn draw_slider_tick(
             }
         }
     }
-    // HD tick window (`SliderTick` case): linear fade ending exactly AT the
-    // tick time, over `min(preempt - ANIM_DURATION, 1000)`.
+    // HD tick window (`OsuModHidden.cs`: `Math.Min(tick.TimePreempt - 150, 1000)`).
     if hidden {
-        let dur = (obj.preempt - HD_TICK_ANIM_DURATION).min(1000.0).max(0.0);
+        let dur = (tick_preempt - HD_TICK_ANIM_DURATION).min(1000.0).max(0.0);
         alpha *= value_at(t, time - dur, time, 1.0, 0.0, Easing::Linear);
     }
     if alpha <= 0.003 {
@@ -3124,7 +3188,8 @@ fn draw_slider_tick(
     }
 
     let size = 6.0 * obj.scale * m.pf * scale as f32;
-    list.ring(pos, size, 3.0 * obj.scale * m.pf, obj.colour.opacity(alpha as f32), obj.colour.opacity(alpha as f32), Blend::Alpha);
+    let border = 3.0 * obj.scale * m.pf * scale as f32;
+    list.ring(pos, size, border, obj.colour.opacity(alpha as f32), obj.colour.opacity(alpha as f32), Blend::Alpha);
 }
 
 /// Repeat-arrow fade: `ApplyRepeatFadeIn` in, then the hit/miss fade of
@@ -3147,6 +3212,7 @@ fn repeat_fade(
     alpha
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_repeat_arrow(
     legacy: Option<&LegacyCache>,
     assets: &Assets,
@@ -3158,6 +3224,9 @@ fn draw_repeat_arrow(
     judged: Option<(f64, HitResult)>,
     t: f64,
     rot: f32,
+    snaking_in: bool,
+    hidden: bool,
+    parent_alpha: f64,
 ) {
     let (j_time, j_hit) = match judged {
         Some((time, r)) => (Some(time), hit_result_ext::is_hit(r)),
@@ -3166,16 +3235,16 @@ fn draw_repeat_arrow(
     let span_duration = obj.duration / obj.span_count.max(1) as f64;
     let anim_duration = 300.0f64.min(span_duration);
     if let Some(jt) = j_time {
-        if t > jt + anim_duration {
+        // `OsuModHidden.cs:98-106`: repeat arrow hides instantly on judgement.
+        if (hidden && t >= jt) || t > jt + anim_duration {
             return;
         }
     }
 
     // `SliderEndCircle.ApplyDefaultsToSelf`:
-    // - first repeat: TimePreempt = slider preempt + spanDuration, i.e. its
-    //   lifetime starts WITH the slider; delayed preempt/3 for snaking-in.
-    // - later repeats: TimePreempt = 2 * spanDuration (appear exactly after
-    //   the previous circle on the same end is hit), TimeFadeIn = 0.
+    // - first repeat: TimePreempt = slider preempt + spanDuration; delayed
+    //   preempt/3 ONLY when `SnakingIn == true`.
+    // - later repeats: TimePreempt = 2 * spanDuration.
     let repeat_index = obj
         .nested
         .iter()
@@ -3183,7 +3252,8 @@ fn draw_repeat_arrow(
         .position(|n| n.time == time)
         .unwrap_or(0);
     let (fade_start, fade_time) = if repeat_index == 0 {
-        (obj.start_time - obj.preempt + obj.preempt / 3.0, 150.0f64)
+        let delay = if snaking_in { obj.preempt / 3.0 } else { 0.0 };
+        (obj.start_time - obj.preempt + delay, 150.0f64)
     } else {
         (time - 2.0 * span_duration, 150.0f64.min(span_duration))
     };
@@ -3199,7 +3269,7 @@ fn draw_repeat_arrow(
         return;
     }
 
-    let alpha = repeat_fade(t, fade_start, fade_time, judged, anim_duration);
+    let alpha = repeat_fade(t, fade_start, fade_time, judged, anim_duration) * parent_alpha;
     if alpha <= 0.003 {
         return;
     }
@@ -3254,30 +3324,8 @@ fn draw_repeat_arrow(
     };
     let pulse = pulse_at(anim_time);
 
-    // Edge piece: wraps around the slider body end (unrotated, like the
-    // skin's `side` sprite), size OUTER_GRADIENT_SIZE.
-    {
-        let size = OUTER_GRADIENT_SIZE * obj.scale * m.pf * scale as f32;
-        // The whole reverse-arrow assembly (edge piece included) rotates
-        // with the end direction; the edge piece wraps the semicircle cap.
-        let rot_deg = rot;
-        let (srr, crr) = rot_deg.to_radians().sin_cos();
-        // `side` pulse slide (ArgonReverseArrow.Update): local X (the aim
-        // direction) slides 0 -> -12 over 35ms (Out), back over 250ms (Out),
-        // cycling every 300ms - i.e. OUT of the body, opposite the aim.
-        let side_x = side_slide_at(anim_time);
-        let shift = side_x as f32 * obj.scale * m.pf * scale as f32;
-        list.image(
-            assets.atlas,
-            crate::draw::Region::RepeatEdge,
-            [pos[0] + crr * shift, pos[1] + srr * shift],
-            [size, size],
-            rot_deg,
-            Colour::WHITE.opacity(alpha as f32),
-            Blend::Alpha,
-        );
-    }
-
+    // `ArgonReverseArrow.cs:42-74`: `main` (white pill + chevrons) is added
+    // FIRST, and `side` (`RepeatEdge`) is added SECOND (on top).
     // White pill (40x20), rotated to the arrow direction, scaled by pulse.
     let (sr, cr) = rot.to_radians().sin_cos();
     let pill_w = 40.0 * s * pulse as f32 * scale as f32;
@@ -3291,14 +3339,7 @@ fn draw_repeat_arrow(
         Blend::Alpha,
     );
 
-    // Dark double chevron (FontAwesome AngleDoubleRight, sprite Size 16):
-    // the icon colour is `accentColour.Darken(4)` - a very dark TINT of
-    // the slider's combo colour, not flat black. Metrics measured from the
-    // framework's actual FontAwesome5 atlas (BMFont): the double glyph's
-    // ink is 74x60 while ChevronRight's is 49x81, so each chevron in the
-    // pair is 60/81 the single glyph's height (ink height ~9.94 at the
-    // Size-16 box) and the two centres sit ~6.2 units apart - they nearly
-    // touch edge to edge, never a wide gap.
+    // Dark double chevron (`FontAwesome.Solid.AngleDoubleRight`, Size 16).
     let unit = s * pulse as f32 * scale as f32;
     let chev_size = 11.85 * unit;
     let chev_thickness = 11.85 * 0.094 * unit;
@@ -3308,6 +3349,24 @@ fn draw_repeat_arrow(
     let p2 = [pos[0] + cr * off, pos[1] + sr * off];
     draw_chevron(list, p1, rot, chev_size, chev_thickness, chev_col, chev_col, Blend::Alpha);
     draw_chevron(list, p2, rot, chev_size, chev_thickness, chev_col, chev_col, Blend::Alpha);
+
+    // Edge piece (`side`, drawn over `main`): size OUTER_GRADIENT_SIZE.
+    {
+        let size = OUTER_GRADIENT_SIZE * obj.scale * m.pf * scale as f32;
+        let rot_deg = rot;
+        let (srr, crr) = rot_deg.to_radians().sin_cos();
+        let side_x = side_slide_at(anim_time);
+        let shift = side_x as f32 * obj.scale * m.pf * scale as f32;
+        list.image(
+            assets.atlas,
+            crate::draw::Region::RepeatEdge,
+            [pos[0] + crr * shift, pos[1] + srr * shift],
+            [size, size],
+            rot_deg,
+            Colour::WHITE.opacity(alpha as f32),
+            Blend::Alpha,
+        );
+    }
 }
 
 /// Screen-space body geometry for a slider at time `t`: (sub-path points,
@@ -3805,11 +3864,15 @@ pub fn draw_chevron(
     let h = size * (429.4 / 512.0);
     let axial = h * 0.3025; // half of the 0.605H depth
     let half_h = h * 0.5;
+    // Screen space is Y-down: rotating local (x, y) by `rotation_deg` maps
+    // `(x, y) -> (x*cr - y*sr, x*sr + y*cr)`. Local top is `(-axial, -half_h)`,
+    // tip is `(+axial, 0)`, local bottom is `(-axial, +half_h)`.
     let tip = [pos[0] + cr * axial, pos[1] + sr * axial];
-    let top_end = [pos[0] - cr * axial - sr * half_h, pos[1] - sr * axial + cr * half_h];
-    let bottom_end = [pos[0] - cr * axial + sr * half_h, pos[1] - sr * axial - cr * half_h];
-    list.capsule_gradient(top_end, tip, thickness, top, bottom, blend);
-    list.capsule_gradient(tip, bottom_end, thickness, top, bottom, blend);
+    let top_end = [pos[0] - cr * axial + sr * half_h, pos[1] - sr * axial - cr * half_h];
+    let bottom_end = [pos[0] - cr * axial - sr * half_h, pos[1] - sr * axial + cr * half_h];
+    let mid = Colour::lerp_linear(top, bottom, 0.5);
+    list.capsule_gradient(top_end, tip, thickness, top, mid, blend);
+    list.capsule_gradient(tip, bottom_end, thickness, mid, bottom, blend);
 }
 
 /// osu-framework `Interpolation.Damp(current, target, base, exponent)` as
@@ -3855,24 +3918,34 @@ fn draw_follow_points(
         let start_pos = start.end_position;
         let end_pos = end.position;
         let dv = [end_pos[0] - start_pos[0], end_pos[1] - start_pos[1]];
-        let distance = (dv[0] * dv[0] + dv[1] * dv[1]).sqrt();
-        if distance < FOLLOW_POINT_SPACING * 2.0 {
+        // `FollowPointConnection.cs:64`: `int distance = (int)distanceVector.Length;`
+        let distance_i = (dv[0] * dv[0] + dv[1] * dv[1]).sqrt() as i32;
+        let spacing_i = FOLLOW_POINT_SPACING as i32;
+        if distance_i <= spacing_i * 5 / 2 {
             continue;
         }
+        let distance = distance_i as f32;
         let rotation = dv[1].atan2(dv[0]).to_degrees();
         let start_time = start.end_time;
         let duration = end.start_time - start_time;
         let preempt = FOLLOW_POINT_PREEMPT * (start.preempt / 450.0).min(1.0);
 
-        let mut d = FOLLOW_POINT_SPACING * 1.5;
-        while d < distance - FOLLOW_POINT_SPACING {
-            let fraction = d / distance;
+        let mut d_i = (FOLLOW_POINT_SPACING * 1.5) as i32;
+        while d_i < distance_i - spacing_i {
+            let fraction = d_i as f32 / distance;
             let fade_out = start_time + fraction as f64 * duration;
             let fade_in = fade_out - preempt;
 
             if t >= fade_in && t <= fade_out + FOLLOW_POINT_FADE {
-                let alpha = value_at(t, fade_in, fade_in + FOLLOW_POINT_FADE, 0.0, 1.0, Easing::Linear)
-                    * value_at(t, fade_out, fade_out + FOLLOW_POINT_FADE, 1.0, 0.0, Easing::Linear);
+                // `fp.FadeIn(400); fp.Delay(fadeOut - fadeIn).FadeOut(400);`
+                // Piecewise evaluation matches osu-framework transform override
+                // even if `fadeOut - fadeIn < 400` (extreme AR > 11.5).
+                let alpha = if t < fade_out {
+                    value_at(t, fade_in, fade_in + FOLLOW_POINT_FADE, 0.0, 1.0, Easing::Linear)
+                } else {
+                    let peak = ((fade_out - fade_in) / FOLLOW_POINT_FADE).clamp(0.0, 1.0);
+                    value_at(t, fade_out, fade_out + FOLLOW_POINT_FADE, peak, 0.0, Easing::Linear)
+                };
                 if alpha > 0.003 {
                     let move_t = value_at(t, fade_in, fade_in + FOLLOW_POINT_FADE, 0.0, 1.0, Easing::Out);
                     let f = fraction as f64 - 0.1 + 0.1 * move_t;
@@ -3891,7 +3964,7 @@ fn draw_follow_points(
                         let w = frame.display_width() * m.pf * end.scale * scale as f32;
                         let h = frame.display_height() * m.pf * end.scale * scale as f32;
                         list.image(atlas, frame.region, sp, [w, h], rotation, Colour::WHITE.opacity(alpha as f32), Blend::Alpha);
-                        d += FOLLOW_POINT_SPACING;
+                        d_i += spacing_i;
                         continue;
                     }
 
@@ -3922,7 +3995,7 @@ fn draw_follow_points(
                 }
             }
 
-            d += FOLLOW_POINT_SPACING;
+            d_i += spacing_i;
         }
     }
 }
@@ -3936,7 +4009,9 @@ fn draw_judgement_explosion(list: &mut DrawList, m: &Mapper, ev: &EventView, t: 
         return;
     }
     let x = t - ev.time;
-    if x < 0.0 || x > 1000.0 {
+    // `ArgonJudgementPiece` fades the whole container out over 800ms linear;
+    // `RingExplosion` is its child, so its alpha is `linear(0..800) * OutQuint(0..1000)`.
+    if x < 0.0 || x > 800.0 {
         return;
     }
 
@@ -3952,13 +4027,17 @@ fn draw_judgement_explosion(list: &mut DrawList, m: &Mapper, ev: &EventView, t: 
         ^ ((ev.position[0] as i64 as u64) << 16)
         ^ ((ev.position[1] as i64 as u64) << 32)
         | 1;
-    let mut next_unit = |rng: &mut u64| -> f32 {
+    let next_unit = |rng: &mut u64| -> f32 {
         *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((*rng >> 33) as f64 / u64::from(u32::MAX >> 1) as f64) as f32
     };
 
     let colour = colour_for_result(ev.result);
-    let fade = value_at(x, 0.0, 1000.0, 1.0, 0.0, Easing::OutQuint) as f32;
+    let fade = (value_at(x, 0.0, 800.0, 1.0, 0.0, Easing::Linear)
+        * value_at(x, 0.0, 1000.0, 1.0, 0.0, Easing::OutQuint)) as f32;
+    if fade <= 0.003 {
+        return;
+    }
     let centre = m.pf(ev.position);
     let unit = m.pf * ev.scale;
     let move_t = value_at(x, 0.0, 600.0, 0.3, 1.0, Easing::OutQuint) as f32;
@@ -4086,8 +4165,11 @@ fn draw_judgement_text(
                     value_at(x, 0.0, 800.0, 0.0, 100.0, Easing::InQuint),
                 )
             } else {
+                // `ArgonJudgementPiece.cs:88-93`: parent `FadeOutFromOne(800)`
+                // combined with `JudgementText.FadeInFromZero(300, OutQuint)`.
                 (
-                    value_at(x, 0.0, 800.0, 1.0, 0.0, Easing::Linear),
+                    value_at(x, 0.0, 800.0, 1.0, 0.0, Easing::Linear)
+                        * value_at(x, 0.0, 300.0, 0.0, 1.0, Easing::OutQuint),
                     value_at(x, 0.0, 1800.0, 1.0, 1.2, Easing::OutQuint),
                     0.0,
                 )
@@ -4107,7 +4189,7 @@ fn draw_judgement_text(
                 pos,
                 20.0 * unit * scale as f32,
                 colour.opacity(alpha as f32),
-                5.0 * unit,
+                5.0 * unit * scale as f32,
                 Blend::Additive,
             );
         }
@@ -4146,7 +4228,9 @@ fn draw_approach_circle(
     dx: f32,
 ) {
     let appear = obj.start_time - obj.preempt;
-    if t < appear || t > obj.start_time {
+    // `DrawableHitCircle.UpdateStartTimeStateTransforms`: fades out over
+    // `[StartTime, StartTime + 50]` at scale 1.0 (instant hide if judged earlier).
+    if t < appear || t > obj.start_time + 50.0 {
         return;
     }
     // Judged only counts once the judgement TIME has passed (the fields are
@@ -4168,7 +4252,7 @@ fn draw_approach_circle(
         (obj.fade_in * 2.0).min(obj.preempt)
     };
     let alpha = value_at(t, appear, appear + fade_in_dur, 0.0, 0.9, Easing::Linear)
-        * value_at(t, obj.start_time - 50.0, obj.start_time, 1.0, 0.0, Easing::Linear);
+        * value_at(t, obj.start_time, obj.start_time + 50.0, 1.0, 0.0, Easing::Linear);
     if alpha <= 0.003 {
         return;
     }
@@ -4279,24 +4363,30 @@ fn draw_cursor(
         return;
     }
 
-    // The argon cursor lives INSIDE the playfield (`Playfield` base adds
-    // `Cursor` internally), so `OsuCursor.SIZE = 28` is in PLAYFIELD
-    // units: on-screen diameter = 28 * pf (= H/480 via the 0.8 x 4:3
-    // adjustment chain), scaling with the render resolution. The ring
-    // thicknesses and glow radius are local sizes too and scale the same
-    // way. Container Scale (user size) multiplies them all.
+    // The argon cursor lives INSIDE the playfield (`ArgonCursor.cs`):
+    // - `ExpandTarget` (scales with click `scale`): pink 6-unit border ring,
+    //   inner dark-pink 0.4 fill (clipped INSIDE the 6-unit border), and
+    //   white 2-unit outer rim (alpha 0.8).
+    // - Centre white dot + cyan EdgeEffect glow are SIBLINGS of `ExpandTarget`
+    //   so they do NOT expand on click (`Scale = 0.2f`, radius `14 * 0.2 = 2.8`,
+    //   EdgeEffect `Glow` blur `20 * 0.2 = 4.0`, colour `(171, 255, 255, 100)`).
     let pf = virt * PLAYFIELD_SCALE;
-    let r = CURSOR_SIZE * 0.5 * pf * scale * user_size;
+    let r_base = CURSOR_SIZE * 0.5 * pf * user_size;
+    let r = r_base * scale;
+    let pink_border = 6.0 * pf * scale * user_size;
 
     let top = Colour::from_hex(0xFC618F);
     let bottom = Colour::from_hex(0xBB1A41);
-    list.ring(pos, r, 6.0 * pf * scale * user_size, top, bottom, Blend::Alpha);
-
     let fill = top.darken(0.6).opacity(0.4);
-    list.disc(pos, r, fill, fill, Blend::Alpha);
-
+    let inner_r = (r - pink_border).max(0.0);
+    if inner_r > 0.1 {
+        list.disc(pos, inner_r, fill, fill, Blend::Alpha);
+    }
+    list.ring(pos, r, pink_border, top, bottom, Blend::Alpha);
     list.ring(pos, r, 2.0 * pf * scale * user_size, Colour::WHITE.opacity(0.8), Colour::WHITE.opacity(0.8), Blend::Alpha);
 
-    list.glow(pos, 20.0 * pf * scale * user_size, Colour::rgba_bytes(171, 255, 255, 100));
-    list.disc(pos, r * 0.2, Colour::WHITE, Colour::WHITE, Blend::Alpha);
+    let dot_r = r_base * 0.2;
+    let glow_ext = 20.0 * 0.2 * pf * user_size;
+    list.glow_fill(pos, dot_r, glow_ext, Colour::rgba_bytes(171, 255, 255, 100));
+    list.disc(pos, dot_r, Colour::WHITE, Colour::WHITE, Blend::Alpha);
 }

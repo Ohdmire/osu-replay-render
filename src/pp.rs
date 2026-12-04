@@ -98,6 +98,16 @@ fn fold(label: &str, result: HitResult, classic: bool, state: &mut rosu_pp::osu:
             HitResult::Miss => state.hitresults.misses += 1,
             _ => {}
         },
+        // Classic (stable) replays judge slider accuracy on the slider body
+        // (`label == "slider"`: Great/Ok/Meh/Miss), while slider heads are
+        // `LargeTickHit`/`LargeTickMiss` (outside accuracy).
+        "slider" if classic => match result {
+            HitResult::Great | HitResult::Perfect => state.hitresults.n300 += 1,
+            HitResult::Ok => state.hitresults.n100 += 1,
+            HitResult::Meh => state.hitresults.n50 += 1,
+            HitResult::Miss => state.hitresults.misses += 1,
+            _ => {}
+        },
         // Lazer slider heads are windowed judgements that count toward
         // accuracy as plain n300/n100/n50 (NOT large ticks - rosu-pp's
         // n_large_ticks counts repeats only); classic heads are large-tick
