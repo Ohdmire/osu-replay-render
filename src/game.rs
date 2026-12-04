@@ -609,6 +609,9 @@ pub struct GameData {
     /// gives them priority over the user skin (lazer
     /// `BeatmapSkinProvidingContainer`); `--skin-colours` clears them.
     pub custom_colours: Vec<(String, [u8; 3])>,
+    /// Pristine copy of the beatmap's `[Colours]` custom entries so toggling
+    /// `force` off in [`apply_skin_combo_colours`] restores them cleanly.
+    beatmap_custom_colours: Vec<(String, [u8; 3])>,
     /// `[Events]` break periods `(start, end)` in gameplay-clock ms —
     /// the break-time source for the scene's break background
     /// lightening (lazer `BreakTracker`).
@@ -1075,6 +1078,11 @@ pub fn build(
             "circle" => obj.body_judged = Some((entry.time, entry.result)),
             "head" => obj.head_judged = Some((entry.time, entry.result)),
             "slider" | "spinner" => obj.body_judged = Some((entry.time, entry.result)),
+            "tail" => {
+                if let Some(n) = obj.nested.iter_mut().find(|n| n.kind == NestedKind::Tail) {
+                    n.judged = Some((entry.time, entry.result));
+                }
+            }
             "stick" => {
                 spinner_ticks.push((entry.object_index, entry.time, entry.result == HitResult::LargeBonus));
             }
@@ -1267,7 +1275,8 @@ pub fn build(
         snapshots: with_lead_in(engine.snapshots.clone(), mods.rate),
         combo_colours,
         has_beatmap_colours: !map_colours.is_empty(),
-        custom_colours: map_custom_colours,
+        custom_colours: map_custom_colours.clone(),
+        beatmap_custom_colours: map_custom_colours,
         breaks: Vec::new(),
         rate: mods.rate,
         nightcore: mods.nightcore,
@@ -1411,6 +1420,8 @@ pub fn apply_skin_combo_colours(game: &mut GameData, skin: &crate::skin::Resolve
     // custom `[Colours]` (SliderBorder etc.) both fall back to the user skin.
     if force {
         game.custom_colours.clear();
+    } else {
+        game.custom_colours = game.beatmap_custom_colours.clone();
     }
     let skin_colours = skin
         .get_config(crate::skin::SkinLookup::GlobalColour(
@@ -1537,6 +1548,10 @@ SliderTickRate:1
         );
         assert_eq!(game.objects[0].colour, expected);
         assert_ne!(game.objects[0].colour, beatmap_colour);
+
+        // Toggle back to force=false: beatmap combo & custom colours restore.
+        apply_skin_combo_colours(&mut game, &skin, false);
+        assert_eq!(game.objects[0].colour, beatmap_colour);
     }
 
     #[test]

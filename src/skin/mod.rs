@@ -63,6 +63,12 @@ pub trait Skin {
         false
     }
 
+    /// Whether built-in fallback hitsounds use ArgonPro (`Gameplay/ArgonPro/`)
+    /// rather than plain Argon (`Gameplay/Argon/`).
+    fn use_argon_pro_samples(&self) -> bool {
+        true
+    }
+
     /// `ISkin.GetTexture(componentName)`: a texture by its stable element
     /// name (e.g. `"hitcircle"`). Implementations handle `@2x` resolution
     /// and set `scale_adjust` accordingly; `None` means the skin does not

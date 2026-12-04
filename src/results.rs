@@ -2415,7 +2415,7 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
     let small_h = 17.0 * score_scale * K;
     let misses = stat_count(&game.final_statistics, HitResult::Miss) as i64;
     let rank = Rank::from_score(game.final_accuracy, misses, game.mods.hidden);
-    let score = game.final_classic_score;
+    let score = if view.classic_score { game.final_classic_score } else { game.final_score };
     let great = stat_count(&game.final_statistics, HitResult::Great);
     let ok = stat_count(&game.final_statistics, HitResult::Ok);
     let meh = stat_count(&game.final_statistics, HitResult::Meh);
@@ -2509,7 +2509,8 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
     }
 
     // danser ranking.go: score is centred, skin digits at 1.3×, overlap forced to -2.
-    let score_text = format!("{:08}", score.abs());
+    let pad = if view.classic_score { 8 } else { 6 };
+    let score_text = format!("{:0width$}", score.abs(), width = pad);
     if draw_score_font(list, assets, &score_text, 220.0 / 0.625, 94.0 / 0.625, s, 1.3, Some(-2.0), true, false).is_none() {
         text_center(list, assets, assets.light, &score_text, 220.0 / 0.625, 94.0 / 0.625, big_h, Colour::WHITE, s);
     }
@@ -2530,7 +2531,10 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
         ("hit0", miss, img2, row_y[2]),
     ];
     for (name, count, x, y) in rows {
-        if let Some(tex) = skin.legacy_texture(name) {
+        if let Some(tex) = skin
+            .legacy_texture(name)
+            .or_else(|| skin.legacy_texture(&format!("{name}-0")))
+        {
             let h = tex.display_height() * 0.5;
             fit(list, tex, x, y, h, true);
         } else {
@@ -2663,7 +2667,10 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
         text_center(list, assets, assets.semibold, &pp, cw - 204.0, 638.0, 61.0, Colour::WHITE, s);
     }
 
-    if misses == 0 {
+    let is_perfect = misses == 0
+        && game.max_combo_achievable > 0
+        && game.final_max_combo >= game.max_combo_achievable;
+    if is_perfect {
         if let Some(tex) = skin.legacy_texture("ranking-perfect") {
             fit(list, tex, 416.0, 688.0, 0.0, true);
         }

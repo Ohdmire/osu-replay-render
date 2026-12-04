@@ -148,6 +148,28 @@ fn visit_skin_tree(
     }
 }
 
+/// Read `skin.ini` tolerantly: handles UTF-16 LE/BE BOM and falls back to
+/// lossy UTF-8 for legacy Shift-JIS / GBK / Latin-1 author names & comments
+/// instead of failing skin loading.
+fn read_skin_ini_lossy(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Ok(String::from_utf16_lossy(&units))
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        Ok(String::from_utf16_lossy(&units))
+    } else {
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
 impl LegacySkin {
     /// Image files keyed the way `GetTexture` looks them up
     /// (lowercased path, no extension).
@@ -166,17 +188,22 @@ impl LegacySkin {
         let mut samples = HashMap::new();
         visit_skin_tree(dir, "", &mut files, &mut samples);
 
-        // skin.ini: the store lookup is case-insensitive.
-        let ini_path = ["skin.ini", "Skin.ini", "SKIN.INI"]
-            .iter()
-            .map(|f| dir.join(f))
-            .find(|p| p.is_file());
-        let mut configuration = match &ini_path {
-            Some(p) => {
-                let content = std::fs::read_to_string(p)
-                    .map_err(|e| format!("cannot read {}: {}", p.display(), e))?;
-                decode_skin_configuration(&content)
-            }
+        // skin.ini: the store lookup is case-insensitive (handles any casing
+        // on case-sensitive filesystems such as Linux).
+        let ini_path = std::fs::read_dir(dir).ok().and_then(|rd| {
+            rd.flatten().map(|e| e.path()).find(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("skin.ini"))
+            })
+        });
+        let ini_content = match &ini_path {
+            Some(p) => Some(read_skin_ini_lossy(p)?),
+            None => None,
+        };
+        let mut configuration = match &ini_content {
+            Some(content) => decode_skin_configuration(content),
             None => {
                 // `Skin` constructor, no configuration stream: latest.
                 let mut c = SkinConfiguration::default();
@@ -194,9 +221,8 @@ impl LegacySkin {
         }
 
         let mut mania_configurations = HashMap::new();
-        if let Some(p) = &ini_path {
-            let content = std::fs::read_to_string(p).unwrap_or_default();
-            for config in decode_mania_configurations(&content) {
+        if let Some(content) = &ini_content {
+            for config in decode_mania_configurations(content) {
                 mania_configurations.insert(config.keys, config);
             }
         }
@@ -494,7 +520,7 @@ impl Skin for LegacySkin {
         let texture = lookup(&format!("{}@2x", component_name));
         match texture {
             Some(mut t) => {
-                t.scale_adjust = 2.0;
+                t.scale_adjust *= 2.0;
                 Some(t)
             }
             None => lookup(&component_name),
@@ -552,6 +578,8 @@ const CONSUMED_TEXTURE_NAMES: &[&str] = &[
     "hitcircleoverlay",
     "sliderstartcircle",
     "sliderstartcircleoverlay",
+    "sliderendcircle",
+    "sliderendcircleoverlay",
     "approachcircle",
     "reversearrow",
     "sliderb",
@@ -559,9 +587,12 @@ const CONSUMED_TEXTURE_NAMES: &[&str] = &[
     "sliderb-spec",
     "sliderfollowcircle",
     "sliderscorepoint",
+    "slidertickmiss",
+    "sliderendmiss",
     "cursor",
     "cursormiddle",
     "cursortrail",
+    "cursor-ripple",
     "followpoint",
     "hit0",
     "hit50",
@@ -642,13 +673,7 @@ const ANIMATABLE_TEXTURE_NAMES: &[(&str, &str)] = &[
     ("hit100", "-"),
     ("hit300", "-"),
     ("sliderfollowcircle", "-"),
-    ("cursor", "-"),
-    ("cursortrail", "-"),
-    ("reversearrow", "-"),
     ("followpoint", "-"), // OsuLegacySkinTransformer: GetAnimation("followpoint", true, true, true)
-    ("spinner-background", "-"),
-    ("spinner-circle", "-"),
-    ("spinner-metre", "-"),
     ("sliderb", ""),
     // LegacyHealthDisplay's fill is a frame sequence when the skin ships
     // `scorebar-colour-0..` (`LegacyFill`'s GetAnimation probe).
@@ -657,16 +682,21 @@ const ANIMATABLE_TEXTURE_NAMES: &[(&str, &str)] = &[
 
 impl LegacySkin {
     /// The set of lookup names to decode: consumed elements, animation
-    /// frames, number-font digits - each with its `@2x` variant.
+    /// frames, number-font digits - preferring `@2x` when present so we don't
+    /// pack unreachable 1x duplicates into the atlas.
     fn consumed_names(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
-        let mut push = |name: String, names: &mut Vec<String>| {
+        let push = |name: String, names: &mut Vec<String>| {
             // File keys and `GetTexture` lookups are lowercased
             // (`RealmBackedResourceStore`). Mixed-case element names
             // (`ranking-A`) must be stored in that form or they never pack.
             let name = name.to_lowercase();
-            names.push(format!("{}@2x", name));
-            names.push(name);
+            let hi = format!("{}@2x", name);
+            if self.files.contains_key(&hi) {
+                names.push(hi);
+            } else if self.files.contains_key(&name) {
+                names.push(name);
+            }
         };
 
         for &name in CONSUMED_TEXTURE_NAMES {
@@ -676,7 +706,7 @@ impl LegacySkin {
         // Animation frames: probe sequential frames while they exist
         // (capped well above any real skin).
         for &(name, sep) in ANIMATABLE_TEXTURE_NAMES {
-            for i in 0..64 {
+            for i in 0..256 {
                 let frame = format!("{}{}{}", name, sep, i);
                 let exists = self.files.contains_key(&frame)
                     || self.files.contains_key(&format!("{}@2x", frame));

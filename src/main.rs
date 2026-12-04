@@ -1206,6 +1206,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    resolved_skin.set_argon_pro_samples(opts.skin == "argon-pro");
     game::apply_skin_combo_colours(&mut game, &resolved_skin, opts.skin_colours);
 
     // Custom results-screen avatar (`--avatar <image>` / config
@@ -1418,13 +1419,41 @@ fn main() {
     let hits_path: Option<String> = if opts.hitsounds && opts.out.is_some() {
         let t0 = frame_times[0];
         let wall_secs = frame_times.len() as f64 / opts.fps;
+        let gameplay_frames = if opts.results_only {
+            0
+        } else {
+            frame_times.len().saturating_sub(results_frames)
+        };
+        let gameplay_secs = gameplay_frames as f64 / opts.fps;
         // 谱面自带采样层(LegacyBeatmapSkin):谱面集目录内文件优先于
         // 皮肤,custom sample bank 索引决定参与与否(lazer 同款链)。
         let beatmap_store = hitsound::DirectorySampleStore::new(&map_dir);
-        let wav = hitsound::render_track_wav_with_beatmap(&game, &game.sample_data, t0, wall_secs, game.rate, opts.hitsounds_volume, opts.hitsounds_mixer_volume, &resolved_skin, Some(&beatmap_store));
+        let wav = hitsound::render_track_wav_f32_with_beatmap(
+            &game,
+            &game.sample_data,
+            t0,
+            gameplay_secs,
+            wall_secs,
+            game.rate,
+            opts.hitsounds_volume,
+            opts.hitsounds_mixer_volume,
+            &resolved_skin,
+            Some(&beatmap_store),
+        );
         let p = format!("{}.hits.wav", opts.out.as_ref().unwrap());
         std::fs::write(&p, wav).unwrap_or_else(|e| panic!("write {}: {}", p, e));
-        eprintln!("hitsounds: {} ({} samples, {:.1}s)", p, if resolved_skin.is_legacy() { "beatmap/user skin mixed with ArgonPro" } else { "beatmap samples + ArgonPro" }, wall_secs);
+        let builtin_label = if opts.skin == "argon-pro" { "ArgonPro" } else { "Argon" };
+        eprintln!(
+            "hitsounds: {} ({}, {:.1}s gameplay / {:.1}s total)",
+            p,
+            if resolved_skin.is_legacy() {
+                format!("beatmap/user skin mixed with {builtin_label}")
+            } else {
+                format!("beatmap samples + {builtin_label}")
+            },
+            gameplay_secs,
+            wall_secs
+        );
         Some(p)
     } else {
         None
@@ -1815,11 +1844,11 @@ fn main() {
             match (&audio_path, &hits_path) {
                 (Some(_), Some(hits)) => {
                     cmd.arg("-i").arg(hits);
-                    let head = if bgm_filters.is_empty() {
-                        "[1:a]".to_string()
-                    } else {
-                        format!("[1:a]{}[bgm];[bgm]", bgm_filters.join(","))
-                    };
+                    // Ensure stereo layout on BGM before `amix` so mono BGM
+                    // tracks never collapse stereo-panned hitsounds to mono.
+                    let mut bgm_chain = bgm_filters.clone();
+                    bgm_chain.push("aformat=channel_layouts=stereo".to_string());
+                    let head = format!("[1:a]{}[bgm];[bgm][2:a]", bgm_chain.join(","));
                     let pad = if results_tail.is_empty() { String::new() } else { format!(",{}", results_tail) };
                     cmd.arg("-filter_complex").arg(format!("{head}amix=inputs=2:normalize=0{master}{pad}[aout]"));
                     cmd.arg("-map").arg("0:v").arg("-map").arg("[aout]");

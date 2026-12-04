@@ -1480,8 +1480,8 @@ dependencies = [
 
 [[package]]
 name = "osu-parse"
-version = "0.2.7"
-source = "git+https://github.com/Ohdmire/osu-parse.git#9b228a8bfdc8e4e437f217feb7f46879df6bb35e"
+version = "0.2.8"
+source = "git+https://github.com/Ohdmire/osu-parse.git#74549508a195ccfa3e1803058ac46d4039829b9b"
 dependencies = [
  "lzma-rs",
 ]
@@ -1503,15 +1503,15 @@ dependencies = [
 
 [[package]]
 name = "osu_replay_judge"
-version = "0.3.2"
-source = "git+https://github.com/Ohdmire/osu-replay-judge.git?branch=master#da825fd7264128b382457f4fca21860cad4f0cbf"
+version = "0.3.3"
+source = "git+https://github.com/Ohdmire/osu-replay-judge.git?branch=master#674cdf5f554a3f2a226468ba4d366c9cea3d9bc6"
 dependencies = [
  "osu-parse",
 ]
 
 [[package]]
 name = "osu_replay_render"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "ab_glyph",
  "jpeg-decoder",

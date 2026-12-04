@@ -111,9 +111,9 @@ pub const SAMPLE_RATE: u32 = 44_100;
 const MINIMUM_SAMPLE_VOLUME: i32 = 5;
 /// `LegacyBeatmapDecoder.CONTROL_POINT_LENIENCY`.
 const CONTROL_POINT_LENIENCY: f64 = 5.0;
-/// Lazer default `PositionalHitsoundsLevel` (0.8) doubled, see
-/// `CalculateSamplePlaybackBalance`.
-const POSITIONAL_HITSOUNDS_LEVEL: f64 = 0.8;
+/// Lazer default `OsuSetting.PositionalHitsoundsLevel` (`OsuConfigManager.cs:147`: `0.2f`),
+/// doubled inside `CalculateSamplePlaybackBalance`.
+const POSITIONAL_HITSOUNDS_LEVEL: f64 = 0.2;
 /// `OsuGameBase.SAMPLE_CONCURRENCY` → `ISample.PlaybackConcurrency`: how many
 /// instances of one sample file may sound at the same time. The BASS handle is
 /// loaded with `BassFlags.SampleOverrideLongestPlaying`, so the 7th
@@ -167,27 +167,24 @@ struct HitSample {
 }
 
 impl HitSample {
-    /// How many instances of this sample may sound at once.
+    /// Reused single-instance `SkinnableSound` owner, if any.
     ///
-    /// `OsuGameBase.SAMPLE_CONCURRENCY` (6) is the per-file BASS limit. A
-    /// sample owned by a single reused `SkinnableSound` instance is limited to
-    /// 1 instead, because `SkinnableSound.Play()` runs `Stop(); Play();` on its
-    /// one child and therefore cuts the previous playback:
-    ///
-    /// - `maxBonusSample` (`DrawableSpinner`, the `spinnerbonus-max` sample);
-    /// - `ComboEffects.comboBreakSample` (`Gameplay/combobreak`).
-    ///
-    /// The two limits really live on different objects (a BASS sample handle vs
-    /// a `SkinnableSound` instance). They are collapsed into one per-voice cap
-    /// because each cap-1 owner also has a private file in practice; a skin
-    /// that makes `spinnerbonus-max` fall back to `spinnerbonus` shares the
-    /// 6-voice pool, which this model over-evicts (one play would stop every
-    /// live bonus voice instead of the longest one).
-    fn voice_cap(&self) -> usize {
+    /// `SkinnableSound.Play()` runs `Stop(); Play();` on its single child,
+    /// cutting only its own previous playback (independent of BASS's per-file
+    /// `SAMPLE_CONCURRENCY = 6` pool):
+    /// - `DrawableSpinner.maxBonusSample` (`spinnerbonus-max`);
+    /// - `ComboEffects.comboBreakSample` (`combobreak`).
+    fn single_instance_owner(&self) -> Option<&'static str> {
         match self.name {
-            "spinnerbonus-max" | "combobreak" => 1,
-            _ => SAMPLE_CONCURRENCY,
+            "spinnerbonus-max" => Some("spinnerbonus-max"),
+            "combobreak" => Some("combobreak"),
+            _ => None,
         }
+    }
+
+    #[cfg(test)]
+    fn voice_cap(&self) -> usize {
+        if self.single_instance_owner().is_some() { 1 } else { SAMPLE_CONCURRENCY }
     }
 
     /// Whether the gameplay mixer's volume (`OsuSetting.HitsoundVolume`, bound
@@ -324,7 +321,7 @@ fn build_placements(game: &GameData, data: &SampleData, t0: f64, t_map_end: f64,
             ObjKind::Spinner => {
                 if let Some((t, r)) = obj.body_judged {
                     if hit_result_ext::is_hit(r) && t >= t0 && t <= t_map_end {
-                        let point = point_at(&data.points, raw.end_time + CONTROL_POINT_LENIENCY);
+                        let point = point_at(&data.points, obj.end_time + CONTROL_POINT_LENIENCY);
                         for s in resolve_samples(raw.sound_type, &raw.bank, point) {
                             out.push(Placement { time: t, sample: s, x: obj.position[0], until: None });
                         }
@@ -435,15 +432,15 @@ fn build_placements(game: &GameData, data: &SampleData, t0: f64, t_map_end: f64,
 
                 // The body judgement plays `TailSamples`, gated on the TAIL
                 // circle's own result (`DrawableSlider.PlaySamples`:
-                // `!TailCircle.SamplePlaysOnlyOnHit || TailCircle.IsHit`;
-                // `SamplePlaysOnlyOnHit` defaults to true and only
-                // `OsuModClassic`'s "always play tail sample" relaxes it —
-                // mods are out of scope here). The slider's own result is an
-                // aggregate over every nested object (any nested hit → max),
-                // so it may be a hit while the tail itself was missed; using
-                // it as the gate wrongly plays the tail sample in that case.
+                // `!TailCircle.SamplePlaysOnlyOnHit || TailCircle.IsHit`).
+                // `OsuModClassic`'s `AlwaysPlayTailSample` (default true for
+                // classic/stable replays) sets `SamplePlaysOnlyOnHit = false`,
+                // so in classic mode the tail sample plays whenever the slider
+                // body itself is a hit.
                 let tail = obj.nested.iter().find(|n| n.kind == NestedKind::Tail).and_then(|n| n.judged);
-                if tail.is_some_and(|(_, r)| hit_result_ext::is_hit(r)) {
+                let tail_ok = tail.is_some_and(|(_, r)| hit_result_ext::is_hit(r))
+                    || (game.classic && obj.body_judged.is_some_and(|(_, r)| hit_result_ext::is_hit(r)));
+                if tail_ok {
                     // `PlaySamples` runs at the slider's own judgement time
                     // (`HitStateUpdateTime`), applied once the tail has been
                     // judged and the end time has passed.
@@ -605,11 +602,11 @@ fn tracked_runs(game: &GameData, obj: &crate::game::ObjView) -> Vec<(f64, f64)> 
         match (&mut run, tracked) {
             (Some((_, end)), true) => {
                 let next = game.snapshots.get(i + 1).map(|s| s.time).unwrap_or(snap.time);
-                *end = next.max(snap.time);
+                *end = next.max(snap.time).min(obj.end_time);
             }
             (None, true) => {
                 let next = game.snapshots.get(i + 1).map(|s| s.time).unwrap_or(snap.time);
-                run = Some((snap.time, next.max(snap.time)));
+                run = Some((snap.time, next.max(snap.time).min(obj.end_time)));
             }
             _ => {
                 if let Some((a, b)) = run.take() {
@@ -785,6 +782,12 @@ macro_rules! wav {
     };
 }
 
+macro_rules! argon_wav {
+    ($file:literal) => {
+        include_bytes!(concat!("../assets/sounds/Argon/", $file, ".wav"))
+    };
+}
+
 /// `Gameplay/combobreak` (a `SampleInfo`, no bank): not present in the
 /// ArgonPro set at all, so the `ArgonProSkin.GetSample` chain falls to
 /// `Gameplay/Argon/combobreak`. The spinner trio resolves from the Argon
@@ -795,50 +798,50 @@ const SPINNERSPIN: &[u8] = include_bytes!("../assets/sounds/Argon/spinnerspin.wa
 const SPINNERBONUS: &[u8] = include_bytes!("../assets/sounds/Argon/spinnerbonus.wav");
 const SPINNERBONUS_MAX: &[u8] = include_bytes!("../assets/sounds/Argon/spinnerbonus-max.wav");
 
-/// `ArgonProSkin.GetSample` (osu.Game/Skinning/ArgonProSkin.cs) resolves
-/// each `HitSampleInfo.LookupNames` entry through the skin's own samples
-/// (none embedded), then `Gameplay/ArgonPro/`, then `Gameplay/Argon/`,
-/// then the plain `Gameplay/` set. Every banked osu!standard gameplay
-/// lookup EXISTS in the ArgonPro set — a present resource ends the chain,
-/// even when it decodes to no PCM: the set's `sliderslide`/
-/// `sliderwhistle` entries are empty (muted), so ArgonPro plays no
-/// sliding sounds and the loop tiles degrade to silence instead of
-/// falling through to the Argon copies. Bank-less lookups the ArgonPro
-/// set doesn't carry (combobreak) resolve from the Argon level.
-///
-/// LookupNames: "Gameplay/{Bank}-{Name}{Suffix}" → "Gameplay/{Bank}-{Name}".
-/// Suffix lookups need custom sample banks (index ≥ 2), which the
-/// embedded set doesn't provide, so only the plain bank form applies.
+fn sample_bytes_for(bank: &str, name: &str, argon_pro: bool) -> Option<&'static [u8]> {
+    if argon_pro {
+        sample_bytes(bank, name)
+    } else {
+        let bytes: &[u8] = match (bank, name) {
+            ("normal", "hitnormal") => argon_wav!("normal-hitnormal"),
+            ("normal", "hitwhistle") => argon_wav!("normal-hitwhistle"),
+            ("normal", "hitfinish") => argon_wav!("normal-hitfinish"),
+            ("normal", "hitclap") => argon_wav!("normal-hitclap"),
+            ("normal", "slidertick") => argon_wav!("normal-slidertick"),
+            ("normal", "sliderslide") => argon_wav!("normal-sliderslide"),
+            ("normal", "sliderwhistle") => argon_wav!("normal-sliderwhistle"),
+            ("soft", "hitnormal") => argon_wav!("soft-hitnormal"),
+            ("soft", "hitwhistle") => argon_wav!("soft-hitwhistle"),
+            ("soft", "hitfinish") => argon_wav!("soft-hitfinish"),
+            ("soft", "hitclap") => argon_wav!("soft-hitclap"),
+            ("soft", "slidertick") => argon_wav!("soft-slidertick"),
+            ("soft", "sliderslide") => argon_wav!("soft-sliderslide"),
+            ("soft", "sliderwhistle") => argon_wav!("soft-sliderwhistle"),
+            ("drum", "hitnormal") => argon_wav!("drum-hitnormal"),
+            ("drum", "hitwhistle") => argon_wav!("drum-hitwhistle"),
+            ("drum", "hitfinish") => argon_wav!("drum-hitfinish"),
+            ("drum", "hitclap") => argon_wav!("drum-hitclap"),
+            ("drum", "slidertick") => argon_wav!("drum-slidertick"),
+            ("drum", "sliderslide") => argon_wav!("drum-sliderslide"),
+            ("drum", "sliderwhistle") => argon_wav!("normal-sliderwhistle"),
+            (_, "combobreak") => COMBOBREAK,
+            (_, "spinnerspin") => SPINNERSPIN,
+            (_, "spinnerbonus") => SPINNERBONUS,
+            (_, "spinnerbonus-max") => SPINNERBONUS_MAX,
+            _ => return None,
+        };
+        Some(bytes)
+    }
+}
+
+/// Resolve embedded ArgonPro (`argon_pro = true`) or plain Argon (`false`) sample clip.
+fn sample_clip_for(bank: &str, name: &str, argon_pro: bool) -> Option<Clip> {
+    sample_bytes_for(bank, name, argon_pro).and_then(decode_wav)
+}
+
+#[cfg(test)]
 fn sample_clip(bank: &str, name: &str) -> Option<Clip> {
-    let bytes: &[u8] = match (bank, name) {
-        ("normal", "hitnormal") => wav!("normal-hitnormal"),
-        ("normal", "hitwhistle") => wav!("normal-hitwhistle"),
-        ("normal", "hitfinish") => wav!("normal-hitfinish"),
-        ("normal", "hitclap") => wav!("normal-hitclap"),
-        ("normal", "slidertick") => wav!("normal-slidertick"),
-        ("normal", "sliderslide") => wav!("normal-sliderslide"),
-        ("normal", "sliderwhistle") => wav!("normal-sliderwhistle"),
-        ("soft", "hitnormal") => wav!("soft-hitnormal"),
-        ("soft", "hitwhistle") => wav!("soft-hitwhistle"),
-        ("soft", "hitfinish") => wav!("soft-hitfinish"),
-        ("soft", "hitclap") => wav!("soft-hitclap"),
-        ("soft", "slidertick") => wav!("soft-slidertick"),
-        ("soft", "sliderslide") => wav!("soft-sliderslide"),
-        ("soft", "sliderwhistle") => wav!("soft-sliderwhistle"),
-        ("drum", "hitnormal") => wav!("drum-hitnormal"),
-        ("drum", "hitwhistle") => wav!("drum-hitwhistle"),
-        ("drum", "hitfinish") => wav!("drum-hitfinish"),
-        ("drum", "hitclap") => wav!("drum-hitclap"),
-        ("drum", "slidertick") => wav!("drum-slidertick"),
-        ("drum", "sliderslide") => wav!("drum-sliderslide"),
-        ("drum", "sliderwhistle") => wav!("drum-sliderwhistle"),
-        (_, "combobreak") => COMBOBREAK,
-        (_, "spinnerspin") => SPINNERSPIN,
-        (_, "spinnerbonus") => SPINNERBONUS,
-        (_, "spinnerbonus-max") => SPINNERBONUS_MAX,
-        _ => return None,
-    };
-    decode_wav(bytes)
+    sample_clip_for(bank, name, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -866,40 +869,67 @@ pub const SAMPLE_EXTENSIONS: &[&str] = &["", "wav", "mp3", "ogg"];
 /// scanned once into a lowercase filename → path map, so lookups are
 /// case-insensitive like the game's stores.
 pub struct DirectorySampleStore {
+    by_rel: HashMap<String, std::path::PathBuf>,
     by_name: HashMap<String, std::path::PathBuf>,
 }
 
 impl DirectorySampleStore {
     pub fn new(dir: &Path) -> DirectorySampleStore {
+        let mut by_rel = HashMap::new();
         let mut by_name = HashMap::new();
-        if let Ok(entries) = std::fs::read_dir(dir) {
+        fn walk(
+            root: &Path,
+            cur: &Path,
+            by_rel: &mut HashMap<String, std::path::PathBuf>,
+            by_name: &mut HashMap<String, std::path::PathBuf>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(cur) else { return };
             for entry in entries.flatten() {
                 let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, by_rel, by_name);
+                    continue;
+                }
                 if !path.is_file() {
                     continue;
                 }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-                by_name.insert(name.to_lowercase(), path);
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let rel_key = rel.to_string_lossy().replace('\\', "/").to_lowercase();
+                    by_rel.entry(rel_key).or_insert_with(|| path.clone());
+                }
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    let key = name.to_lowercase();
+                    // Prefer top-level files when bare filenames collide.
+                    if cur == root {
+                        by_name.insert(key, path);
+                    } else {
+                        by_name.entry(key).or_insert(path);
+                    }
+                }
             }
         }
-        DirectorySampleStore { by_name }
+        walk(dir, dir, &mut by_rel, &mut by_name);
+        DirectorySampleStore { by_rel, by_name }
     }
 }
 
 impl BeatmapSampleStore for DirectorySampleStore {
     fn sample_path(&self, stem: &str) -> Option<std::path::PathBuf> {
-        let stem = stem.replace('\\', "/").to_lowercase();
+        let stem = stem.replace('\\', "/").trim_start_matches('/').to_lowercase();
         let bare = stem.rsplit('/').next().unwrap_or(&stem).to_string();
+        // Try full relative path first (supports subdirectory `hitSample` filenames),
+        // then fall back to bare filename (flat layout).
         SAMPLE_EXTENSIONS
             .iter()
             .find_map(|ext| {
-                let probe = if ext.is_empty() { bare.clone() } else { format!("{bare}.{ext}") };
-                self.by_name.get(&probe).cloned()
+                let probe = if ext.is_empty() { stem.clone() } else { format!("{stem}.{ext}") };
+                self.by_rel.get(&probe).cloned()
             })
             .or_else(|| {
-                // 声明名带子目录前缀而谱面集为平铺文件时的回退(同
-                // VirtualFiles.resolve 的策略)。
-                self.by_name.get(&bare).cloned()
+                SAMPLE_EXTENSIONS.iter().find_map(|ext| {
+                    let probe = if ext.is_empty() { bare.clone() } else { format!("{bare}.{ext}") };
+                    self.by_name.get(&probe).cloned()
+                })
             })
     }
 }
@@ -1001,6 +1031,8 @@ pub struct SampleResolver<'a> {
     /// skin, a layered hit sample is replaced by `SampleVirtual` — i.e. silence
     /// that terminates the chain (it does not fall through to ArgonPro).
     mute_layered: bool,
+    /// Built-in fallback sound set: `true` = ArgonPro, `false` = Argon.
+    argon_pro: bool,
     /// Keyed by slot AND the layered flag: the same slot can be produced by a
     /// plain (`None`/Normal) set and by a layered one, and `LayeredHitSounds: 0`
     /// silences only the latter.
@@ -1026,6 +1058,7 @@ impl<'a> SampleResolver<'a> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
             mute_layered: mutes_layered_hit_sounds(skin),
+            argon_pro: skin.use_argon_pro_samples(),
             cache: HashMap::new(),
             by_source: HashMap::new(),
         }
@@ -1038,6 +1071,7 @@ impl<'a> SampleResolver<'a> {
             beatmap: None,
             frequency_modulate: true,
             mute_layered: false,
+            argon_pro: true,
             cache: HashMap::new(),
             by_source: HashMap::new(),
         }
@@ -1145,8 +1179,9 @@ impl<'a> SampleResolver<'a> {
                 None => {
                     let name = if filename.is_some() { "hitnormal" } else { sample.name };
                     let bank = if filename.is_some() { "normal" } else { bank };
-                    match sample_clip(bank, name) {
-                        Some(c) => Some(self.intern(format!("builtin:{bank}-{name}"), c)),
+                    let ap = self.argon_pro;
+                    match sample_clip_for(bank, name, ap) {
+                        Some(c) => Some(self.intern(format!("builtin:{}:{bank}-{name}", if ap { "pro" } else { "argon" }), c)),
                         None => None,
                     }
                 }
@@ -1234,7 +1269,7 @@ pub fn resolve_sample_parts(
     // bonus 是两条采样。
     let name = if filename.is_some() { "hitnormal" } else { name };
     let bank = if filename.is_some() { "normal" } else { bank };
-    sample_bytes(bank, name).map(|b| b.to_vec())
+    sample_bytes_for(bank, name, skin.use_argon_pro_samples()).map(|b| b.to_vec())
 }
 
 /// 采样文件 → WAV 字节:wav 原样透传(0 字节占位 = Some(empty) → 静音),
@@ -1264,8 +1299,9 @@ pub fn resolve_sample_wav(
     resolve_sample_parts(bank, name, 0, None, layered, None, skin)
 }
 
-/// Decode a skin sample file: WAV in-process ([`decode_wav`]); anything
-/// else (mp3/ogg/flac/…) in-process via symphonia — no external binary.
+/// Decode a skin sample file: fast in-process PCM16/24 WAV path ([`decode_wav`]),
+/// falling back to symphonia for 8-bit/32-bit/IEEE-float/>2ch WAVs and all
+/// compressed formats (mp3/ogg/flac/…) — no external binary.
 fn decode_sample_file(path: &Path) -> Result<Clip, String> {
     let is_wav = path
         .extension()
@@ -1273,7 +1309,14 @@ fn decode_sample_file(path: &Path) -> Result<Clip, String> {
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
     if is_wav {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        return decode_wav(&bytes).ok_or_else(|| "not a decodable RIFF/PCM wav".to_string());
+        if let Some(clip) = decode_wav(&bytes) {
+            return Ok(clip);
+        }
+        // 0-byte or 44-byte empty header is deliberate silence — don't waste
+        // time probing symphonia on empty placeholders.
+        if bytes.len() <= 44 {
+            return Err("empty wav placeholder".to_string());
+        }
     }
     decode_pcm_stereo44k(path).ok_or_else(|| "symphonia decode failed".to_string())
 }
@@ -1672,7 +1715,6 @@ fn spin_loop_for(game: &GameData, data: &SampleData, obj: &crate::game::ObjView,
     let mut rotation = Vec::new();
     let mut runs: Vec<(f64, f64)> = Vec::new();
     let mut open: Option<f64> = None;
-    let mut last_run_end = f64::NEG_INFINITY;
     let mut prev: Option<(f64, f32)> = None;
     for (si, snap) in game.snapshots.iter().enumerate() {
         let Some(sp) = snap.spinners.iter().find(|sp| sp.object_index == obj.index) else {
@@ -1692,28 +1734,25 @@ fn spin_loop_for(game: &GameData, data: &SampleData, obj: &crate::game::ObjView,
         };
         // The run extends at least to the NEXT snapshot (the active
         // judgement was made over the interval ending here).
-        let cur_end = game.snapshots.get(si + 1).map(|s| s.time).unwrap_or(snap.time);
+        let cur_end = game.snapshots.get(si + 1).map(|s| s.time).unwrap_or(snap.time).min(obj.end_time);
         match (&mut open, active) {
             (None, true) => {
-                if snap.time - last_run_end > SPIN_RUN_MERGE_GAP {
-                    open = Some(snap.time);
-                } else if let Some(last) = runs.last_mut() {
-                    // Re-activate within the stickiness gap: extend the
-                    // previous run instead of starting a new fade-in.
-                    last.1 = cur_end.max(last.1);
-                    open = Some(last.0);
+                if runs.last().is_some_and(|last| snap.time - last.1 <= SPIN_RUN_MERGE_GAP) {
+                    // Re-activate within the stickiness gap: reopen the
+                    // previous run by popping it so it is never pushed twice.
+                    let prev_run = runs.pop().unwrap();
+                    open = Some(prev_run.0);
                 } else {
                     open = Some(snap.time);
                 }
             }
             (Some(_), true) => {
-                if let Some(last) = runs.last_mut() {
-                    last.1 = cur_end.max(last.1);
-                }
+                // Keep the currently open run alive without mutating any
+                // already-closed earlier run in `runs`.
+                let _ = cur_end;
             }
             (Some(start), false) => {
-                runs.push((*start, snap.time));
-                last_run_end = snap.time;
+                runs.push((*start, snap.time.min(obj.end_time)));
                 open = None;
             }
             (None, false) => {}
@@ -1860,7 +1899,7 @@ pub fn collect_events(game: &GameData, data: &SampleData) -> Vec<HitsoundEvent> 
             pan_x: p.x,
         })
         .collect();
-    events.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
+    events.sort_by(|a, b| a.time.total_cmp(&b.time));
     events
 }
 
@@ -1925,7 +1964,7 @@ pub fn render_track_wav(
     mixer_gain: f32,
     skin: &dyn crate::skin::Skin,
 ) -> Vec<u8> {
-    render_track(game, data, t0, wall_secs, rate, bus_gain, mixer_gain, true, skin, None)
+    render_track(game, data, t0, wall_secs, wall_secs, rate, bus_gain, mixer_gain, 1.0, WavEncoding::Pcm16SoftLimit, skin, None)
 }
 
 /// [`render_track_wav`] with the beatmap-local sample layer enabled: the
@@ -1942,7 +1981,40 @@ pub fn render_track_wav_with_beatmap(
     skin: &dyn crate::skin::Skin,
     beatmap: Option<&dyn BeatmapSampleStore>,
 ) -> Vec<u8> {
-    render_track(game, data, t0, wall_secs, rate, bus_gain, mixer_gain, true, skin, beatmap)
+    render_track(game, data, t0, wall_secs, wall_secs, rate, bus_gain, mixer_gain, 1.0, WavEncoding::Pcm16SoftLimit, skin, beatmap)
+}
+
+/// Export-grade IEEE 32-bit float linear WAV with separate `gameplay_secs`
+/// (excluding appended results-screen frames so late judgements never bleed
+/// onto the results screen) and no pre-master soft-limiter (ffmpeg mixes in
+/// float and applies `VolumeUniversal` once, matching BASS).
+#[allow(clippy::too_many_arguments)]
+pub fn render_track_wav_f32_with_beatmap(
+    game: &GameData,
+    data: &SampleData,
+    t0: f64,
+    gameplay_secs: f64,
+    wall_secs: f64,
+    rate: f64,
+    effect_gain: f32,
+    mixer_gain: f32,
+    skin: &dyn crate::skin::Skin,
+    beatmap: Option<&dyn BeatmapSampleStore>,
+) -> Vec<u8> {
+    render_track(
+        game,
+        data,
+        t0,
+        gameplay_secs,
+        wall_secs,
+        rate,
+        effect_gain,
+        mixer_gain,
+        1.0,
+        WavEncoding::Float32Linear,
+        skin,
+        beatmap,
+    )
 }
 
 /// `render_track_wav` without the bus soft limiter: the sum stays
@@ -1963,7 +2035,7 @@ pub fn render_track_wav_linear(
     mixer_gain: f32,
     skin: &dyn crate::skin::Skin,
 ) -> Vec<u8> {
-    render_track(game, data, t0, wall_secs, rate, scale, mixer_gain, false, skin, None)
+    render_track(game, data, t0, wall_secs, wall_secs, rate, 1.0, mixer_gain, scale, WavEncoding::Pcm16Linear, skin, None)
 }
 
 /// [`render_track_wav_linear`] with the beatmap-local sample layer
@@ -1979,7 +2051,7 @@ pub fn render_track_wav_linear_with_beatmap(
     skin: &dyn crate::skin::Skin,
     beatmap: Option<&dyn BeatmapSampleStore>,
 ) -> Vec<u8> {
-    render_track(game, data, t0, wall_secs, rate, scale, mixer_gain, false, skin, beatmap)
+    render_track(game, data, t0, wall_secs, wall_secs, rate, 1.0, mixer_gain, scale, WavEncoding::Pcm16Linear, skin, beatmap)
 }
 
 /// One `PlaySamples` burst for storyboard `HitSound` triggers.
@@ -2026,11 +2098,10 @@ struct MixVoice {
     until: Option<f64>,
     gl: f32,
     gr: f32,
-    /// Identity of the resolved resource: the pool this voice competes in.
+    /// Identity of the resolved resource: the BASS per-file pool (`SAMPLE_CONCURRENCY = 6`).
     key: usize,
-    /// How many voices of this pool may sound at once
-    /// (see [`HitSample::voice_cap`]).
-    cap: usize,
+    /// Optional reused single-instance `SkinnableSound` owner (`Stop(); Play();` cap = 1).
+    owner: Option<&'static str>,
 }
 
 impl MixVoice {
@@ -2045,32 +2116,36 @@ impl MixVoice {
     }
 }
 
-/// Apply `ISample.PlaybackConcurrency` the way the game's BASS mixer does.
+/// Apply both osu!lazer voice limits faithfully:
+/// 1. Single-instance reused `SkinnableSound` (`spinnerbonus-max`, `combobreak`):
+///    `Play()` runs `Stop(); Play();`, cutting only its own previous playback.
+/// 2. Per-file BASS `SampleBassFactory` pool (`OsuGameBase.SAMPLE_CONCURRENCY = 6`,
+///    `BassFlags.SampleOverrideLongestPlaying`): while 6 instances of the same
+///    sample file are sounding, the 7th cuts the longest-playing one.
 ///
-/// `OsuGameBase` sets the sample store's concurrency to [`SAMPLE_CONCURRENCY`]
-/// (6) and `SampleBassFactory` loads every sample with
-/// `BassFlags.SampleOverrideLongestPlaying`: while six instances of one sample
-/// are sounding, the seventh stops the one that has been playing longest. A
-/// `cap` of 1 (a single reused `SkinnableSound` instance) therefore models
-/// `Stop(); Play();` — each retrigger cuts the previous playback.
-///
-/// Loop tiles are skipped: lazer holds ONE looping channel per slider/spinner
-/// for its whole run, while this track expands loops into consecutive tiles, so
-/// counting tiles as competing voices would make a single loop steal from
-/// itself.
+/// Keeping both layers separate prevents a legacy skin where `spinnerbonus-max`
+/// falls back to `spinnerbonus.wav` from cutting unrelated playing `spinnerbonus`
+/// ticks. Loop tiles are skipped so a single loop never steals from itself.
 fn limit_voices(voices: &mut [MixVoice]) {
     // One-shots only, in start order: BASS evicts by "longest playing", which
     // among simultaneously-live instances is the earliest start.
     let mut order: Vec<usize> = (0..voices.len()).filter(|i| voices[*i].until.is_none()).collect();
     order.sort_by(|a, b| voices[*a].start.total_cmp(&voices[*b].start));
 
-    let mut active: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut by_file: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut by_owner: HashMap<&'static str, usize> = HashMap::new();
     for idx in order {
         let start = voices[idx].start;
-        let cap = voices[idx].cap;
-        let list = active.entry(voices[idx].key).or_default();
+        if let Some(owner) = voices[idx].owner {
+            if let Some(prev) = by_owner.insert(owner, idx) {
+                if voices[prev].ends_at() > start {
+                    voices[prev].until = Some(start);
+                }
+            }
+        }
+        let list = by_file.entry(voices[idx].key).or_default();
         list.retain(|&i| voices[i].ends_at() > start);
-        while list.len() >= cap {
+        while list.len() >= SAMPLE_CONCURRENCY {
             let oldest = list.remove(0);
             // The evicted instance is cut at the instant the new one starts.
             voices[oldest].until = Some(start);
@@ -2079,19 +2154,29 @@ fn limit_voices(voices: &mut [MixVoice]) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WavEncoding {
+    Pcm16SoftLimit,
+    Pcm16Linear,
+    Float32Linear,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_track(
     game: &GameData,
     data: &SampleData,
     t0: f64,
+    gameplay_secs: f64,
     wall_secs: f64,
     rate: f64,
-    bus_gain: f32,
+    effect_gain: f32,
     mixer_gain: f32,
-    limit: bool,
+    output_scale: f32,
+    encoding: WavEncoding,
     skin: &dyn crate::skin::Skin,
     beatmap: Option<&dyn BeatmapSampleStore>,
 ) -> Vec<u8> {
-    let t_map_end = t0 + wall_secs * rate * 1000.0;
+    let t_map_end = t0 + gameplay_secs.max(0.0) * rate * 1000.0;
     let mut resolver = SampleResolver::with_beatmap(skin, beatmap);
     let placements = build_placements(game, &data, t0, t_map_end, &mut resolver);
     if std::env::var("HITSOUND_DEBUG").is_ok() {
@@ -2106,17 +2191,26 @@ fn render_track(
     // natural length before anything is mixed. Each distinct slot decodes once;
     // a sample that fails to decode warns once and drops only its own
     // placements (a silent `continue` used to hide a 24-bit asset mismatch).
+    //
+    // osu!lazer volume routing (`Skin.cs:94,193` + `AudioManager.cs:323-332` +
+    // `DrawableRuleset.cs:201-202`):
+    // - Gameplay hitsounds (`IsHitsound == true`, inside `gameplayMixer`) use
+    //   `GetSampleStore(applyGlobalAdjustments: false)`, so they BYPASS
+    //   `VolumeEffect` and receive ONLY `HitsoundVolume` (`mixer_gain`) here
+    //   (plus `VolumeUniversal` in ffmpeg).
+    // - Non-hitsound gameplay effects (`combobreak`, `IsHitsound == false`,
+    //   outside `gameplayMixer`) use `applyGlobalAdjustments: true`, receiving
+    //   ONLY `VolumeEffect` (`effect_gain`) here (plus `VolumeUniversal`).
     let mut voices: Vec<MixVoice> = Vec::with_capacity(placements.len());
     for p in &placements {
         let Some(clip) = resolver.clip(&p.sample) else {
             continue;
         };
         let volume = p.sample.volume.max(MINIMUM_SAMPLE_VOLUME) as f32 / 100.0;
-        // `DrawableRuleset.Audio` volume, bypassed by `ComboEffects`.
-        let mixer = if p.sample.bypasses_gameplay_mixer() { 1.0 } else { mixer_gain };
+        let channel_gain = if p.sample.bypasses_gameplay_mixer() { effect_gain } else { mixer_gain };
         let bal = balance(p.x) as f32;
-        let gl = volume * mixer * (1.0 - bal.max(0.0));
-        let gr = volume * mixer * (1.0 - (-bal).max(0.0));
+        let gl = volume * channel_gain * (1.0 - bal.max(0.0));
+        let gr = volume * channel_gain * (1.0 - (-bal).max(0.0));
         let start = (p.time - t0) / rate / 1000.0;
         let until = p.until.map(|u| (u - t0) / rate / 1000.0);
         voices.push(MixVoice {
@@ -2126,7 +2220,7 @@ fn render_track(
             until,
             gl,
             gr,
-            cap: p.sample.voice_cap(),
+            owner: p.sample.single_instance_owner(),
         });
     }
     let loop_tiles = voices.iter().filter(|v| v.until.is_some()).count();
@@ -2145,29 +2239,37 @@ fn render_track(
     }
 
     // The spinner spinning loops (pitch-modulated, phase-accumulator
-    // synthesis — see `render_spin_loops`).
-    let loops = collect_spin_loops(game, &data);
-    if std::env::var("HITSOUND_DEBUG").is_ok() {
-        for lp in &loops {
-            eprintln!(
-                "hitsound debug: spin loop bank={} vol={} spins_req={} runs={:?} rot[0..3]={:?} rot[-1]={:?}",
-                lp.sample.bank.as_str(),
-                lp.sample.volume,
-                lp.spins_required,
-                lp.runs,
-                &lp.rotation[..lp.rotation.len().min(3)],
-                lp.rotation.last()
-            );
+    // synthesis — see `render_spin_loops`), gated to the gameplay window.
+    if gameplay_secs > 0.0 {
+        let mut loops = collect_spin_loops(game, &data);
+        for lp in &mut loops {
+            lp.runs.retain(|&(a, _)| a <= t_map_end);
+            for (_, b) in &mut lp.runs {
+                *b = (*b).min(t_map_end);
+            }
         }
+        loops.retain(|lp| !lp.runs.is_empty());
+        if std::env::var("HITSOUND_DEBUG").is_ok() {
+            for lp in &loops {
+                eprintln!(
+                    "hitsound debug: spin loop bank={} vol={} spins_req={} runs={:?} rot[0..3]={:?} rot[-1]={:?}",
+                    lp.sample.bank.as_str(),
+                    lp.sample.volume,
+                    lp.spins_required,
+                    lp.runs,
+                    &lp.rotation[..lp.rotation.len().min(3)],
+                    lp.rotation.last()
+                );
+            }
+        }
+        render_spin_loops(&mut buf, &loops, &mut resolver, t0, rate, mixer_gain);
     }
-    render_spin_loops(&mut buf, &loops, &mut resolver, t0, rate, mixer_gain);
 
-    // Bus gain (`--hitsounds-volume`, the game's `VolumeEffect`), or the
-    // linear variant's PCM headroom. The gameplay mixer layer is already in
-    // each voice (`mixer_gain`).
-    if (bus_gain - 1.0).abs() > 1e-6 {
+    // Uniform PCM headroom scaling (used by `render_track_wav_linear*`; 1.0
+    // on normal exports).
+    if (output_scale - 1.0).abs() > 1e-6 {
         for v in &mut buf {
-            *v *= bus_gain;
+            *v *= output_scale;
         }
     }
 
@@ -2187,7 +2289,11 @@ fn render_track(
         }
     }
 
-    encode_wav(&buf, limit)
+    match encoding {
+        WavEncoding::Pcm16SoftLimit => encode_wav(&buf, true),
+        WavEncoding::Pcm16Linear => encode_wav(&buf, false),
+        WavEncoding::Float32Linear => encode_wav_f32(&buf),
+    }
 }
 
 /// Soft-knee limiter (tanh above the threshold). The game's BASS mixer
@@ -2228,6 +2334,31 @@ fn encode_wav(interleaved: &[f32], limit: bool) -> Vec<u8> {
         // f32 -> i16 `as` casts saturate: the linear variant's only clip.
         let s = if limit { soft_limit(*v) } else { *v };
         out.extend_from_slice(&((s * 32767.0) as i16).to_le_bytes());
+    }
+    out
+}
+
+/// IEEE 32-bit float stereo WAV (format tag 3): preserves linear float sum
+/// headroom above ±1.0 for ffmpeg's `amix` + `master_volume` stage.
+fn encode_wav_f32(interleaved: &[f32]) -> Vec<u8> {
+    let frames = interleaved.len() / 2;
+    let data_len = frames * 8;
+    let mut out = Vec::with_capacity(44 + data_len);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes()); // IEEE_FLOAT
+    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&(SAMPLE_RATE * 8).to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for v in interleaved {
+        out.extend_from_slice(&v.to_le_bytes());
     }
     out
 }
@@ -2629,46 +2760,63 @@ mod tests {
     fn voice_limit_caps_and_steals_longest_playing() {
         let clip = Arc::new(decode_wav(wav!("normal-hitnormal")).unwrap());
         let dur = clip.duration_ms() / 1000.0;
-        let voice = |start: f64, key: usize, cap: usize| MixVoice {
+        let voice = |start: f64, key: usize, owner: Option<&'static str>| MixVoice {
             clip: clip.clone(),
             start,
             until: None,
             gl: 1.0,
             gr: 1.0,
             key,
-            cap,
+            owner,
         };
 
         // Seven instances of one sample at the same instant: the seventh play
         // evicts the longest-playing (the first) and cuts it immediately.
-        let mut voices: Vec<MixVoice> =
-            (0..7).map(|_| voice(0.0, 1, SAMPLE_CONCURRENCY)).collect();
+        let mut voices: Vec<MixVoice> = (0..7).map(|_| voice(0.0, 1, None)).collect();
         limit_voices(&mut voices);
         assert_eq!(voices[0].until, Some(0.0), "voice 0 is stolen at 0s");
         assert!(voices[1..].iter().all(|v| v.until.is_none()), "voices 1..6 keep playing");
 
-        // cap 1: each retrigger cuts the previous playback.
-        let mut voices: Vec<MixVoice> = (0..3).map(|i| voice(i as f64 * 0.01, 2, 1)).collect();
+        // Single-instance owner (combobreak / spinnerbonus-max): each retrigger
+        // cuts only its own previous playback.
+        let mut voices: Vec<MixVoice> =
+            (0..3).map(|i| voice(i as f64 * 0.01, 2, Some("combobreak"))).collect();
         limit_voices(&mut voices);
         assert_eq!(voices[0].until, Some(0.01));
         assert_eq!(voices[1].until, Some(0.02));
         assert_eq!(voices[2].until, None);
 
+        // Two-layer isolation: when `spinnerbonus-max` falls back to the same
+        // file (`key = 20`) as `spinnerbonus`, playing `spinnerbonus-max` must
+        // NOT evict unrelated playing `spinnerbonus` ticks (while still cutting
+        // its own prior `spinnerbonus-max`).
+        let mut voices = vec![
+            voice(0.0, 20, None),
+            voice(0.01, 20, None),
+            voice(0.02, 20, Some("spinnerbonus-max")),
+            voice(0.03, 20, Some("spinnerbonus-max")),
+        ];
+        limit_voices(&mut voices);
+        assert_eq!(voices[0].until, None, "spinnerbonus 0 survives");
+        assert_eq!(voices[1].until, None, "spinnerbonus 1 survives");
+        assert_eq!(voices[2].until, Some(0.03), "prior spinnerbonus-max cut by next max");
+        assert_eq!(voices[3].until, None);
+
         // A voice that already ended holds no slot.
-        let mut voices = vec![voice(0.0, 3, 1), voice(dur + 0.1, 3, 1)];
+        let mut voices = vec![voice(0.0, 3, Some("combobreak")), voice(dur + 0.1, 3, Some("combobreak"))];
         limit_voices(&mut voices);
         assert_eq!(voices[0].until, None, "finished playback is not stolen");
         assert_eq!(voices[1].until, None);
 
-        // Different resources never compete (separate BASS handles).
-        let mut voices = vec![voice(0.0, 4, 1), voice(0.01, 5, 1)];
+        // Different resources and owners never compete.
+        let mut voices = vec![voice(0.0, 4, Some("combobreak")), voice(0.01, 5, Some("spinnerbonus-max"))];
         limit_voices(&mut voices);
         assert!(voices.iter().all(|v| v.until.is_none()));
 
         // Loop tiles keep their own cutoff (and never steal from themselves).
         let mut voices: Vec<MixVoice> = (0..8)
             .map(|i| {
-                let mut v = voice(i as f64 * 0.01, 6, SAMPLE_CONCURRENCY);
+                let mut v = voice(i as f64 * 0.01, 6, None);
                 v.until = Some(i as f64 * 0.01 + 0.005);
                 v
             })
@@ -2684,8 +2832,8 @@ mod tests {
     /// ~1.5e9 units) must hard-pan, never turn into a negative/oversized gain.
     #[test]
     fn balance_clamps_like_bass_pan() {
-        assert!((balance(0.0) + 0.8).abs() < 1e-9, "left edge");
-        assert!((balance(512.0) - 0.8).abs() < 1e-9, "right edge");
+        assert!((balance(0.0) + 0.2).abs() < 1e-9, "left edge");
+        assert!((balance(512.0) - 0.2).abs() < 1e-9, "right edge");
         assert_eq!(balance(256.0), 0.0, "centre");
         for x in [1518500608.0f32, -1518500608.0, 1.0e30, -1.0e30, f32::INFINITY, f32::NEG_INFINITY] {
             let b = balance(x);
@@ -2697,6 +2845,62 @@ mod tests {
             let bal = balance(x) as f32;
             assert!(1.0 - bal.max(0.0) >= 0.0 && 1.0 - (-bal).max(0.0) >= 0.0);
         }
+    }
+
+    /// Slider tail judgements (`label == "tail"`) must populate `NestedKind::Tail`
+    /// and emit `TailSamples` at the slider end.
+    #[test]
+    fn slider_tail_hitsound_fires_when_tail_hit() {
+        let map = "osu file format v14\n\
+                   \n[General]\nMode: 0\n\
+                   \n[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:8\nSliderMultiplier:1.8\nSliderTickRate:1\n\
+                   \n[TimingPoints]\n500,400,4,2,0,80,1,0\n\
+                   \n[HitObjects]\n\
+                   100,100,1000,2,0,B|300:100,1,200,0|8,0:0|0:0,0:0:0:0:\n";
+        let dir = std::env::temp_dir().join(format!("osr_tail_hs_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tail.osu");
+        std::fs::write(&path, map).unwrap();
+        let game = crate::game::load_autoplay(path.to_str().unwrap(), 0, false, false).unwrap();
+        let mut resolver = SampleResolver::builtin();
+        let placements = build_placements(&game, &game.sample_data, 0.0, 5000.0, &mut resolver);
+        let tail_clap = placements.iter().find(|p| p.sample.name == "hitclap");
+        assert!(tail_clap.is_some(), "slider tail clap sample must be emitted, got {:?}", placements.iter().map(|p| (p.time, p.sample.name)).collect::<Vec<_>>());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// osu!lazer 2026.1117+ volume routing: gameplay hitsounds use `mixer_gain`
+    /// (`OsuSetting.HitsoundVolume`) and bypass `effect_gain` (`VolumeEffect`).
+    #[test]
+    fn gameplay_hitsounds_bypass_volume_effect() {
+        let map = "osu file format v14\n\
+                   \n[General]\nMode: 0\n\
+                   \n[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:8\nSliderMultiplier:1.8\nSliderTickRate:1\n\
+                   \n[TimingPoints]\n500,400,4,2,0,60,1,0\n\
+                   \n[HitObjects]\n\
+                   256,192,1000,1,0,0:0:0:0:\n";
+        let dir = std::env::temp_dir().join(format!("osr_vol_route_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("route.osu");
+        std::fs::write(&path, map).unwrap();
+        let game = crate::game::load_autoplay(path.to_str().unwrap(), 0, false, false).unwrap();
+        let skin = crate::skin::load_skin(None).unwrap();
+        let peak_f32 = |wav: &[u8]| -> f32 {
+            wav[44..]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs())
+                .fold(0.0, f32::max)
+        };
+        let a = render_track_wav_f32_with_beatmap(&game, &game.sample_data, 900.0, 0.5, 0.5, 1.0, 1.0, 0.6, &skin, None);
+        let b = render_track_wav_f32_with_beatmap(&game, &game.sample_data, 900.0, 0.5, 0.5, 1.0, 0.2, 0.6, &skin, None);
+        let c = render_track_wav_f32_with_beatmap(&game, &game.sample_data, 900.0, 0.5, 0.5, 1.0, 0.6, 0.3, &skin, None);
+        let pa = peak_f32(&a);
+        let pb = peak_f32(&b);
+        let pc = peak_f32(&c);
+        assert!(pa > 0.05);
+        assert!((pa - pb).abs() < 1e-5, "effect_gain must not attenuate gameplay hitsounds: {pa} vs {pb}");
+        assert!((pc / pa - 0.5).abs() < 1e-4, "mixer_gain scales gameplay hitsounds linearly: {pc} / {pa}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `LegacyHitSoundType` → `IsLayered`: a non-empty set without the Normal
