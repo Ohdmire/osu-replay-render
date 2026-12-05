@@ -3337,10 +3337,10 @@ fn draw_spinner_legacy(
 // ---------------------------------------------------------------------------
 
 /// `LegacySkinExtensions.WithMaximumSize`: draws a legacy skin texture at its
-/// authored display size scaled by `scale`, centre-cropping UVs whenever either
-/// display dimension exceeds `max_display` (per-axis clamp, never inflating).
+/// authored display size scaled by `scale`, centre-cropping UVs per axis
+/// whenever display width/height exceeds `(max_w, max_h)` (never inflating).
 #[allow(clippy::too_many_arguments)]
-fn draw_legacy_sprite_clamped(
+fn draw_legacy_sprite_clamped_xy(
     list: &mut DrawList,
     atlas: &Atlas,
     tex: SkinTexture,
@@ -3349,16 +3349,17 @@ fn draw_legacy_sprite_clamped(
     rotation_deg: f32,
     colour: Colour,
     blend: Blend,
-    max_display: f32,
+    max_w: f32,
+    max_h: f32,
 ) {
     let dw = tex.display_width();
     let dh = tex.display_height();
-    if dw <= max_display && dh <= max_display {
+    if dw <= max_w && dh <= max_h {
         list.image(atlas, tex.region, centre, [dw * scale, dh * scale], rotation_deg, colour, blend);
         return;
     }
-    let cw = dw.min(max_display);
-    let ch = dh.min(max_display);
+    let cw = dw.min(max_w);
+    let ch = dh.min(max_h);
     let u_margin = ((dw - cw) * 0.5 / dw.max(1e-6)).clamp(0.0, 0.5);
     let v_margin = ((dh - ch) * 0.5 / dh.max(1e-6)).clamp(0.0, 0.5);
     list.image_sub(
@@ -3373,6 +3374,33 @@ fn draw_legacy_sprite_clamped(
         v_margin,
         1.0 - u_margin,
         1.0 - v_margin,
+    );
+}
+
+/// Square `WithMaximumSize(Vector2(max_display))` convenience wrapper.
+#[allow(clippy::too_many_arguments)]
+fn draw_legacy_sprite_clamped(
+    list: &mut DrawList,
+    atlas: &Atlas,
+    tex: SkinTexture,
+    centre: [f32; 2],
+    scale: f32,
+    rotation_deg: f32,
+    colour: Colour,
+    blend: Blend,
+    max_display: f32,
+) {
+    draw_legacy_sprite_clamped_xy(
+        list,
+        atlas,
+        tex,
+        centre,
+        scale,
+        rotation_deg,
+        colour,
+        blend,
+        max_display,
+        max_display,
     );
 }
 
@@ -5196,6 +5224,93 @@ SliderTickRate:1
         scene.draw_trail(&mut list_dt, &assets, 1320.0, 1.5);
         assert_eq!(list_dt.vertices.len(), 4, "DT trail part at +320ms map (=213ms real) must remain visible");
     }
+
+    /// `ArgonFollowPoint` (`GradientVertical(FC618F, BB1A41)` + back chevron
+    /// `Gray(0.2f)` linear multiply) and Legacy `followpoint` (`WithMaximumSize(128, 64)`).
+    #[test]
+    fn follow_points_argon_gradient_and_legacy_max_size() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,1,0,0:0:0:0:
+300,200,1500,1,0,0:0:0:0:
+";
+        let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+
+        // 1. Argon: check axial top->mid->bottom gradient on front chevron
+        //    and linear Gray(0.2) tint on back chevron.
+        let mut argon_skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, _) = crate::build_atlas(None, None, None, &mut argon_skin, 4096, None);
+        let mapper = Mapper::new(1280, 720);
+        let mut list = DrawList::new();
+        // t = 1000ms: first follow point (d=48, distance=200, fraction=0.24)
+        // has fade_out = 1120, fade_in = 320 -> fully opaque (alpha = 1.0).
+        draw_follow_points(None, &game, &mapper, &mut list, &atlas, 1000.0);
+        // Each follow point draws 2 chevrons x 2 arms = 4 quads (16 vertices).
+        assert!(list.vertices.len() >= 16);
+        let back_arm0 = &list.vertices[0..4];
+        let front_arm0 = &list.vertices[8..12];
+        let front_arm1 = &list.vertices[12..16];
+
+        let top = Colour::from_hex(0xFC618F);
+        let bottom = Colour::from_hex(0xBB1A41);
+        let mid = Colour::lerp_linear(top, bottom, 0.5);
+        // Front arm0 (top_end -> tip): v0/v3 at p0 = top, v1/v2 at p1 = mid.
+        assert!((front_arm0[0].color[0] - top.r).abs() < 1e-4 && (front_arm0[0].color[1] - top.g).abs() < 1e-4);
+        assert!((front_arm0[1].color[0] - mid.r).abs() < 1e-4 && (front_arm0[1].color[1] - mid.g).abs() < 1e-4);
+        // Front arm1 (tip -> bottom_end): v0/v3 at p0 = mid, v1/v2 at p1 = bottom.
+        assert!((front_arm1[0].color[0] - mid.r).abs() < 1e-4 && (front_arm1[0].color[1] - mid.g).abs() < 1e-4);
+        assert!((front_arm1[1].color[0] - bottom.r).abs() < 1e-4 && (front_arm1[1].color[1] - bottom.g).abs() < 1e-4);
+        // Back arm0 starts at linear `top * Gray(0.2)`.
+        let expected_back_top = top.mul_linear(Colour::rgb(0.2, 0.2, 0.2));
+        assert!((back_arm0[0].color[0] - expected_back_top.r).abs() < 1e-4);
+        assert!((back_arm0[0].color[1] - expected_back_top.g).abs() < 1e-4);
+
+        // 2. Legacy: oversized 200x100 `followpoint.png` must be centre-cropped
+        //    to `maxSize = (128, 64)` (`OsuLegacySkinTransformer.cs:169-170`).
+        let tmp = std::env::temp_dir().join(format!(
+            "osu_replay_render_legacy_fp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = std::fs::File::create(tmp.join("followpoint.png")).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 200, 100);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&vec![255u8; 200 * 100 * 4]).unwrap();
+
+        let mut lg_skin = crate::skin::load_skin(Some(&tmp)).unwrap();
+        let (lg_atlas, _) = crate::build_atlas(None, None, None, &mut lg_skin, 4096, None);
+        let lg_cache = LegacyCache::new(&lg_skin, &game.custom_colours);
+        let mut lg_list = DrawList::new();
+        draw_follow_points(Some(&lg_cache), &game, &mapper, &mut lg_list, &lg_atlas, 1000.0);
+        assert!(!lg_list.vertices.is_empty());
+        let q = &lg_list.vertices[0..4];
+        let drawn_w = (q[1].pos[0] - q[0].pos[0]).hypot(q[1].pos[1] - q[0].pos[1]);
+        let drawn_h = (q[3].pos[0] - q[0].pos[0]).hypot(q[3].pos[1] - q[0].pos[1]);
+        let end_scale = game.objects[1].scale;
+        let expected_w = 128.0 * mapper.pf * end_scale;
+        let expected_h = 64.0 * mapper.pf * end_scale;
+        assert!((drawn_w - expected_w).abs() < 0.1, "clamped width {drawn_w} != {expected_w}");
+        assert!((drawn_h - expected_h).abs() < 0.1, "clamped height {drawn_h} != {expected_h}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 /// Slider ball rotation: `DrawableSliderBall.UpdateProgress` -
@@ -5468,17 +5583,27 @@ fn draw_follow_points(
                     let scale = value_at(t, fade_in, fade_in + FOLLOW_POINT_FADE, 1.5, 1.0, Easing::Out);
                     let sp = m.pf(pos);
 
-                    // Legacy: the skin's `followpoint` animation, phased
-                    // from the follow point's own fade-in
-                    // (`FollowPoint.AnimationStartTime = fadeInTime`),
-                    // untinted, rotated along the connection.
+                    // Legacy (`OsuLegacySkinTransformer.cs:168-170`): the skin's
+                    // `followpoint` animation, phased from the follow point's
+                    // own fade-in (`FollowPoint.AnimationStartTime = fadeInTime`),
+                    // centre-cropped to `maxSize = (OBJECT_RADIUS*2, OBJECT_RADIUS)`
+                    // = `(128, 64)`, untinted, rotated along the connection.
                     if let Some(lg) = legacy
                         && let Some(anim) = &lg.followpoint
                     {
                         let frame = anim.frame_at(t - fade_in);
-                        let w = frame.display_width() * m.pf * end.scale * scale as f32;
-                        let h = frame.display_height() * m.pf * end.scale * scale as f32;
-                        list.image(atlas, frame.region, sp, [w, h], rotation, Colour::WHITE.opacity(alpha as f32), Blend::Alpha);
+                        draw_legacy_sprite_clamped_xy(
+                            list,
+                            atlas,
+                            frame,
+                            sp,
+                            m.pf * end.scale * scale as f32,
+                            rotation,
+                            Colour::WHITE.opacity(alpha as f32),
+                            Blend::Alpha,
+                            128.0,
+                            64.0,
+                        );
                         d_i += spacing_i;
                         continue;
                     }
@@ -5486,15 +5611,15 @@ fn draw_follow_points(
                     let size = 8.0 * m.pf * end.scale * scale as f32;
                     // fa-chevron-right stroke ~47.7/512 of the glyph height.
                     let thickness = size * 0.094;
-                    // ArgonFollowPoint: GradientVertical FC618F -> BB1A41 on
-                    // the rotated drawable; the shadow chevron's explicit
-                    // Gray(0.2) MULTIPLIES into the inherited gradient
-                    // (ColourInfo.ApplyChild) = 20% of each channel, which
-                    // is exactly `darken(4.0)` (1/(1+4)). Additive blending.
+                    // `ArgonFollowPoint`: `GradientVertical(FC618F, BB1A41)` on
+                    // the rotated drawable; the back chevron's `OsuColour.Gray(0.2f)`
+                    // multiplies into the inherited gradient via `SRGBColour.operator *`
+                    // (linear RGB space, `ColourInfo.ApplyChild`). Additive blending.
                     let top = Colour::from_hex(0xFC618F).opacity(alpha as f32);
                     let bottom = Colour::from_hex(0xBB1A41).opacity(alpha as f32);
-                    let shadow_top = top.darken(4.0);
-                    let shadow_bottom = bottom.darken(4.0);
+                    let gray20 = Colour::rgb(0.2, 0.2, 0.2);
+                    let shadow_top = top.mul_linear(gray20);
+                    let shadow_bottom = bottom.mul_linear(gray20);
                     // `ArgonFollowPoint` is 12 wide (two 8-wide icons, the
                     // second at X=4) and `SkinnableDrawable` centres it, so
                     // the chevron centres sit at -2/+2 from the follow

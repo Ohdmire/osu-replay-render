@@ -107,6 +107,24 @@ impl Colour {
         }
     }
 
+    /// osu-framework `SRGBColour.operator *` (`ColourInfo.ApplyChild`):
+    /// converts both operands sRGB -> linear, multiplies channel-wise, then
+    /// converts RGB back to sRGB (alpha multiplies linearly).
+    pub fn mul_linear(self, other: Colour) -> Colour {
+        fn to_lin(c: f32) -> f32 {
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        }
+        fn to_srgb(c: f32) -> f32 {
+            if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+        }
+        Colour {
+            r: to_srgb(to_lin(self.r) * to_lin(other.r)),
+            g: to_srgb(to_lin(self.g) * to_lin(other.g)),
+            b: to_srgb(to_lin(self.b) * to_lin(other.b)),
+            a: self.a * other.a,
+        }
+    }
+
     pub fn with_alpha(self, a: f32) -> Colour {
         Colour { a, ..self }
     }
@@ -1008,20 +1026,22 @@ impl DrawList {
     /// Capsule with a colour gradient across its local y axis (perpendicular
     /// to the segment), like a GradientVertical fill on a rotated drawable
     /// (lazer's ArgonFollowPoint chevrons).
+    /// Capsule from `p0` to `p1` with an axial colour gradient (`c0` at `p0`,
+    /// `c1` at `p1`).
     pub fn capsule_gradient(
         &mut self,
         p0: [f32; 2],
         p1: [f32; 2],
         radius: f32,
-        top: Colour,
-        bottom: Colour,
+        c0: Colour,
+        c1: Colour,
         blend: Blend,
     ) {
         let dx = p1[0] - p0[0];
         let dy = p1[1] - p0[1];
         let len = (dx * dx + dy * dy).sqrt();
         if len < 1e-4 {
-            self.disc(p0, radius, top, bottom, blend);
+            self.disc(p0, radius, c0, c1, blend);
             return;
         }
         let ux = dx / len;
@@ -1045,10 +1065,10 @@ impl DrawList {
         };
         self.set_blend(blend);
         self.quad([
-            corner(-half - pad, -pad, top),
-            corner(half + pad, -pad, top),
-            corner(half + pad, pad, bottom),
-            corner(-half - pad, pad, bottom),
+            corner(-half - pad, -pad, c0),
+            corner(half + pad, -pad, c1),
+            corner(half + pad, pad, c1),
+            corner(-half - pad, pad, c0),
         ]);
     }
 
