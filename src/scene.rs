@@ -366,30 +366,58 @@ pub(crate) fn argon_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
         return (1.0, 0.0);
     }
 
+    // `FollowCircle.updateStateTransforms(DrawableSliderTail, Hit)` schedules
+    // `OnSliderEnd()` at `end_time` when the tail is hit (often ~36ms early due
+    // to tail leniency). Per `TargetGroupingTransformTracker.AddTransform`, any
+    // subsequent `OnSliderPress`/`OnSliderRelease` in `(tail_jt, end_time)` adds
+    // `Scale` + `Alpha` transforms before `end_time` and removes the scheduled
+    // `OnSliderEnd` transforms.
+    let tail_hit_time = obj
+        .nested
+        .iter()
+        .find(|n| n.kind == NestedKind::Tail)
+        .and_then(|n| n.judged)
+        .and_then(|(jt, r)| hit_result_ext::is_hit(r).then_some(jt));
+    let end_cancelled = |end_time: f64| -> bool {
+        let Some(tail_jt) = tail_hit_time else {
+            return false;
+        };
+        if tail_jt >= end_time {
+            return false;
+        }
+        let lo = events.partition_point(|e| e.time <= tail_jt);
+        events[lo..end].iter().any(|e| {
+            e.time > tail_jt
+                && e.time < end_time
+                && matches!(e.kind, FollowEventKind::Press | FollowEventKind::Release)
+        })
+    };
+
     let floor = end.saturating_sub(MAX_BACK);
     let mut start = end - 1;
     let mut seed = (1.0f64, 0.0f64);
     while start > floor {
         let mut p = start;
-        let mut prev_non_break = None;
+        let mut prev_eff = None;
         while p > 0 {
             p -= 1;
-            if events[p].kind != FollowEventKind::Break {
-                prev_non_break = Some(events[p]);
-                break;
+            if events[p].kind == FollowEventKind::Break
+                || (events[p].kind == FollowEventKind::End && end_cancelled(events[p].time))
+            {
+                continue;
             }
+            prev_eff = Some(events[p]);
+            break;
         }
-        let Some(prev) = prev_non_break else {
+        let Some(prev) = prev_eff else {
             start = 0;
             break;
         };
         let gap = events[start].time - prev.time;
+        // Only events that write BOTH `Scale` and `Alpha` can act as a full
+        // settlement seed (`OnSliderTick` never touches `Alpha`).
         let settled = match prev.kind {
             FollowEventKind::Press if gap >= 300.0 => Some((FOLLOW_AREA as f64, 1.0)),
-            FollowEventKind::Tick if gap >= 240.0 => {
-                // Only settled if alpha also reached 1.0 (>= 300ms since Press).
-                if gap >= 300.0 { Some((FOLLOW_AREA as f64, 1.0)) } else { None }
-            }
             FollowEventKind::Release if gap >= 150.0 => Some((FOLLOW_AREA as f64 * 1.2, 0.0)),
             FollowEventKind::End if gap >= 300.0 => Some((1.0, 0.0)),
             _ => None,
@@ -415,7 +443,7 @@ pub(crate) fn argon_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
                     seed = (FOLLOW_AREA as f64 * 1.2, 0.0);
                     break;
                 }
-                FollowEventKind::End => {
+                FollowEventKind::End if !end_cancelled(events[p].time) => {
                     seed = (1.0, 0.0);
                     break;
                 }
@@ -429,6 +457,9 @@ pub(crate) fn argon_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
     let mut alpha_anim: Option<(f64, f64, f64, f64, Easing)> = None;
 
     for ev in &events[start..end] {
+        if ev.kind == FollowEventKind::End && end_cancelled(ev.time) {
+            continue;
+        }
         scale = eval_scale(scale_anim, scale, ev.time);
         if let Some((a, b, fr, to, e)) = alpha_anim {
             alpha = value_at(ev.time, a, b, fr, to, e);
@@ -498,6 +529,27 @@ pub(crate) fn legacy_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
         return (1.0, 0.0);
     }
 
+    // In `LegacyFollowCircle`, `OnSliderRelease()` is empty so only a re-`Press`
+    // in `(tail_jt, end_time)` removes the scheduled `OnSliderEnd()` transforms.
+    let tail_hit_time = obj
+        .nested
+        .iter()
+        .find(|n| n.kind == NestedKind::Tail)
+        .and_then(|n| n.judged)
+        .and_then(|(jt, r)| hit_result_ext::is_hit(r).then_some(jt));
+    let end_cancelled = |end_time: f64| -> bool {
+        let Some(tail_jt) = tail_hit_time else {
+            return false;
+        };
+        if tail_jt >= end_time {
+            return false;
+        }
+        let lo = events.partition_point(|e| e.time <= tail_jt);
+        events[lo..end]
+            .iter()
+            .any(|e| e.time > tail_jt && e.time < end_time && e.kind == FollowEventKind::Press)
+    };
+
     let floor = end.saturating_sub(MAX_BACK);
     let mut start = end - 1;
     let mut seed = (1.0f64, 0.0f64);
@@ -509,19 +561,23 @@ pub(crate) fn legacy_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
         let mut prev_eff = None;
         while p > 0 {
             p -= 1;
-            if events[p].kind != FollowEventKind::Release {
-                prev_eff = Some(events[p]);
-                break;
+            if events[p].kind == FollowEventKind::Release
+                || (events[p].kind == FollowEventKind::End && end_cancelled(events[p].time))
+            {
+                continue;
             }
+            prev_eff = Some(events[p]);
+            break;
         }
         let Some(prev) = prev_eff else {
             start = 0;
             break;
         };
         let gap = events[start].time - prev.time;
+        // Only events that write BOTH `Scale` and `Alpha` can act as a full
+        // settlement seed (`OnSliderTick` never touches `Alpha`).
         let settled = match prev.kind {
             FollowEventKind::Press if gap >= 180.0 => Some((2.0, 1.0)),
-            FollowEventKind::Tick if gap >= 200.0 => Some((2.0, 1.0)),
             FollowEventKind::Break if gap >= 100.0 => Some((4.0, 0.0)),
             FollowEventKind::End if gap >= 200.0 => Some((1.6, 0.0)),
             _ => None,
@@ -545,7 +601,7 @@ pub(crate) fn legacy_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
                     seed = (4.0, 0.0);
                     break;
                 }
-                FollowEventKind::End => {
+                FollowEventKind::End if !end_cancelled(events[p].time) => {
                     seed = (1.6, 0.0);
                     break;
                 }
@@ -559,6 +615,9 @@ pub(crate) fn legacy_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
     let mut alpha_anim: Option<(f64, f64, f64, f64, Easing)> = None;
 
     for ev in &events[start..end] {
+        if ev.kind == FollowEventKind::End && end_cancelled(ev.time) {
+            continue;
+        }
         if let Some((a, b, fr, to, e)) = scale_anim {
             scale = value_at(ev.time, a, b, fr, to, e);
         }
@@ -573,7 +632,7 @@ pub(crate) fn legacy_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
             }
             FollowEventKind::Release => {}
             FollowEventKind::Tick => {
-                if scale >= 2.0 {
+                if scale >= 2.0 - 1e-6 {
                     scale_anim = Some((ev.time, ev.time + 200.0, 2.2, 2.0, Easing::Linear));
                 }
             }
@@ -1927,7 +1986,7 @@ impl SceneState {
                 fade *= value_at(t, bt, bt + 40.0, 1.0, 0.0, Easing::Linear) as f32;
             }
             let cap_r = path_radius * m.pf;
-            let (cap_border, border_col, body_col, inner_col) = match legacy {
+            let (cap_border, border_col, body_col, inner_col) = match legacy.filter(|_| has_legacy_body) {
                 Some(lg) => {
                     // `LegacyDrawableSliderPath.ColourAt`: from the edge
                     // inward - transparent-black rim over `[0, 0.078]`,
@@ -1971,12 +2030,82 @@ impl SceneState {
 
         // Parent end fade (`DrawableSlider.UpdateHitStateTransforms`: 240ms
         // fade-out at `bt` applies to all slider children: ticks, repeats,
-        // follow circle).
+        // tail, head, follow circle).
         let slider_end_fade = if body_judged {
             value_at(t, bt, bt + 240.0, 1.0, 0.0, Easing::Linear)
         } else {
             1.0
         };
+
+        // --- Legacy SliderTailHitCircle (sliderendcircle / hitcircle) --------
+        // `DrawableSlider.cs:110-116`: `tailContainer.CreateProxy()` is placed
+        // right after `Body` and UNDER ticks & repeats ("legacy skins rely on
+        // this"). `DrawableSliderTail` anchors at the tail endpoint, fades in
+        // via `ApplyRepeatFadeIn`, rides the head's HD fade-out, and runs
+        // `LegacyMainCirclePiece`'s 240ms 1.0 -> 1.4 Out hit-expand on Hit
+        // (60ms Out when `!hit_animations`) or 100ms Linear fade on Miss.
+        if let Some(lg) = legacy.filter(|l| l.hitcircle.is_some())
+            && let Some((end_circle, end_overlay)) = lg.sliderendcircle.or(lg.hitcircle)
+        {
+            let span_duration = obj.duration / obj.span_count.max(1) as f64;
+            let repeat_index = obj.span_count.saturating_sub(1);
+            let base_fade = if self.hidden {
+                obj.preempt * HD_FADE_IN_MULTIPLIER
+            } else {
+                obj.fade_in
+            };
+            let (tail_appear, tail_fade_start, tail_fade_time) = if repeat_index == 0 {
+                let delay = if self.snaking_in { obj.preempt / 3.0 } else { 0.0 };
+                (appear, appear + delay, base_fade)
+            } else {
+                let start = obj.end_time - 2.0 * span_duration;
+                (start, start, base_fade.min(span_duration))
+            };
+            if t >= tail_appear {
+                let tail_judged = obj
+                    .nested
+                    .iter()
+                    .find(|n| n.kind == NestedKind::Tail)
+                    .and_then(|n| n.judged);
+                let mut tail_alpha =
+                    value_at(t, tail_fade_start, tail_fade_start + tail_fade_time, 0.0, 1.0, Easing::Linear)
+                        * slider_end_fade;
+                if self.hidden {
+                    let head_fade_in = obj.preempt * HD_FADE_IN_MULTIPLIER;
+                    tail_alpha *= hd_fade_out(obj.preempt, obj.start_time, head_fade_in, t);
+                }
+                let mut tail_scale = 1.0f32;
+                if let Some((jt, r)) = tail_judged
+                    && t >= jt
+                {
+                    if hit_result_ext::is_hit(r) {
+                        if !self.hit_animations {
+                            tail_alpha *= value_at(t, jt, jt + 60.0, 1.0, 0.0, Easing::Out);
+                        } else {
+                            tail_alpha *= value_at(t, jt, jt + 240.0, 1.0, 0.0, Easing::Linear);
+                            tail_scale = value_at(t, jt, jt + 240.0, 1.0, 1.4, Easing::Out) as f32;
+                        }
+                    } else {
+                        tail_alpha *= value_at(t, jt, jt + 100.0, 1.0, 0.0, Easing::Linear);
+                    }
+                }
+                if tail_alpha > 0.003 {
+                    let tail_screen = m.pf([obj.end_position[0] + body_dx, obj.end_position[1]]);
+                    let classic_overlay = lg.sliderendcircle.is_none();
+                    draw_legacy_unnumbered_circle(
+                        assets,
+                        list,
+                        tail_screen,
+                        s * tail_scale,
+                        obj.colour,
+                        tail_alpha as f32,
+                        end_circle,
+                        end_overlay,
+                        classic_overlay,
+                    );
+                }
+            }
+        }
 
         // --- Ticks ---------------------------------------------------------------
         for n in &obj.nested {
@@ -2059,51 +2188,10 @@ impl SceneState {
                     st.1,
                     self.snaking_in,
                     self.hidden,
+                    self.hit_animations,
                     slider_end_fade,
                 );
                 ri += 1;
-            }
-        }
-
-        // --- Legacy SliderTailHitCircle (sliderendcircle / hitcircle) --------
-        // `OsuLegacySkinTransformer`: legacy skins draw an unnumbered
-        // `LegacyMainCirclePiece("sliderendcircle")` (falling back to
-        // `hitcircle`) at the snaked tail tip (and repeat end), riding the
-        // slider body alpha & HD fade.
-        if let Some(lg) = legacy
-            && let Some((end_circle, end_overlay)) = lg.sliderendcircle.or(lg.hitcircle)
-            && alpha > 0.003
-            && t < obj.end_time
-        {
-            let tail_pos = if obj.span_count % 2 == 1 {
-                obj.slider_ball_at(p1)
-            } else {
-                obj.slider_ball_at(p0)
-            };
-            let tail_screen = m.pf([tail_pos[0] + body_dx, tail_pos[1]]);
-            let w = end_circle.display_width() * s;
-            let h = end_circle.display_height() * s;
-            list.image(
-                assets.atlas,
-                end_circle.region,
-                tail_screen,
-                [w, h],
-                0.0,
-                obj.colour.opacity(alpha as f32),
-                Blend::Alpha,
-            );
-            if let Some(ov) = end_overlay {
-                let ow = ov.display_width() * s;
-                let oh = ov.display_height() * s;
-                list.image(
-                    assets.atlas,
-                    ov.region,
-                    tail_screen,
-                    [ow, oh],
-                    0.0,
-                    Colour::WHITE.opacity(alpha as f32),
-                    Blend::Alpha,
-                );
             }
         }
 
@@ -2138,12 +2226,13 @@ impl SceneState {
         };
         // HD: the head circle is a nested non-slider - its own fade-in is
         // 0.4 * preempt (faster than the body's default) and it rides the
-        // circle fade-out window anchored at the head. The slider `alpha`
-        // (default fade-in) keeps applying to the body/ball only.
+        // circle fade-out window anchored at the head, plus the parent
+        // slider's 240ms end fade.
         let head_base = if self.hidden {
             let head_fade_in = obj.preempt * HD_FADE_IN_MULTIPLIER;
             value_at(t, appear, appear + head_fade_in, 0.0, 1.0, Easing::Linear)
                 * hd_fade_out(obj.preempt, obj.start_time, head_fade_in, t)
+                * slider_end_fade
         } else {
             alpha
         };
@@ -2199,8 +2288,9 @@ impl SceneState {
                 && let Some(frame) = fc.frames.first().copied()
             {
                 // LegacyFollowCircle: the sprite renders at half its
-                // authored size inside the ball area (ctor `Scale *= 0.5`)
-                // and rides the parent slider's end fade.
+                // authored size inside the ball area (ctor `Scale *= 0.5`),
+                // clamped to `MAX_FOLLOW_CIRCLE_AREA_SIZE` (384x384), and
+                // rides the parent slider's end fade.
                 let fc_a = (fc_alpha_now * slider_end_fade) as f32;
                 if fc_a > 0.003 {
                     let frame = if fc.frames.len() > 1 {
@@ -2208,16 +2298,16 @@ impl SceneState {
                     } else {
                         frame
                     };
-                    let w = frame.display_width() * s * 0.5 * fc_scale_now as f32;
-                    let h = frame.display_height() * s * 0.5 * fc_scale_now as f32;
-                    list.image(
+                    draw_legacy_sprite_clamped(
+                        list,
                         assets.atlas,
-                        frame.region,
+                        frame,
                         ball_pos_screen,
-                        [w, h],
+                        s * 0.5 * fc_scale_now as f32,
                         0.0,
                         Colour::WHITE.opacity(fc_a),
                         Blend::Alpha,
+                        384.0,
                     );
                 }
             } else if follow_alpha_now * slider_end_fade > 0.003 {
@@ -2258,7 +2348,8 @@ impl SceneState {
                     // velocity * 60fps, 60fps)`), tinted with the combo
                     // colour when `AllowSliderBallTint`; the `sliderb-nd`
                     // (darkened 5,5,5) and `sliderb-spec` (additive) layers
-                    // counter-rotate to stay axis-aligned.
+                    // counter-rotate to stay axis-aligned. All layers clamp
+                    // to `MAX_FOLLOW_CIRCLE_AREA_SIZE` (384x384).
                     let span_duration = obj.duration / obj.span_count.max(1) as f64;
                     let velocity = if span_duration > 0.0 { obj.slider_distance / span_duration } else { 0.0 };
                     let frame_delay = if velocity > 0.0 {
@@ -2274,9 +2365,17 @@ impl SceneState {
                         lg.sliderball_colour
                     };
                     let draw_layer = |list: &mut DrawList, tex: SkinTexture, colour: Colour, rotation: f32, blend: Blend| {
-                        let w = tex.display_width() * s;
-                        let h = tex.display_height() * s;
-                        list.image(assets.atlas, tex.region, ball_pos_screen, [w, h], rotation, colour.opacity(ball_alpha as f32), blend);
+                        draw_legacy_sprite_clamped(
+                            list,
+                            assets.atlas,
+                            tex,
+                            ball_pos_screen,
+                            s,
+                            rotation,
+                            colour.opacity(ball_alpha as f32),
+                            blend,
+                            384.0,
+                        );
                     };
                     // In lazer `LegacySliderBall` counter-rotates `sliderb-nd`
                     // and `sliderb-spec` by `-appliedRotation` relative to the
@@ -2296,45 +2395,54 @@ impl SceneState {
                     // rotated with the ball container to point along the
                     // direction of travel (`ball.Rotation` in
                     // DrawableSliderBall.UpdateProgress - no extra 180).
-                    // The fa-angle-right glyph is 45-degree arms; the (0.6, 0.8)
-                    // scale skews them to ~53 degrees from the axis (106 degree
-                    // opening), ink ~11.3 x 24.2 in a 14.4 x 38.4 box, stroke
-                    // ~5.3 (128-space units).
+                    // Per `sh_Masking.h`, the white border REPLACES the inner
+                    // fill rather than compositing over it — clip the fill disc
+                    // to `ball_r - ball_border` so fade-in/out never double-blends
+                    // or tints the white border ring.
                     let (sr, cr) = rot.to_radians().sin_cos();
-                    // Fill.
-                    list.disc(
-                        ball_pos_screen,
-                        ball_r,
-                        obj.colour.opacity(ball_alpha as f32),
-                        obj.colour.darken(0.5).opacity(ball_alpha as f32),
-                        Blend::Alpha,
-                    );
+                    let ba = ball_alpha as f32;
+                    let ball_border = GRADIENT_THICKNESS * obj.scale * m.pf;
+                    let fill_top_base = obj.colour;
+                    let fill_bot_base = obj.colour.darken(0.5);
+                    let inner_r = (ball_r - ball_border).max(0.0);
+                    if inner_r > 0.1 {
+                        let inset = (ball_border / (2.0 * ball_r.max(1e-6))).clamp(0.0, 0.5);
+                        let fill_top = Colour::lerp(fill_top_base, fill_bot_base, inset).opacity(ba);
+                        let fill_bot = Colour::lerp(fill_top_base, fill_bot_base, 1.0 - inset).opacity(ba);
+                        list.disc(ball_pos_screen, inner_r, fill_top, fill_bot, Blend::Alpha);
+                    }
                     // White border ring.
                     list.ring(
                         ball_pos_screen,
                         ball_r,
-                        GRADIENT_THICKNESS * obj.scale * m.pf,
-                        Colour::WHITE.opacity(ball_alpha as f32),
-                        Colour::WHITE.opacity(ball_alpha as f32),
+                        ball_border,
+                        Colour::WHITE.opacity(ba),
+                        Colour::WHITE.opacity(ba),
                         Blend::Alpha,
                     );
                     // Icon: `ArgonSliderBall` pops in `0 -> 1` over 200ms
-                    // OutElasticHalf at `StartTime`, and shrinks to 0.9x over
-                    // 200ms OutQuint at slider end (`bt`).
-                    let start_pop = value_at(
-                        t,
-                        obj.start_time,
-                        obj.start_time + 200.0,
-                        0.0,
-                        1.0,
-                        Easing::OutElasticHalf,
-                    ) as f32;
-                    let end_shrink = if body_judged && t >= bt {
-                        value_at(t, bt, bt + 200.0, 1.0, 0.9, Easing::OutQuint) as f32
+                    // OutElasticHalf at `StartTime`, and at `bt` replaces that
+                    // transform with `current -> 0.9` over 200ms OutQuint.
+                    let icon_scale = if body_judged && t >= bt {
+                        let at_bt = value_at(
+                            bt,
+                            obj.start_time,
+                            obj.start_time + 200.0,
+                            0.0,
+                            1.0,
+                            Easing::OutElasticHalf,
+                        );
+                        value_at(t, bt, bt + 200.0, at_bt, 0.9, Easing::OutQuint) as f32
                     } else {
-                        1.0
+                        value_at(
+                            t,
+                            obj.start_time,
+                            obj.start_time + 200.0,
+                            0.0,
+                            1.0,
+                            Easing::OutElasticHalf,
+                        ) as f32
                     };
-                    let icon_scale = start_pop * end_shrink;
                     let unit = obj.scale * m.pf * icon_scale;
                     let thickness = 2.65 * unit;
                     let tip = [ball_pos_screen[0] + cr * 5.5 * unit, ball_pos_screen[1] + sr * 5.5 * unit];
@@ -2342,8 +2450,8 @@ impl SceneState {
                     let open = 11.5 * unit;
                     let top = [ball_pos_screen[0] + cr * back + sr * -open, ball_pos_screen[1] + sr * back + cr * open];
                     let bottom = [ball_pos_screen[0] + cr * back + sr * open, ball_pos_screen[1] + sr * back - cr * open];
-                    list.capsule(top, tip, thickness, Colour::WHITE.opacity(ball_alpha as f32), Blend::Alpha);
-                    list.capsule(tip, bottom, thickness, Colour::WHITE.opacity(ball_alpha as f32), Blend::Alpha);
+                    list.capsule(top, tip, thickness, Colour::WHITE.opacity(ba), Blend::Alpha);
+                    list.capsule(tip, bottom, thickness, Colour::WHITE.opacity(ba), Blend::Alpha);
                 }
             }
         }
@@ -3079,6 +3187,94 @@ fn draw_spinner_legacy(
 // Shared element drawing (free functions)
 // ---------------------------------------------------------------------------
 
+/// `LegacySkinExtensions.WithMaximumSize`: draws a legacy skin texture at its
+/// authored display size scaled by `scale`, centre-cropping UVs whenever either
+/// display dimension exceeds `max_display` (per-axis clamp, never inflating).
+#[allow(clippy::too_many_arguments)]
+fn draw_legacy_sprite_clamped(
+    list: &mut DrawList,
+    atlas: &Atlas,
+    tex: SkinTexture,
+    centre: [f32; 2],
+    scale: f32,
+    rotation_deg: f32,
+    colour: Colour,
+    blend: Blend,
+    max_display: f32,
+) {
+    let dw = tex.display_width();
+    let dh = tex.display_height();
+    if dw <= max_display && dh <= max_display {
+        list.image(atlas, tex.region, centre, [dw * scale, dh * scale], rotation_deg, colour, blend);
+        return;
+    }
+    let cw = dw.min(max_display);
+    let ch = dh.min(max_display);
+    let u_margin = ((dw - cw) * 0.5 / dw.max(1e-6)).clamp(0.0, 0.5);
+    let v_margin = ((dh - ch) * 0.5 / dh.max(1e-6)).clamp(0.0, 0.5);
+    list.image_sub(
+        atlas,
+        tex.region,
+        centre,
+        [cw * scale, ch * scale],
+        rotation_deg,
+        colour,
+        blend,
+        u_margin,
+        v_margin,
+        1.0 - u_margin,
+        1.0 - v_margin,
+    );
+}
+
+/// Unnumbered `LegacyMainCirclePiece` (`SliderTailHitCircle`: `sliderendcircle`
+/// or `hitcircle` fallback) used by `DrawableSliderTail` and
+/// `DrawableSliderRepeat.CirclePiece`.
+#[allow(clippy::too_many_arguments)]
+fn draw_legacy_unnumbered_circle(
+    assets: &Assets,
+    list: &mut DrawList,
+    centre: [f32; 2],
+    scale: f32,
+    accent: Colour,
+    alpha: f32,
+    circle: SkinTexture,
+    overlay: Option<SkinTexture>,
+    classic_overlay: bool,
+) {
+    const MAX_CIRCLE_SIZE: f32 = 256.0; // OsuHitObject.OBJECT_DIMENSIONS * 2
+    draw_legacy_sprite_clamped(
+        list,
+        assets.atlas,
+        circle,
+        centre,
+        scale,
+        0.0,
+        accent.opacity(alpha),
+        Blend::Alpha,
+        MAX_CIRCLE_SIZE,
+    );
+    if let Some(ov) = overlay {
+        draw_legacy_sprite_clamped(
+            list,
+            assets.atlas,
+            ov,
+            centre,
+            scale,
+            0.0,
+            Colour::WHITE.opacity(alpha),
+            Blend::Alpha,
+            MAX_CIRCLE_SIZE,
+        );
+    } else if classic_overlay {
+        let d = circle.display_width().min(MAX_CIRCLE_SIZE) * scale;
+        let outer = d * (118.0 / 128.0) * 0.5;
+        let thickness = d * (9.0 / 128.0);
+        let col = Colour::WHITE.opacity(alpha);
+        list.ring(centre, outer, thickness, col, col, Blend::Alpha);
+    }
+}
+
 /// The Argon main circle piece (hit circles and slider heads).
 #[allow(clippy::too_many_arguments)]
 fn draw_circle_piece(
@@ -3188,9 +3384,17 @@ fn draw_circle_piece_legacy(
     let tint = accent;
 
     let draw_sprite = |list: &mut DrawList, tex: SkinTexture, colour: Colour| {
-        let w = tex.display_width() * s * sprite_scale;
-        let h = tex.display_height() * s * sprite_scale;
-        list.image(assets.atlas, tex.region, centre, [w, h], 0.0, colour.opacity(alpha), Blend::Alpha);
+        draw_legacy_sprite_clamped(
+            list,
+            assets.atlas,
+            tex,
+            centre,
+            s * sprite_scale,
+            0.0,
+            colour.opacity(alpha),
+            Blend::Alpha,
+            256.0, // LegacyMainCirclePiece: OsuHitObject.OBJECT_DIMENSIONS * 2
+        );
     };
 
     draw_sprite(list, circle, tint);
@@ -3379,7 +3583,7 @@ fn draw_circle_piece_argon(
         // `border.TransformTo(BorderColour, GradientVertical(accent.Opacity(0.5),
         // accent.Opacity(0)), 800)`: per-corner linear-space colour
         // interpolation. The whole ring is then uniformly multiplied by the
-        // piece fade (`this.FadeOut(800, OutQuad)`, hit-lighting branch).
+        // piece fade (`this.FadeOut(640, OutQuad)`, non-hit-lighting branch).
         let f = value_at(x, 0.0, 800.0, 0.0, 1.0, Easing::Linear) as f32;
         let top = Colour::lerp_linear(Colour::WHITE, accent.opacity(0.5), f).opacity(alpha);
         let bottom = Colour::lerp_linear(Colour::WHITE, accent.opacity(0.0), f).opacity(alpha);
@@ -3426,7 +3630,9 @@ fn draw_slider_tick(
         if t > jt {
             alpha *= value_at(t, jt, jt + 150.0, 1.0, 0.0, Easing::OutQuint);
             if j_hit {
-                scale = value_at(t, jt, jt + 150.0, 1.0, 1.5, Easing::Out);
+                // `DrawableSliderTick.cs:96`: `this.ScaleTo(Scale * 1.5f, ANIM_DURATION, Easing.Out)`.
+                let scale_at_jt = value_at(jt, appear, appear + 600.0, 0.5, 1.0, Easing::OutElasticHalf);
+                scale = value_at(t, jt, jt + 150.0, scale_at_jt, scale_at_jt * 1.5, Easing::Out);
             }
         }
     }
@@ -3440,13 +3646,21 @@ fn draw_slider_tick(
     }
 
     let pos = m.pf([position[0] + dx, position[1]]);
-    // Legacy: `sliderscorepoint` sprite at its authored size.
+    // Legacy: `sliderscorepoint` sprite at its authored size (maxSize = OBJECT_DIMENSIONS = 128).
     if let Some(lg) = legacy
         && let Some(tex) = lg.scorepoint
     {
-        let w = tex.display_width() * obj.scale * m.pf * scale as f32;
-        let h = tex.display_height() * obj.scale * m.pf * scale as f32;
-        list.image(assets.atlas, tex.region, pos, [w, h], 0.0, Colour::WHITE.opacity(alpha as f32), Blend::Alpha);
+        draw_legacy_sprite_clamped(
+            list,
+            assets.atlas,
+            tex,
+            pos,
+            obj.scale * m.pf * scale as f32,
+            0.0,
+            Colour::WHITE.opacity(alpha as f32),
+            Blend::Alpha,
+            128.0,
+        );
         return;
     }
 
@@ -3489,6 +3703,7 @@ fn draw_repeat_arrow(
     rot: f32,
     snaking_in: bool,
     hidden: bool,
+    hit_animations: bool,
     parent_alpha: f64,
 ) {
     let (j_time, j_hit) = match judged {
@@ -3532,13 +3747,62 @@ fn draw_repeat_arrow(
         return;
     }
 
+    let pos = m.pf(position);
+    let s = obj.scale * m.pf;
+
+    // `DrawableSliderRepeat.CirclePiece`: legacy skins render an unnumbered
+    // `LegacyMainCirclePiece("sliderendcircle")` (fallback `hitcircle`) under
+    // the reverse arrow, fading in via `ApplyRepeatFadeIn(CirclePiece, TimeFadeIn)`,
+    // fading out under HD via the slider head's HD window (`OsuModHidden.cs:98-101`),
+    // and expanding 1.0 -> 1.4 over 240ms Out on hit.
+    if let Some(lg) = legacy.filter(|l| l.hitcircle.is_some())
+        && let Some((end_circle, end_overlay)) = lg.sliderendcircle.or(lg.hitcircle)
+    {
+        let circle_fade_base = if hidden {
+            obj.preempt * HD_FADE_IN_MULTIPLIER
+        } else {
+            obj.fade_in
+        };
+        let circle_fade_time = if repeat_index == 0 {
+            circle_fade_base
+        } else {
+            circle_fade_base.min(span_duration)
+        };
+        let mut circle_alpha =
+            repeat_fade(t, fade_start, circle_fade_time, judged, anim_duration) * parent_alpha;
+        if hidden {
+            let head_fade_in = obj.preempt * HD_FADE_IN_MULTIPLIER;
+            circle_alpha *= hd_fade_out(obj.preempt, obj.start_time, head_fade_in, t);
+        }
+        let mut circle_scale = 1.0f32;
+        if let Some(jt) = j_time
+            && j_hit
+            && t >= jt
+        {
+            circle_alpha *= value_at(t, jt, jt + 240.0, 1.0, 0.0, Easing::Linear);
+            if hit_animations {
+                circle_scale = value_at(t, jt, jt + 240.0, 1.0, 1.4, Easing::Out) as f32;
+            }
+        }
+        if circle_alpha > 0.003 {
+            draw_legacy_unnumbered_circle(
+                assets,
+                list,
+                pos,
+                s * circle_scale,
+                obj.colour,
+                circle_alpha as f32,
+                end_circle,
+                end_overlay,
+                lg.sliderendcircle.is_none(),
+            );
+        }
+    }
+
     let alpha = repeat_fade(t, fade_start, fade_time, judged, anim_duration) * parent_alpha;
     if alpha <= 0.003 {
         return;
     }
-
-    let pos = m.pf(position);
-    let s = obj.scale * m.pf;
 
     // `LegacyReverseArrow`: the skin's `reversearrow` sprite replaces the
     // whole argon assembly. v1.0 skins wobble the rotation (+-5.625 deg
@@ -3563,9 +3827,17 @@ fn draw_repeat_arrow(
                 scale = value_at(t, jt, jt + anim_duration, 1.0, 1.4, Easing::Out);
             }
         }
-        let w = tex.display_width() * s * scale as f32;
-        let h = tex.display_height() * s * scale as f32;
-        list.image(assets.atlas, tex.region, pos, [w, h], rot + wobble, Colour::WHITE.opacity(alpha as f32), Blend::Alpha);
+        draw_legacy_sprite_clamped(
+            list,
+            assets.atlas,
+            tex,
+            pos,
+            s * scale as f32,
+            rot + wobble,
+            Colour::WHITE.opacity(alpha as f32),
+            Blend::Alpha,
+            256.0, // LegacyReverseArrow: OsuHitObject.OBJECT_DIMENSIONS * 2
+        );
         return;
     }
 
@@ -4238,6 +4510,147 @@ SliderTickRate:1
         assert!((disc[0].color[3] - 0.3).abs() < 1e-3, "inner disc alpha should be 0.3");
         assert!((ring[0].color[3] - 1.0).abs() < 1e-3, "border ring alpha should be 1.0");
     }
+
+    /// `ArgonSliderBall` (`sh_Masking.h`): the `GRADIENT_THICKNESS` white border
+    /// replaces the inner gradient fill rather than compositing on top of it, so
+    /// during fade-in (`ball_alpha < 1`) the inner disc must stop at
+    /// `ball_r - ball_border` to avoid double-blending or tinting the white ring.
+    #[test]
+    fn argon_slider_ball_fill_does_not_overlap_border_ring() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,2,0,L|300:200,1,200
+";
+        let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+
+        let mut scene = SceneState::new(&game, 1280, 720);
+        let obj = &game.objects[0];
+        let mut list = DrawList::new();
+        // Early in the slider (t = 1040ms): ArgonSliderBall is mid fade-in (200ms OutQuint).
+        scene.draw_slider(&assets, &mut list, obj, 1040.0, 16.0);
+
+        let expected_ball_r = OUTER_GRADIENT_SIZE * 0.5 * obj.scale * scene.mapper.pf;
+        let expected_border = GRADIENT_THICKNESS * obj.scale * scene.mapper.pf;
+        let expected_inner = expected_ball_r - expected_border;
+        let expected_alpha = value_at(1040.0, 1000.0, 1200.0, 0.0, 1.0, Easing::OutQuint) as f32;
+
+        let ring_quad = list
+            .vertices
+            .chunks_exact(4)
+            .position(|q| {
+                (q[0].aux[0] - 1.0).abs() < 1e-4
+                    && (q[0].aux[1] - expected_ball_r).abs() < 0.05
+                    && (q[0].aux[2] - expected_border).abs() < 0.05
+            })
+            .expect("expected ArgonSliderBall border ring quad");
+        assert!(ring_quad > 0, "expected inner fill disc immediately before ball border ring");
+        let disc = &list.vertices[(ring_quad - 1) * 4..ring_quad * 4];
+        let ring = &list.vertices[ring_quad * 4..(ring_quad + 1) * 4];
+
+        assert!((disc[0].aux[0] - 2.0).abs() < 1e-4, "expected MODE_DISC before ball border ring");
+        assert!(
+            (disc[0].aux[1] - expected_inner).abs() < 0.05,
+            "ball inner disc radius {} must equal ball_r - border ({})",
+            disc[0].aux[1],
+            expected_inner
+        );
+        assert!((disc[0].color[3] - expected_alpha).abs() < 1e-3);
+        assert!((ring[0].color[3] - expected_alpha).abs() < 1e-3);
+    }
+
+    /// `FollowCircle.cs` + `TargetGroupingTransformTracker.AddTransform`:
+    /// when a slider tail hits early (~36ms tail leniency), `OnSliderEnd` is
+    /// scheduled at `end_time`. A subsequent `Release` before `end_time` cancels
+    /// `OnSliderEnd` in Argon (which adds Scale+Alpha transforms on release),
+    /// but leaves `OnSliderEnd` intact in Legacy (whose `OnSliderRelease` is empty).
+    #[test]
+    fn follow_circle_tail_leniency_release_matches_transform_overwrite_rules() {
+        use crate::game::{FollowEvent, FollowEventKind, NestedView};
+
+        let mut obj = test_slider(1);
+        obj.start_time = 1000.0;
+        obj.end_time = 2000.0;
+        obj.nested.push(NestedView {
+            kind: NestedKind::Tail,
+            time: 2000.0,
+            position: [300.0, 200.0],
+            span_index: 0,
+            path_progress: 1.0,
+            judged: Some((1964.0, HitResult::SliderTailHit)),
+        });
+        obj.follow_events = vec![
+            FollowEvent { time: 1000.0, kind: FollowEventKind::Press },
+            FollowEvent { time: 1980.0, kind: FollowEventKind::Release },
+            FollowEvent { time: 2000.0, kind: FollowEventKind::End },
+        ];
+
+        // Argon: Release at 1980ms overwrites Scale+Alpha and cancels End@2000ms,
+        // so at t = 2050ms it keeps expanding toward 2.4 * 1.2 instead of shrinking to 1.0.
+        let (as_2050, aa_2050) = argon_follow_circle_at(&obj, 2050.0);
+        let expected_as = value_at(2050.0, 1980.0, 2130.0, FOLLOW_AREA as f64, FOLLOW_AREA as f64 * 1.2, Easing::OutQuint);
+        let expected_aa = value_at(2050.0, 1980.0, 2130.0, 1.0, 0.0, Easing::OutQuint);
+        assert!((as_2050 - expected_as).abs() < 1e-6, "argon scale {as_2050} != {expected_as}");
+        assert!((aa_2050 - expected_aa).abs() < 1e-6, "argon alpha {aa_2050} != {expected_aa}");
+
+        // Legacy: OnSliderRelease is empty, so End@2000ms still runs (2.0 -> 1.6 Out, 1 -> 0 In).
+        let (ls_2100, la_2100) = legacy_follow_circle_at(&obj, 2100.0);
+        let expected_ls = value_at(2100.0, 2000.0, 2200.0, 2.0, 1.6, Easing::Out);
+        let expected_la = value_at(2100.0, 2000.0, 2200.0, 1.0, 0.0, Easing::In);
+        assert!((ls_2100 - expected_ls).abs() < 1e-6, "legacy scale {ls_2100} != {expected_ls}");
+        assert!((la_2100 - expected_la).abs() < 1e-6, "legacy alpha {la_2100} != {expected_la}");
+    }
+
+    /// `OnSliderTick` never modifies `Alpha`: after a `Break` (legacy) or
+    /// `Release` (argon), a later `Tick` must NOT make the backward scan seed
+    /// `alpha = 1.0`.
+    #[test]
+    fn follow_circle_tick_does_not_fabricate_alpha_after_break_or_release() {
+        use crate::game::{FollowEvent, FollowEventKind};
+
+        let mut obj = test_slider(1);
+        obj.start_time = 0.0;
+        obj.end_time = 2000.0;
+        obj.follow_events = vec![
+            FollowEvent { time: 0.0, kind: FollowEventKind::Press },
+            FollowEvent { time: 400.0, kind: FollowEventKind::Release },
+            FollowEvent { time: 420.0, kind: FollowEventKind::Break },
+            FollowEvent { time: 450.0, kind: FollowEventKind::Tick },
+            FollowEvent { time: 900.0, kind: FollowEventKind::Tick },
+        ];
+
+        let (_, aa) = argon_follow_circle_at(&obj, 950.0);
+        assert!(aa.abs() < 1e-6, "argon alpha after release+tick must remain 0, got {aa}");
+
+        let (_, la) = legacy_follow_circle_at(&obj, 950.0);
+        assert!(la.abs() < 1e-6, "legacy alpha after break+tick must remain 0, got {la}");
+    }
 }
 
 /// Slider ball rotation: `DrawableSliderBall.UpdateProgress` -
@@ -4829,19 +5242,29 @@ fn draw_approach_circle(
     let col = obj.colour.opacity(alpha as f32);
 
     // Legacy: the skin's `approachcircle` sprite at its authored size
-    // (`LegacyApproachCircle`, same tint and 4x -> 1x scaling).
+    // (`LegacyApproachCircle`, same tint and 4x -> 1x scaling, clamped to
+    // `OBJECT_DIMENSIONS * 2` = 256x256).
     if let Some(lg) = legacy
         && let Some(tex) = lg.approachcircle
     {
-        let w = tex.display_width() * obj.scale * m.pf * scale;
-        let h = tex.display_height() * obj.scale * m.pf * scale;
+        let w = tex.display_width().min(256.0) * obj.scale * m.pf * scale;
         if std::env::var("APPROACH_DEBUG").is_ok() {
             eprintln!(
                 "APPROACH obj={} t={} tex={}x{} adjust={} display={:.0} objscale={:.2} pf={:.2} scale={:.2} -> w={:.0} alpha={:.2}",
                 obj.index, t, tex.width, tex.height, tex.scale_adjust, tex.display_width(), obj.scale, m.pf, scale, w, alpha
             );
         }
-        list.image(assets.atlas, tex.region, centre, [w, h], 0.0, col, Blend::Alpha);
+        draw_legacy_sprite_clamped(
+            list,
+            assets.atlas,
+            tex,
+            centre,
+            obj.scale * m.pf * scale,
+            0.0,
+            col,
+            Blend::Alpha,
+            256.0,
+        );
         return;
     }
 
