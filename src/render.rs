@@ -705,21 +705,24 @@ fn fs_body_layer(in: VsOut) -> @location(0) vec4<f32> {
         let BORDER = 0.1875;
         let px = 0.75 / r;
         let ramp_a = 0.25 * clamp(position / SHADOW, 0.0, 1.0) * in.color2.a;
-        let shadow_col = vec4<f32>(0.0, 0.0, 0.0, ramp_a);
+        let shadow_pm = vec4<f32>(0.0, 0.0, 0.0, ramp_a);
+        let border_pm = vec4<f32>(in.color2.rgb * in.color2.a, in.color2.a);
         let w1 = smoothstep(SHADOW - px, SHADOW + px, position);
         let t = clamp((position - BORDER) / (1.0 - BORDER), 0.0, 1.0);
         let inner = vec3<f32>(in.local.x, in.local.y, in.uv.z);
-        let grad_col = vec4<f32>(mix(in.color.rgb, inner, t), in.color.a);
+        let grad_rgb = mix(in.color.rgb, inner, t);
+        let grad_pm = vec4<f32>(grad_rgb * in.color.a, in.color.a);
         let w2 = smoothstep(BORDER - px, BORDER + px, position);
-        let col = mix(mix(shadow_col, in.color2, w1), grad_col, w2);
-        let aa_a = aa(r - d) * col.a;
-        return vec4<f32>(col.rgb * aa_a, aa_a);
+        // Mix bands in premultiplied RGBA so alpha transitions (0.25 -> 1.0 -> 0.7)
+        // never produce a darkened halo at the shadow/border or border/track seam.
+        let pm = mix(mix(shadow_pm, border_pm, w1), grad_pm, w2);
+        return pm * aa(r - d);
     }
 
     let seam = clamp((d - (r - b)) / max(min(0.75, b), 1e-3) + 0.5, 0.0, 1.0);
-    let col = mix(in.color, in.color2, seam);
-    let alpha = aa(r - d) * col.a;
-    return vec4<f32>(col.rgb * alpha, alpha);
+    let body_pm = vec4<f32>(in.color.rgb * in.color.a, in.color.a);
+    let border_pm = vec4<f32>(in.color2.rgb * in.color2.a, in.color2.a);
+    return mix(body_pm, border_pm, seam) * aa(r - d);
 }
 "#;
 
