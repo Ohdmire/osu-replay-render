@@ -2223,23 +2223,29 @@ impl SceneState {
             } else if follow_alpha_now * slider_end_fade > 0.003 {
                 // Follow circle (under the ball): `ArgonFollowCircle` border 4
                 // scales with `this.Scale` (`follow_scale_now`), additive,
-                // modulated by parent slider's end fade.
+                // modulated by parent slider's end fade. In osu-framework
+                // (`sh_Masking.h`), the border band REPLACES `circleFill`
+                // rather than adding on top of it, so clip the inner `0.3 * fa`
+                // disc to `fr - border` to avoid a `1.3 * fa` additive double-fill
+                // on the border ring.
                 let fa = (follow_alpha_now * slider_end_fade) as f32;
                 let fr = 64.0 * obj.scale * follow_scale_now as f32 * m.pf;
-                let fcol = obj.colour;
-                list.disc(
-                    ball_pos_screen,
-                    fr,
-                    fcol.opacity(0.3 * fa),
-                    fcol.darken(0.5).opacity(0.3 * fa),
-                    Blend::Additive,
-                );
+                let border = 4.0 * s * follow_scale_now as f32;
+                let fcol_top = obj.colour;
+                let fcol_bot = fcol_top.darken(0.5);
+                let inner_r = (fr - border).max(0.0);
+                if inner_r > 0.1 {
+                    let inset = (border / (2.0 * fr.max(1e-6))).clamp(0.0, 0.5);
+                    let fill_top = Colour::lerp(fcol_top, fcol_bot, inset).opacity(0.3 * fa);
+                    let fill_bot = Colour::lerp(fcol_top, fcol_bot, 1.0 - inset).opacity(0.3 * fa);
+                    list.disc(ball_pos_screen, inner_r, fill_top, fill_bot, Blend::Additive);
+                }
                 list.ring(
                     ball_pos_screen,
                     fr,
-                    4.0 * s * follow_scale_now as f32,
-                    fcol.opacity(fa),
-                    fcol.darken(0.5).opacity(fa),
+                    border,
+                    fcol_top.opacity(fa),
+                    fcol_bot.opacity(fa),
                     Blend::Additive,
                 );
             }
@@ -4160,6 +4166,77 @@ SliderTickRate: 1
             "1000 frames on 5000-tick slider took {:?}",
             t0.elapsed()
         );
+    }
+
+    /// `ArgonFollowCircle` (`sh_Masking.h`): the 4-unit additive border band
+    /// replaces `circleFill` rather than stacking on top of it, so the inner
+    /// `0.3 * fa` disc must stop at `fr - border` (never `1.3 * fa` on the rim).
+    #[test]
+    fn argon_follow_circle_disc_does_not_overlap_additive_border() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,2,0,L|300:200,1,200
+";
+        let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+
+        let mut scene = SceneState::new(&game, 1280, 720);
+        let obj = &game.objects[0];
+        let mut list = DrawList::new();
+        // Mid-slider (t = 1400ms): follow circle is fully expanded (scale = FOLLOW_AREA, alpha = 1.0).
+        scene.draw_slider(&assets, &mut list, obj, 1400.0, 16.0);
+
+        let expected_fr = 64.0 * obj.scale * FOLLOW_AREA * scene.mapper.pf;
+        let expected_border = 4.0 * obj.scale * scene.mapper.pf * FOLLOW_AREA;
+        let expected_inner = expected_fr - expected_border;
+
+        // Locate the follow-circle additive ring (MODE_RING = 1.0, outer radius = expected_fr)
+        // and the immediately preceding inner disc (MODE_DISC = 2.0).
+        let ring_quad = list
+            .vertices
+            .chunks_exact(4)
+            .position(|q| (q[0].aux[0] - 1.0).abs() < 1e-4 && (q[0].aux[1] - expected_fr).abs() < 0.05)
+            .expect("expected ArgonFollowCircle ring quad");
+        assert!(ring_quad > 0, "expected inner disc quad immediately before follow-circle ring");
+        let disc = &list.vertices[(ring_quad - 1) * 4..ring_quad * 4];
+        let ring = &list.vertices[ring_quad * 4..(ring_quad + 1) * 4];
+
+        assert!((disc[0].aux[0] - 2.0).abs() < 1e-4, "expected MODE_DISC before ring");
+        assert!(
+            (disc[0].aux[1] - expected_inner).abs() < 0.05,
+            "inner disc radius {} must equal fr - border ({})",
+            disc[0].aux[1],
+            expected_inner
+        );
+        assert!((ring[0].aux[2] - expected_border).abs() < 0.05);
+        assert!((disc[0].color[3] - 0.3).abs() < 1e-3, "inner disc alpha should be 0.3");
+        assert!((ring[0].color[3] - 1.0).abs() < 1e-3, "border ring alpha should be 1.0");
     }
 }
 
