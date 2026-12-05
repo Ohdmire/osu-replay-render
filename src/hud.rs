@@ -217,16 +217,21 @@ impl ArgonHealthState {
         self.glow_bar_anim = Some((t, t + 250.0, self.glow_bar_value, value));
     }
 
-    fn update(&mut self, miss_times: &[f64], hit_times: &[f64], health: f64, t: f64) {
+    fn update(&mut self, miss_times: &[f64], hit_times: &[f64], health: f64, t: f64, rate: f64) {
+        // `HUDOverlay` runs on the real-time UI clock (1.0x), while timeline
+        // lookups (`miss_times`, `hit_times`) are in map-time `t`. Convert
+        // animation clocks/timestamps to real time `rt = t / rate`.
+        let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+        let rt = t / rate;
         let cold_start = !self.last_t.is_finite();
-        let seek_back = self.last_t.is_finite() && t < self.last_t;
+        let seek_back = self.last_t.is_finite() && rt < self.last_t;
         if seek_back {
             *self = Self::new();
         }
 
         // Cold seek directly into mid-song: snap directly to current health
         // instead of replaying the 3s opening animation.
-        if (cold_start || seek_back) && t > 3000.0 {
+        if (cold_start || seek_back) && rt > 3000.0 {
             self.health_bar_value = health;
             self.glow_bar_value = health;
             self.main_alpha = if health > 0.0 { 1.0 } else { 0.0 };
@@ -236,12 +241,12 @@ impl ArgonHealthState {
             self.init_done = true;
             self.miss_events_done = miss_times.partition_point(|&mt| mt <= t);
             self.hit_events_done = hit_times.partition_point(|&ht| ht <= t);
-            self.last_t = t;
+            self.last_t = rt;
             return;
         }
 
-        let dt = if self.last_t.is_finite() && t > self.last_t {
-            (t - self.last_t).min(100.0)
+        let dt = if self.last_t.is_finite() && rt > self.last_t {
+            (rt - self.last_t).min(100.0)
         } else {
             0.0
         };
@@ -253,7 +258,7 @@ impl ArgonHealthState {
             self.miss_events_done = miss_n;
         }
         let had_new_miss = miss_n > self.miss_events_done;
-        let last_miss_t = if had_new_miss { Some(miss_times[miss_n - 1]) } else { None };
+        let last_miss_t = if had_new_miss { Some(miss_times[miss_n - 1] / rate) } else { None };
         self.miss_events_done = miss_n;
         if had_new_miss {
             self.pending_miss = true;
@@ -264,15 +269,15 @@ impl ArgonHealthState {
             self.hit_events_done = hit_n;
         }
         let last_hit_t = if hit_n > self.hit_events_done {
-            Some(hit_times[hit_n - 1])
+            Some(hit_times[hit_n - 1] / rate)
         } else {
             None
         };
         self.hit_events_done = hit_n;
 
-        // 2. Fire scheduled 500ms miss-bar reset if due before/at `t`.
+        // 2. Fire scheduled 500ms miss-bar reset if due before/at `rt`.
         if let Some(reset_t) = self.miss_reset_at
-            && t >= reset_t
+            && rt >= reset_t
         {
             self.glow_bar_anim = Some((reset_t, reset_t + 300.0, self.glow_bar_value, health));
             self.finish_miss_display(reset_t, health);
@@ -282,18 +287,18 @@ impl ArgonHealthState {
         //    if real health leaves `initialHealthValue`.
         let current = if !self.init_done {
             if (health - initial_health).abs() > 1e-9 || initial_health <= 0.0 {
-                self.finish_initial_animation(t, health);
+                self.finish_initial_animation(rt, health);
                 health
             } else {
-                let elapsed = t.max(0.0);
+                let elapsed = rt.max(0.0);
                 let step = (elapsed / 150.0).floor() as i32;
                 let init_val = (elapsed / 3000.0 * initial_health).clamp(0.0, initial_health);
                 if step > self.init_last_step && step > 0 {
                     self.init_last_step = step;
-                    self.flash(t);
+                    self.flash(rt);
                 }
                 if init_val >= initial_health - 1e-9 {
-                    self.finish_initial_animation(t, initial_health);
+                    self.finish_initial_animation(rt, initial_health);
                     initial_health
                 } else {
                     init_val
@@ -312,10 +317,10 @@ impl ArgonHealthState {
         //    (also flush `pending_miss` if health dropped or hit 0 on miss).
         if (self.last_value - current).abs() > 0.001 || self.pending_miss {
             if current >= self.glow_bar_value {
-                self.finish_miss_display(t, current);
+                self.finish_miss_display(rt, current);
             }
             if self.pending_miss {
-                self.trigger_miss_display(last_miss_t.unwrap_or(t));
+                self.trigger_miss_display(last_miss_t.unwrap_or(rt));
                 self.pending_miss = false;
             }
             self.last_value = current;
@@ -323,14 +328,14 @@ impl ArgonHealthState {
 
         // 6. Active `TransformTo` animations on `healthBarValue` / `glowBarValue`.
         if let Some((a, b, from, to)) = self.health_bar_anim {
-            self.health_bar_value = value_at(t, a, b, from, to, Easing::OutQuint);
-            if t >= b {
+            self.health_bar_value = value_at(rt, a, b, from, to, Easing::OutQuint);
+            if rt >= b {
                 self.health_bar_anim = None;
             }
         }
         if let Some((a, b, from, to)) = self.glow_bar_anim {
-            self.glow_bar_value = value_at(t, a, b, from, to, Easing::OutQuint);
-            if t >= b {
+            self.glow_bar_value = value_at(rt, a, b, from, to, Easing::OutQuint);
+            if rt >= b {
                 self.glow_bar_anim = None;
             }
         }
@@ -351,7 +356,7 @@ impl ArgonHealthState {
 
         self.main_alpha = damp(self.main_alpha, if current > 0.0 { 1.0 } else { 0.0 }, 40.0);
         self.glow_alpha = damp(self.glow_alpha, if self.glow_bar_value > 0.0 { 1.0 } else { 0.0 }, 40.0);
-        self.last_t = t;
+        self.last_t = rt;
     }
 }
 
@@ -535,11 +540,13 @@ impl<'a> CounterDraw<'a> {
 }
 
 /// Stateless exact `ArgonKeyCounter` evaluator (`ArgonKeyCounter.cs:114-138`):
-/// returns `(indicator_alpha, indicator_y_off, name_white_mix)` at time `t` from
-/// the exact per-key replay transitions. Zero allocations, `O(log F)` lookup +
-/// bounded backward scan to the last settled gap (`>= 250ms` off / `>= 70ms` on).
-pub(crate) fn argon_key_state_at(transitions: &[KeyTransition], t: f64) -> (f64, f64, f64) {
+/// returns `(indicator_alpha, indicator_y_off, name_white_mix)` at map time `t`
+/// (with real-time UI clock `rt = t / rate`) from exact per-key replay transitions.
+/// Zero allocations, `O(log F)` lookup + bounded backward scan to the last
+/// settled gap (`>= 250ms` off / `>= 70ms` on real time).
+pub(crate) fn argon_key_state_at(transitions: &[KeyTransition], t: f64, rate: f64) -> (f64, f64, f64) {
     const MAX_BACK: usize = 32;
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
     let end = transitions.partition_point(|e| e.time <= t);
     if end == 0 {
         return (0.5, 0.0, 0.0);
@@ -550,7 +557,7 @@ pub(crate) fn argon_key_state_at(transitions: &[KeyTransition], t: f64) -> (f64,
     let mut seed = (0.5, 0.0, 0.0);
     while start > floor {
         let prev = transitions[start - 1];
-        let gap = transitions[start].time - prev.time;
+        let gap = (transitions[start].time - prev.time) / rate;
         if prev.pressed && gap >= 70.0 {
             seed = (1.0, 4.0, 1.0);
             break;
@@ -564,44 +571,49 @@ pub(crate) fn argon_key_state_at(transitions: &[KeyTransition], t: f64) -> (f64,
         seed = if transitions[floor - 1].pressed { (1.0, 4.0, 1.0) } else { (0.5, 0.0, 0.0) };
     }
 
+    let rt = t / rate;
     let (mut alpha, mut y_off, mut name_mix) = seed;
     for i in start..end {
         let ev = transitions[i];
-        let next_t = if i + 1 < end { transitions[i + 1].time } else { t };
+        let ev_t = ev.time / rate;
+        let next_t = if i + 1 < end { transitions[i + 1].time / rate } else { rt };
         if ev.pressed {
-            alpha = value_at(next_t, ev.time, ev.time + 10.0, alpha, 1.0, Easing::OutQuint);
-            y_off = value_at(next_t, ev.time + 10.0, ev.time + 70.0, 0.0, 4.0, Easing::OutQuint);
-            name_mix = value_at(next_t, ev.time, ev.time + 10.0, name_mix, 1.0, Easing::OutQuint);
+            alpha = value_at(next_t, ev_t, ev_t + 10.0, alpha, 1.0, Easing::OutQuint);
+            y_off = value_at(next_t, ev_t + 10.0, ev_t + 70.0, 0.0, 4.0, Easing::OutQuint);
+            name_mix = value_at(next_t, ev_t, ev_t + 10.0, name_mix, 1.0, Easing::OutQuint);
         } else {
-            alpha = value_at(next_t, ev.time, ev.time + 250.0, alpha, 0.5, Easing::OutQuart);
-            y_off = value_at(next_t, ev.time, ev.time + 250.0, y_off, 0.0, Easing::OutQuart);
-            name_mix = value_at(next_t, ev.time, ev.time + 200.0, name_mix, 0.0, Easing::OutQuart);
+            alpha = value_at(next_t, ev_t, ev_t + 250.0, alpha, 0.5, Easing::OutQuart);
+            y_off = value_at(next_t, ev_t, ev_t + 250.0, y_off, 0.0, Easing::OutQuart);
+            name_mix = value_at(next_t, ev_t, ev_t + 200.0, name_mix, 0.0, Easing::OutQuart);
         }
     }
     (alpha, y_off, name_mix)
 }
 
 /// Stateless exact `LegacyKeyCounter` evaluator (`LegacyKeyCounter.cs:102-131`):
-/// returns `(pressed, scale, count, name_alpha, count_alpha)` at time `t`.
-pub(crate) fn legacy_key_state_at(transitions: &[KeyTransition], t: f64) -> (bool, f32, u32, f32, f32) {
+/// returns `(pressed, scale, count, name_alpha, count_alpha)` at map time `t`
+/// (with real-time UI clock `rt = t / rate`).
+pub(crate) fn legacy_key_state_at(transitions: &[KeyTransition], t: f64, rate: f64) -> (bool, f32, u32, f32, f32) {
     const MAX_BACK: usize = 32;
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
     let end = transitions.partition_point(|e| e.time <= t);
     if end == 0 {
         return (false, 1.0, 0, 1.0, 0.0);
     }
 
+    let rt = t / rate;
     let pressed = end % 2 == 1;
     let count = ((end + 1) / 2) as u32;
-    let first_t = transitions[0].time;
-    let name_alpha = value_at(t, first_t, first_t + 160.0, 1.0, 0.0, Easing::Out) as f32;
-    let count_alpha = value_at(t, first_t, first_t + 160.0, 0.0, 1.0, Easing::Out) as f32;
+    let first_t = transitions[0].time / rate;
+    let name_alpha = value_at(rt, first_t, first_t + 160.0, 1.0, 0.0, Easing::Out) as f32;
+    let count_alpha = value_at(rt, first_t, first_t + 160.0, 0.0, 1.0, Easing::Out) as f32;
 
     let floor = end.saturating_sub(MAX_BACK);
     let mut start = end - 1;
     let mut scale = 1.0;
     while start > floor {
         let prev = transitions[start - 1];
-        if transitions[start].time - prev.time >= 160.0 {
+        if (transitions[start].time - prev.time) / rate >= 160.0 {
             scale = if prev.pressed { 0.8 } else { 1.0 };
             break;
         }
@@ -613,9 +625,10 @@ pub(crate) fn legacy_key_state_at(transitions: &[KeyTransition], t: f64) -> (boo
 
     for i in start..end {
         let ev = transitions[i];
-        let next_t = if i + 1 < end { transitions[i + 1].time } else { t };
+        let ev_t = ev.time / rate;
+        let next_t = if i + 1 < end { transitions[i + 1].time / rate } else { rt };
         let target = if ev.pressed { 0.8 } else { 1.0 };
-        scale = value_at(next_t, ev.time, ev.time + 160.0, scale, target, Easing::Out);
+        scale = value_at(next_t, ev_t, ev_t + 160.0, scale, target, Easing::Out);
     }
 
     (pressed, scale as f32, count, name_alpha, count_alpha)
@@ -779,10 +792,16 @@ impl HudState {
             return;
         }
 
+        // `HUDOverlay` lives under `GameplayClockContainer` without overriding
+        // `Clock`, so every HUD animation/transform runs on the real-time UI
+        // clock (`rt = t / rate`) while timeline lookups stay in map time `t`.
+        let rate = if game.rate.is_finite() && game.rate > 0.0 { game.rate } else { 1.0 };
+        let rt = t / rate;
+
         // `FailingLayer` (first child of `HUDOverlay`, behind HUD counters
         // and health bar): additive red screen-edge glow below 20% HP.
         let health = health_at(game, t);
-        self.draw_failing_layer(list, m, health, t);
+        self.draw_failing_layer(list, m, health, rt);
 
         // Latest score state at/before t (full judgement timeline).
         let mut score = 0i64;
@@ -810,11 +829,11 @@ impl HudState {
         let legacy_keys = use_legacy && self.legacy.as_ref().is_some_and(|l| l.input_bg.is_some() || l.input_key.is_some());
 
         // --- Score counter --------------------------------------------------
-        self.score.set(score as f64, t);
-        self.score.update(t);
+        self.score.set(score as f64, rt);
+        self.score.update(rt);
 
         if legacy_score {
-            self.draw_legacy_score(assets, list, m, score, t);
+            self.draw_legacy_score(assets, list, m, score, rt);
         } else {
             // Wedge pieces (380x72, shear 0.8, #66CCFF 0->0.25 gradient, two
             // pieces offset by (4,5), positioned at (-50,15) virtual).
@@ -841,10 +860,10 @@ impl HudState {
         // Exact ArgonAccuracyCounter layout: a horizontal FillFlow of
         // [whole (full)], [".##" scale 0.5, margin-top 4], ["%" (full)],
         // all TOP-aligned; anchored TopRight at virtual (1024-20, 20).
-        self.acc.set(accuracy * 100.0, t);
-        self.acc.update(t);
+        self.acc.set(accuracy * 100.0, rt);
+        self.acc.update(rt);
         if legacy_acc {
-            self.draw_legacy_accuracy(assets, list, m, accuracy, t);
+            self.draw_legacy_accuracy(assets, list, m, accuracy, rt);
         } else {
             let acc_cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * m.virt };
             // `accuracy.Position = (-20, 20)` with Anchor/Origin TopRight:
@@ -884,8 +903,8 @@ impl HudState {
         if self.pp_display && !game.pp_events.is_empty() {
             let v = m.virt;
             let pp = crate::pp::pp_at(&game.pp_events, t);
-            self.pp.set(pp.round(), t);
-            self.pp.update(t);
+            self.pp.set(pp.round(), rt);
+            self.pp.update(rt);
 
             // `new ArgonPerformancePointsCounter { Scale = new Vector2(0.8f) }`:
             // the whole counter renders at 0.8x the base counter size.
@@ -943,42 +962,43 @@ impl HudState {
             self.l_combo = LegacyCombo::new();
         }
         for ev in &game.score_events[self.combo_events_done..ev_n] {
+            let ev_rt = ev.time / rate;
             if legacy_combo {
-                self.l_combo.tick(ev.time);
-                self.l_combo.update(ev.combo, ev.time);
+                self.l_combo.tick(ev_rt);
+                self.l_combo.update(ev.combo, ev_rt);
             } else if ev.combo != self.last_combo {
                 let scale_at_ev = match self.combo_scale_anim {
-                    Some((a, b, from, to, e)) => value_at(ev.time, a, b, from, to, e),
+                    Some((a, b, from, to, e)) => value_at(ev_rt, a, b, from, to, e),
                     None => 1.0,
                 };
                 let increase = ev.combo > self.last_combo;
                 let is_miss = self.last_combo > 1 && ev.combo == 0;
                 let new_scale = (scale_at_ev * if increase { 1.1 } else { 0.8 }).clamp(0.6, 1.4);
                 let dur = if is_miss { 2000.0 } else { 500.0 };
-                self.combo_scale_anim = Some((ev.time, ev.time + dur, new_scale, 1.0, Easing::OutQuint));
+                self.combo_scale_anim = Some((ev_rt, ev_rt + dur, new_scale, 1.0, Easing::OutQuint));
                 self.combo_scale_now = new_scale;
                 if is_miss {
-                    self.combo_flash = Some(ev.time);
+                    self.combo_flash = Some(ev_rt);
                 }
-                self.combo_roll.update(ev.time);
-                self.combo_roll.set(ev.combo as f64, ev.time);
+                self.combo_roll.update(ev_rt);
+                self.combo_roll.set(ev.combo as f64, ev_rt);
                 self.last_combo = ev.combo;
-                self.last_combo_time = ev.time;
+                self.last_combo_time = ev_rt;
             }
         }
         self.combo_events_done = ev_n;
         if legacy_combo {
-            self.draw_legacy_combo(assets, list, m, t);
+            self.draw_legacy_combo(assets, list, m, rt);
         } else {
             let combo_scale = match self.combo_scale_anim {
-                Some((a, b, from, to, e)) => value_at(t, a, b, from, to, e),
+                Some((a, b, from, to, e)) => value_at(rt, a, b, from, to, e),
                 None => 1.0,
             };
             self.combo_scale_now = combo_scale;
             // Displayed-count roll (`RollingCounter<int>`:
             // `TransformTo(DisplayedCount, value, 250, OutQuad)`).
-            self.combo_roll.set(combo as f64, t);
-            self.combo_roll.update(t);
+            self.combo_roll.set(combo as f64, rt);
+            self.combo_roll.update(rt);
 
             // Visible from the start (lazer draws "0x" before the first
             // object; nothing hides the counter at 0). Component Scale 1.3
@@ -996,8 +1016,8 @@ impl HudState {
             // the scale ease (2000ms). Affects both the "COMBO" label and the
             // digits; survives later combo increases.
             let col = match self.combo_flash {
-                Some(ft) if t < ft + 2000.0 => {
-                    let f = value_at(t, ft, ft + 2000.0, 1.0, 0.0, Easing::OutQuint) as f32;
+                Some(ft) if rt < ft + 2000.0 => {
+                    let f = value_at(rt, ft, ft + 2000.0, 1.0, 0.0, Easing::OutQuint) as f32;
                     Colour::lerp_linear(Colour::WHITE, Colour::from_hex(0xFF0000), f)
                 }
                 _ => Colour::WHITE,
@@ -1122,15 +1142,15 @@ impl HudState {
 
         // --- Health bar ------------------------------------------------------------
         if legacy_health {
-            self.draw_legacy_health(game, assets, list, m, health, t);
+            self.draw_legacy_health(game, assets, list, m, health, t, rate);
         } else {
-            self.draw_argon_health(game, list, m, health, t);
+            self.draw_argon_health(game, list, m, health, t, rate);
         }
 
 
         // --- Unstable rate bar (skin style, bottom centre) ------------------------
         if self.ur_bar {
-            self.draw_ur_bar(game, assets, list, m, t);
+            self.draw_ur_bar(game, assets, list, m, t, rate);
         }
 
         // --- Live hit-offset heatmap (`AccuracyHeatmap` overlay) ------------------
@@ -1141,9 +1161,9 @@ impl HudState {
         // --- Key overlay (Z/X/C tap display) ---------------------------------------
         if self.key_overlay && std::env::var("NO_KEYS").is_err() {
             if legacy_keys {
-                self.draw_legacy_keys(game, assets, list, m, t);
+                self.draw_legacy_keys(game, assets, list, m, t, rate);
             } else {
-                self.draw_key_overlay(game, assets, list, m, t);
+                self.draw_key_overlay(game, assets, list, m, t, rate);
             }
         }
     }
@@ -1159,7 +1179,7 @@ impl HudState {
     /// press count (Exo 2 Bold 21) and a top indicator line (4.5 tall, alpha
     /// 0.5 idle) that brightens over 10ms and slides down 4 units over 60ms
     /// OutQuint while held, easing back over 250ms OutQuart on release.
-    fn draw_key_overlay(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, m: &Mapper, t: f64) {
+    fn draw_key_overlay(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, m: &Mapper, t: f64, rate: f64) {
         const COUNTER_W: f32 = 52.5;
         const COUNTER_H: f32 = 45.0;
         const SPACING: f32 = 2.0;
@@ -1186,7 +1206,7 @@ impl HudState {
 
             // Indicator line + key name colour (`ArgonKeyCounter.Activate` / `Deactivate`),
             // evaluated statelessly from the exact replay-frame transition timeline.
-            let (alpha, y_off, f) = argon_key_state_at(&game.key_transitions[k], t);
+            let (alpha, y_off, f) = argon_key_state_at(&game.key_transitions[k], t, rate);
             let r = LINE_H * 0.5 * m.virt;
             let cy = y0 + r + y_off as f32 * m.virt;
             list.capsule(
@@ -1269,14 +1289,27 @@ impl HudState {
         crate::results::draw_accuracy_heatmap(list, m, assets, [cx, cy], side, &events, false);
     }
 
-    fn draw_ur_bar(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, m: &Mapper, t: f64) {
+    fn draw_ur_bar(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, m: &Mapper, t: f64, rate: f64) {
+        let rt = t / rate;
         let n = game.ur_events.partition_point(|e| e.time <= t);
+        if n < self.ur_processed {
+            // Backward seek: reset incremental UR bar state cleanly.
+            self.ur_processed = 0;
+            self.ur_ema = 0.0;
+            self.ur_arrow_anim = None;
+            self.ur_first_t = None;
+        }
         if n == 0 {
             return; // no timed hits yet
         }
         let last = game.ur_events[n - 1];
-        let (great, ok, meh) = game.hit_windows;
-        let meh = meh.max(1.0);
+        // `UrEvent.offset` is `time_offset / rate` (real-time ms). Divide the
+        // map-time hit windows by `rate` as well so ticks and EMA land in the
+        // exact judgement band (`offset / (meh / rate) == time_offset / meh`,
+        // matching lazer `BarHitErrorMeter.cs:424, 435`).
+        let great = game.hit_windows.0 / rate;
+        let ok = game.hit_windows.1 / rate;
+        let meh = (game.hit_windows.2 / rate).max(1.0);
 
         // Consume new judgements: update the floating average and retarget
         // the arrow (`OnNewJudgement`: arrow.MoveToY(..., 800, OutQuint)).
@@ -1284,15 +1317,15 @@ impl HudState {
             for e in &game.ur_events[self.ur_processed..n] {
                 self.ur_ema = self.ur_ema * 0.9 + e.offset * 0.1;
             }
-            let newest = game.ur_events[n - 1].time;
+            let newest = game.ur_events[n - 1].time / rate;
             let from = self.ur_arrow_ms_at(newest);
             self.ur_arrow_anim = Some((newest, from, self.ur_ema));
             self.ur_processed = n;
             if self.ur_first_t.is_none() {
-                self.ur_first_t = Some(game.ur_events[0].time);
+                self.ur_first_t = Some(game.ur_events[0].time / rate);
             }
         }
-        let ft = self.ur_first_t.unwrap_or(t);
+        let ft = self.ur_first_t.unwrap_or(rt);
 
         // Virtual-space layout (lazer HUD units: strip 14, spine 2, chevron
         // 8, centre marker 8, tick thickness 4, half width spans the meh
@@ -1304,9 +1337,9 @@ impl HudState {
         let px = |ms: f64, scale: f32| -> f32 { (ms / meh).clamp(-1.0, 1.0) as f32 * half_w * scale };
 
         // Axis growth (ResizeHeightTo(1, 800, OutQuint) from the first hit)
-        // and fade-in (FadeTo(1, 500, OutQuint)).
-        let grow = value_at(t, ft, ft + 800.0, 0.0, 1.0, Easing::OutQuint) as f32;
-        let axis_a = value_at(t, ft, ft + 500.0, 0.0, 1.0, Easing::OutQuint) as f32;
+        // and fade-in (FadeTo(1, 500, OutQuint)) on real-time UI clock `rt`.
+        let grow = value_at(rt, ft, ft + 800.0, 0.0, 1.0, Easing::OutQuint) as f32;
+        let axis_a = value_at(rt, ft, ft + 500.0, 0.0, 1.0, Easing::OutQuint) as f32;
         let spine_r = 1.0 * m.virt; // bar_width 2
         fn band(list: &mut DrawList, cx: f32, cy: f32, x0: f32, x1: f32, r: f32, col: Colour) {
             list.capsule(
@@ -1356,8 +1389,8 @@ impl HudState {
 
         // Centre marker (Circle style): Great-coloured disc behind the ticks,
         // darkened half-size disc in front; pops in with an elastic scale.
-        let marker_a = value_at(t, ft, ft + 500.0, 0.0, 1.0, Easing::OutQuint) as f32;
-        let marker_s = value_at(t, ft, ft + 1000.0, 0.0, 1.0, Easing::OutElasticHalf) as f32;
+        let marker_a = value_at(rt, ft, ft + 500.0, 0.0, 1.0, Easing::OutQuint) as f32;
+        let marker_s = value_at(rt, ft, ft + 1000.0, 0.0, 1.0, Easing::OutElasticHalf) as f32;
         let outer_r = 4.0 * m.virt * marker_s; // centre_marker_size 8
         if marker_a > 0.003 && outer_r > 0.1 {
             list.disc(centre, outer_r, col_great.opacity(marker_a), col_great.opacity(marker_a), Blend::Alpha);
@@ -1367,7 +1400,7 @@ impl HudState {
         // fade to 0.6 over 100ms then out over 5000ms while shrinking across.
         let start = n.saturating_sub(50); // max_concurrent_judgements
         for e in &game.ur_events[start..n] {
-            let x = t - e.time;
+            let x = rt - e.time / rate;
             if x < 0.0 || x > 5100.0 {
                 continue;
             }
@@ -1400,9 +1433,9 @@ impl HudState {
 
         // Moving-average chevron arrow (`arrowContainer`: delayed 450ms,
         // fades in 250ms; slides 800ms OutQuint to each new EMA).
-        let arrow_a = value_at(t, ft + 450.0, ft + 700.0, 0.0, 1.0, Easing::OutQuint) as f32;
+        let arrow_a = value_at(rt, ft + 450.0, ft + 700.0, 0.0, 1.0, Easing::OutQuint) as f32;
         if arrow_a > 0.003 {
-            let ms = self.ur_arrow_ms_at(t);
+            let ms = self.ur_arrow_ms_at(rt);
             let ax = centre[0] + px(ms, 1.0);
             let ay = cy + 13.0 * m.virt; // below the strip, pointing up at it
             draw_chevron(
@@ -1418,7 +1451,7 @@ impl HudState {
         }
 
         // Early/late labels at the ends (`recreateLabels`, text style).
-        let label_a = value_at(t, ft, ft + 500.0, 0.0, 1.0, Easing::Linear) as f32 * 0.5;
+        let label_a = value_at(rt, ft, ft + 500.0, 0.0, 1.0, Easing::Linear) as f32 * 0.5;
         if label_a > 0.004 {
             let ey = cy;
             draw_ttf_text(list, assets.atlas, assets.semibold, false, "EARLY", [centre[0] - half_w - 30.0 * m.virt, ey], 10.0 * m.virt, Colour::WHITE.opacity(label_a), 1.0 * m.virt, Blend::Alpha);
@@ -1518,8 +1551,9 @@ impl HudState {
         );
     }
 
-    fn draw_argon_health(&mut self, game: &GameData, list: &mut DrawList, m: &Mapper, health: f64, t: f64) {
-        self.argon_hp.update(&game.miss_times, &game.hit_times, health, t);
+    fn draw_argon_health(&mut self, game: &GameData, list: &mut DrawList, m: &Mapper, health: f64, t: f64, rate: f64) {
+        self.argon_hp.update(&game.miss_times, &game.hit_times, health, t, rate);
+        let rt = t / rate;
 
         let v = m.virt;
 
@@ -1549,8 +1583,8 @@ impl HudState {
         let glow_a = self.argon_hp.glow_alpha.clamp(0.0, 1.0) as f32;
         if glow_a > 0.003 {
             let glow_tl = m.virt([20.0, -10.0]);
-            let bar_col = self.argon_hp.bar_colour.eval(t);
-            let glow_col = self.argon_hp.glow_colour.eval(t);
+            let bar_col = self.argon_hp.bar_colour.eval(rt);
+            let glow_col = self.argon_hp.glow_colour.eval(rt);
             list.argon_health_bar(
                 glow_tl,
                 [360.0 * v, 110.0 * v],
@@ -2213,7 +2247,8 @@ impl HudState {
     /// ki/kidanger/kidanger2 at 0.5/0.2. Successful hits flash the marker
     /// (scale → 2.0 epic / 1.6 normal, 120ms Out) and bulge it; health
     /// gains also bulge it (`1.2 → 0.8`, 150ms linear).
-    fn draw_legacy_health(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, m: &Mapper, hp: f64, t: f64) {
+    fn draw_legacy_health(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, m: &Mapper, hp: f64, t: f64, rate: f64) {
+        let rt = t / rate;
         // Snapshot the skin pieces (cheap: textures are Copy handles, the
         // animation a small frame vec) so the health state can be mutated
         // below without aliasing `self.legacy`.
@@ -2235,7 +2270,7 @@ impl HudState {
 
         let v = m.virt;
         let state = &mut self.l_health;
-        if state.last_t.is_finite() && t < state.last_t {
+        if state.last_t.is_finite() && rt < state.last_t {
             state.bulge = None;
             state.flash = None;
             state.hits_done = game.hit_times.partition_point(|&ht| ht <= t);
@@ -2248,14 +2283,14 @@ impl HudState {
             state.hits_done = hit_n;
         }
         if hit_n > state.hits_done {
-            let ht = game.hit_times[hit_n - 1];
+            let ht = game.hit_times[hit_n - 1] / rate;
             state.flash = Some((ht, hp >= 0.5));
             state.bulge = Some(ht);
             state.hits_done = hit_n;
         }
         // `HealthChanged(increase)`: gains also bulge the marker.
         if hp > state.prev_hp + 0.001 {
-            state.bulge = Some(t);
+            state.bulge = Some(rt);
         }
         state.prev_hp = hp;
 
@@ -2267,14 +2302,14 @@ impl HudState {
         // Fill: animated frame (`LegacyFill`'s scorebar-colour animation),
         // masked to the smoothed HP width. The per-frame width tween is
         // `Interpolation.ValueAt(ElapsedFrameTime clamped 200, width,
-        // hp·max, 0, 200, OutQuint)`.
+        // hp·max, 0, 200, OutQuint)` on the real-time UI clock `rt`.
         let (off_x, off_y) = if new_style { (7.5 * 1.6, 7.8 * 1.6) } else { (3.0 * 1.6, 10.0 * 1.6) };
-        let frame = fill_anim.frame_at(t);
+        let frame = fill_anim.frame_at(rt);
         let max_w = frame.display_width() as f64;
         let fill_h = frame.display_height() * v;
-        let dt = if state.last_t.is_finite() && t > state.last_t { (t - state.last_t).clamp(0.0, 200.0) } else { 200.0 };
+        let dt = if state.last_t.is_finite() && rt > state.last_t { (rt - state.last_t).clamp(0.0, 200.0) } else { 200.0 };
         state.fill_w = value_at(dt, 0.0, 200.0, state.fill_w, hp * max_w, Easing::OutQuint);
-        state.last_t = t;
+        state.last_t = rt;
         let frac = if max_w > 0.0 { (state.fill_w / max_w).clamp(0.0, 1.0) } else { 0.0 };
 
         let fill_x = off_x * v;
@@ -2305,7 +2340,7 @@ impl HudState {
         // Bulge animation factor (`Main.ScaleTo(1.2f).Then().ScaleTo(0.8f, 150)`):
         // once bulged, settles at 0.8 (does not snap back to 1.0).
         let bulge_s = match state.bulge {
-            Some(b) if t >= b => value_at(t - b, 0.0, 150.0, 1.2, 0.8, Easing::Linear) as f32,
+            Some(b) if rt >= b => value_at(rt - b, 0.0, 150.0, 1.2, 0.8, Easing::Linear) as f32,
             _ => 1.0,
         };
 
@@ -2335,7 +2370,7 @@ impl HudState {
             // only `Main` is tinted by `getFillColour`, so low-HP flashes don't
             // turn black; scale 1 → 2 epic / 1.6 normal, FadeOutFromOne, 120ms Out).
             if let Some((start, epic)) = state.flash {
-                let x = t - start;
+                let x = rt - start;
                 if x >= 0.0 && x < 120.0 {
                     let a = value_at(x, 0.0, 120.0, 1.0, 0.0, Easing::Out) as f32;
                     let s = value_at(x, 0.0, 120.0, 1.0, if epic { 2.0 } else { 1.6 }, Easing::Out) as f32;
@@ -2363,7 +2398,7 @@ impl HudState {
     /// the cumulative press count (`ScoreEntry` font), tinted
     /// `InputOverlayText`; the box squashes to 0.75 while pressed and the
     /// first two keys light up #ffde00, the third #f8009e.
-    fn draw_legacy_keys(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, m: &Mapper, t: f64) {
+    fn draw_legacy_keys(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, m: &Mapper, t: f64, rate: f64) {
         let v = m.virt;
 
         const BOX: f32 = 46.0;
@@ -2371,7 +2406,7 @@ impl HudState {
 
         // Stateless exact evaluation per key (`LegacyKeyCounter.cs:102-131`).
         let rows: [(bool, f32, u32, f32, f32); 3] =
-            std::array::from_fn(|k| legacy_key_state_at(&game.key_transitions[k], t));
+            std::array::from_fn(|k| legacy_key_state_at(&game.key_transitions[k], t, rate));
 
         // Draw with the skin borrow.
         let Some(hud) = self.legacy.as_ref() else { return };
@@ -2471,7 +2506,7 @@ mod tests {
     fn argon_health_miss_hold_release_and_recovery() {
         let mut hp = ArgonHealthState::new();
         // Start mid-song at 0.8 HP (snaps past initial fill).
-        hp.update(&[], &[], 0.8, 5000.0);
+        hp.update(&[], &[], 0.8, 5000.0, 1.0);
         assert!((hp.health_bar_value - 0.8).abs() < 1e-6);
         assert!((hp.glow_bar_value - 0.8).abs() < 1e-6);
         assert!(!hp.displaying_miss());
@@ -2480,7 +2515,7 @@ mod tests {
         // barColour & glowColour switch to red.
         let misses = [5100.0];
         let hits = [5200.0];
-        hp.update(&misses, &[], 0.5, 5100.0);
+        hp.update(&misses, &[], 0.5, 5100.0, 1.0);
         assert!(hp.displaying_miss());
         assert!((hp.glow_bar_value - 0.8).abs() < 1e-6);
         let gc0 = hp.glow_colour.eval(5100.0);
@@ -2491,7 +2526,7 @@ mod tests {
         // (`if (!displayingMiss)`), and glowBarValue stays frozen while
         // healthBarValue damps down toward 0.5.
         for ms in (5116..=5580).step_by(16) {
-            hp.update(&misses, &hits, 0.5, ms as f64);
+            hp.update(&misses, &hits, 0.5, ms as f64, 1.0);
         }
         assert!(hp.displaying_miss());
         assert!((hp.glow_bar_value - 0.8).abs() < 1e-6);
@@ -2503,9 +2538,9 @@ mod tests {
 
         // At t = 5600 (+500ms), miss display finishes: glowBarValue eases to
         // 0.5 over 300ms OutQuint, and bar/glow colours ease back over 300ms In.
-        hp.update(&misses, &hits, 0.5, 5600.0);
+        hp.update(&misses, &hits, 0.5, 5600.0, 1.0);
         assert!(!hp.displaying_miss());
-        hp.update(&misses, &hits, 0.5, 5950.0);
+        hp.update(&misses, &hits, 0.5, 5950.0, 1.0);
         assert!((hp.glow_bar_value - 0.5).abs() < 0.02);
         let bc_done = hp.bar_colour.eval(5950.0);
         let gc_done = hp.glow_colour.eval(5950.0);
@@ -2517,13 +2552,13 @@ mod tests {
     #[test]
     fn argon_health_zero_hp_keeps_red_miss_colour() {
         let mut hp = ArgonHealthState::new();
-        hp.update(&[], &[], 0.3, 5000.0);
+        hp.update(&[], &[], 0.3, 5000.0, 1.0);
         let misses = [5100.0];
-        hp.update(&misses, &[], 0.0, 5100.0);
+        hp.update(&misses, &[], 0.0, 5100.0, 1.0);
         assert!(hp.displaying_miss());
         // After 500ms at 0 HP, `finishMissDisplay` sees `Current == 0` so it
         // does NOT restore bar/glow colour back to white/cyan.
-        hp.update(&misses, &[], 0.0, 5650.0);
+        hp.update(&misses, &[], 0.0, 5650.0, 1.0);
         assert!(!hp.displaying_miss());
         let gc = hp.glow_colour.eval(6000.0);
         assert!(gc.r > 0.95 && gc.g < 0.01 && gc.b < 0.01);
@@ -2532,9 +2567,9 @@ mod tests {
     #[test]
     fn argon_health_hit_flash_pulses_white_and_recovers() {
         let mut hp = ArgonHealthState::new();
-        hp.update(&[], &[], 0.9, 5000.0);
+        hp.update(&[], &[], 0.9, 5000.0, 1.0);
         let hits = [5100.0];
-        hp.update(&[], &hits, 0.9, 5100.0);
+        hp.update(&[], &hits, 0.9, 5100.0, 1.0);
         let peak = hp.glow_colour.eval(5130.0);
         assert!(peak.r > 0.99 && peak.g > 0.99 && peak.b > 0.99 && peak.a > 0.99);
         let settled = hp.glow_colour.eval(5450.0);
@@ -2630,29 +2665,135 @@ mod tests {
 
         // Argon: at 1005ms (5ms into first tap), y_off is still 0.0 (10ms delay),
         // so releasing at 1005ms must NOT jump y_off to 4.0!
-        let (a_1005, y_1005, _) = argon_key_state_at(&tr[0], 1005.0);
+        let (a_1005, y_1005, _) = argon_key_state_at(&tr[0], 1005.0, 1.0);
         assert_eq!(y_1005, 0.0);
         assert!(a_1005 > 0.5 && a_1005 < 1.0);
-        let (_, y_1008, _) = argon_key_state_at(&tr[0], 1008.0);
+        let (_, y_1008, _) = argon_key_state_at(&tr[0], 1008.0, 1.0);
         assert_eq!(y_1008, 0.0, "releasing during 10ms delay stays at y_off=0");
 
         // Second press at 1010ms, released at 1050ms (30ms into the 60ms slide):
-        let (_, y_at_rel, _) = argon_key_state_at(&tr[0], 1050.0);
+        let (_, y_at_rel, _) = argon_key_state_at(&tr[0], 1050.0, 1.0);
         let expected_y_at_rel = value_at(1050.0, 1020.0, 1080.0, 0.0, 4.0, Easing::OutQuint);
         assert!((y_at_rel - expected_y_at_rel).abs() < 1e-12);
         // 50ms after release, y_off eases from actual y_at_rel -> 0 (not 4.0 -> 0).
-        let (_, y_after, _) = argon_key_state_at(&tr[0], 1100.0);
+        let (_, y_after, _) = argon_key_state_at(&tr[0], 1100.0, 1.0);
         let expected_y_after = value_at(1100.0, 1050.0, 1300.0, expected_y_at_rel, 0.0, Easing::OutQuart);
         assert!((y_after - expected_y_after).abs() < 1e-12);
 
         // Legacy: count = 2 at 1050ms, continuous scale (no snap to 0.8 on release),
         // and 160ms Out cross-fade from first press (1000ms).
-        let (pressed, scale_rel, count, name_a, count_a) = legacy_key_state_at(&tr[0], 1050.0);
+        let (pressed, scale_rel, count, name_a, count_a) = legacy_key_state_at(&tr[0], 1050.0, 1.0);
         assert!(!pressed);
         assert_eq!(count, 2);
         assert!(scale_rel > 0.85 && scale_rel < 1.0, "early release scale {scale_rel} must not snap to 0.8");
         let expected_name_a = value_at(1050.0, 1000.0, 1160.0, 1.0, 0.0, Easing::Out) as f32;
         assert!((name_a - expected_name_a).abs() < 1e-6);
         assert!((count_a - (1.0 - expected_name_a)).abs() < 1e-6);
+    }
+
+    /// Under DT (rate 1.5), `HUDOverlay` runs on the real-time UI clock (`rt = t / rate`)
+    /// and `BarHitErrorMeter` scales hit windows by `1 / rate` so `UrEvent.offset`
+    /// (`time_offset / rate`) lands in the exact judgement band.
+    #[test]
+    fn hud_dt_uses_real_time_clock_and_scaled_ur_windows() {
+        use super::{argon_key_state_at, ArgonHealthState, HudState};
+        use crate::draw::DrawList;
+        use crate::game::{KeyTransition, UrEvent};
+        use crate::scene::{colour_for_result, Assets, Mapper};
+        use osu_replay_judge::score::HitResult;
+
+        // 1. ArgonHealthState miss hold: 500ms REAL time = 750ms map time under DT (1.5).
+        let mut hp = ArgonHealthState::new();
+        hp.update(&[], &[], 0.8, 9000.0, 1.5);
+        let misses = [9150.0];
+        hp.update(&misses, &[], 0.5, 9150.0, 1.5);
+        assert!(hp.displaying_miss());
+        // +600ms map time = +400ms real time (< 500ms real): still holding miss!
+        hp.update(&misses, &[], 0.5, 9750.0, 1.5);
+        assert!(hp.displaying_miss(), "600ms map-time under DT is 400ms real-time (< 500ms hold)");
+        // +750ms map time = +500ms real time: miss hold finishes.
+        hp.update(&misses, &[], 0.5, 9900.0, 1.5);
+        assert!(!hp.displaying_miss(), "750ms map-time under DT is 500ms real-time");
+
+        // 2. ArgonKeyCounter: 10ms real-time indicator delay = 15ms map time under DT (1.5).
+        let tr = [KeyTransition { time: 1000.0, pressed: true, position: [0.0, 0.0] }];
+        let (_, y_1012, _) = argon_key_state_at(&tr, 1012.0, 1.5);
+        assert_eq!(y_1012, 0.0, "12ms map-time under DT is 8ms real-time (< 10ms delay)");
+        let (_, y_1030, _) = argon_key_state_at(&tr, 1030.0, 1.5);
+        assert!(y_1030 > 0.0, "30ms map-time under DT is 20ms real-time (> 10ms delay)");
+
+        // 3. BarHitErrorMeter: under DT (1.5), a 100 (Ok) hit with raw time_offset = 65ms
+        //    (great = 49.5ms, ok = 99.5ms, meh = 149.5ms) has UrEvent.offset = 65 / 1.5 = 43.33ms.
+        //    Its tick X must sit OUTSIDE the Great band (`65 / 149.5 * half_w`), NOT inside it!
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 64, false, false).unwrap();
+        assert!((game.rate - 1.5).abs() < 1e-6);
+        let raw_offset = 65.0; // > great (49.5), < ok (99.5) -> Ok (100)
+        game.ur_events = vec![UrEvent {
+            time: 1000.0,
+            offset: raw_offset / game.rate,
+            result: HitResult::Ok,
+            ur: 0.0,
+            mean: raw_offset / game.rate,
+        }];
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1280, 720);
+        let mut hud = HudState::new();
+        let mut list = DrawList::new();
+        // 150ms map-time after hit = 100ms real-time (tick at full 0.6 alpha).
+        hud.draw_ur_bar(&game, &assets, &mut list, &mapper, 1150.0, game.rate);
+
+        let ok_col = colour_for_result(HitResult::Ok);
+        let half_w = 230.0 * mapper.virt;
+        let expected_x = mapper.screen_w * 0.5 + (raw_offset / game.hit_windows.2) as f32 * half_w;
+        let great_edge_x = mapper.screen_w * 0.5 + (game.hit_windows.0 / game.hit_windows.2) as f32 * half_w;
+        // Find the Ok-coloured vertical tick capsule (MODE_CAPSULE = 5.0, Additive).
+        let tick = list
+            .vertices
+            .chunks_exact(4)
+            .find(|q| {
+                (q[0].aux[0] - 5.0).abs() < 1e-4
+                    && (q[0].color[0] - ok_col.r).abs() < 1e-3
+                    && (q[0].color[1] - ok_col.g).abs() < 1e-3
+                    && (q[0].color[2] - ok_col.b).abs() < 1e-3
+                    && (q[0].color[3] - 0.6).abs() < 0.05
+            })
+            .expect("expected Ok judgement tick capsule on UR bar");
+        let tick_cx = (tick[0].pos[0] + tick[2].pos[0]) * 0.5;
+        assert!(
+            (tick_cx - expected_x).abs() < 0.5,
+            "DT Ok tick x={tick_cx} should be at {expected_x} (outside Great edge {great_edge_x})"
+        );
+        assert!(tick_cx > great_edge_x, "DT Ok tick must land outside Great zone");
     }
 }
