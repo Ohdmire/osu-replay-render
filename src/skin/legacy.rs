@@ -672,6 +672,8 @@ const ANIMATABLE_TEXTURE_NAMES: &[(&str, &str)] = &[
     ("hit50", "-"),
     ("hit100", "-"),
     ("hit300", "-"),
+    ("slidertickmiss", "-"),
+    ("sliderendmiss", "-"),
     ("sliderfollowcircle", "-"),
     ("followpoint", "-"), // OsuLegacySkinTransformer: GetAnimation("followpoint", true, true, true)
     ("sliderb", ""),

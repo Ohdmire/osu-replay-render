@@ -1378,12 +1378,20 @@ impl HudState {
                 let fade_b = col_meh.opacity(0.0);
                 let y0 = cy - spine_r;
                 let y1 = cy + spine_r;
-                let pts = if side < 0.0 {
-                    [[centre[0] + mm, y0], [centre[0] + split, y0], [centre[0] + split, y1], [centre[0] + mm, y1]]
+                // `quad_gradient` vertex order is [top-left, top-right, bottom-right, bottom-left]:
+                // horizontal fade from `split` (inner, `fade_a`) to `mm` (outer, `fade_b`).
+                let (pts, cols) = if side < 0.0 {
+                    (
+                        [[centre[0] + mm, y0], [centre[0] + split, y0], [centre[0] + split, y1], [centre[0] + mm, y1]],
+                        [fade_b, fade_a, fade_a, fade_b],
+                    )
                 } else {
-                    [[centre[0] + split, y0], [centre[0] + mm, y0], [centre[0] + mm, y1], [centre[0] + split, y1]]
+                    (
+                        [[centre[0] + split, y0], [centre[0] + mm, y0], [centre[0] + mm, y1], [centre[0] + split, y1]],
+                        [fade_a, fade_b, fade_b, fade_a],
+                    )
                 };
-                list.quad_gradient(&pts, [fade_a, fade_a, fade_b, fade_b], Blend::Alpha);
+                list.quad_gradient(&pts, cols, Blend::Alpha);
             }
         }
 
@@ -2795,5 +2803,33 @@ SliderTickRate:1
             "DT Ok tick x={tick_cx} should be at {expected_x} (outside Great edge {great_edge_x})"
         );
         assert!(tick_cx > great_edge_x, "DT Ok tick must land outside Great zone");
+
+        // 4. BarHitErrorMeter Meh outer tail gradient (`MODE_FLAT = 6.0`):
+        //    must fade HORIZONTALLY from inner edge (`axis_a`) to outer edge (`0.0`),
+        //    never vertically top-to-bottom.
+        let meh_col = colour_for_result(HitResult::Meh);
+        let tails: Vec<&[crate::draw::Vertex]> = list
+            .vertices
+            .chunks_exact(4)
+            .filter(|q| {
+                (q[0].aux[0] - 6.0).abs() < 1e-4
+                    && (q[0].color[0] - meh_col.r).abs() < 1e-3
+                    && (q[0].color[1] - meh_col.g).abs() < 1e-3
+                    && (q[0].color[2] - meh_col.b).abs() < 1e-3
+            })
+            .collect();
+        assert_eq!(tails.len(), 2, "expected left and right Meh fade tails");
+        let cx = mapper.screen_w * 0.5;
+        for q in tails {
+            let left_is_outer = (q[0].pos[0] - cx).abs() > (q[1].pos[0] - cx).abs();
+            // Top-left & bottom-left must share alpha; top-right & bottom-right must share alpha.
+            assert!((q[0].color[3] - q[3].color[3]).abs() < 1e-5, "left edge must be uniform vertically");
+            assert!((q[1].color[3] - q[2].color[3]).abs() < 1e-5, "right edge must be uniform vertically");
+            if left_is_outer {
+                assert!(q[0].color[3] < 1e-4 && q[1].color[3] > 0.1, "left tail must fade to 0 on outer left");
+            } else {
+                assert!(q[0].color[3] > 0.1 && q[1].color[3] < 1e-4, "right tail must fade to 0 on outer right");
+            }
+        }
     }
 }
