@@ -16,17 +16,15 @@ fn legacy_slider_body_gradient_bands() {
 
     let accent = Colour::rgb(1.0, 0.0, 0.0).opacity(0.7);
     let mut list = DrawList::new();
-    list.bodies.push(BodyDraw {
+    list.push_body(BodyDraw {
         segments: vec![([60.0, 80.0], [260.0, 80.0])],
         radius: 60.0,
         border: (0.1875 - 0.078125) * 60.0,
         body: accent.darken(0.1),
         border_colour: Colour::WHITE,
         inner_colour: Some(accent.lighten(0.5)),
+        shadow_alpha: 1.0,
     });
-    // Body composites are interleaved into the draw order through marks;
-    // unmarked bodies never draw.
-    list.mark_body();
     list.finish();
 
     let buf = renderer.render(&list, [0.0, 0.0, 0.0, 1.0]);

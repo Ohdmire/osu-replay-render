@@ -110,6 +110,15 @@ impl Colour {
     pub fn with_alpha(self, a: f32) -> Colour {
         Colour { a, ..self }
     }
+
+    pub fn scale_rgb(self, factor: f32) -> Colour {
+        Colour {
+            r: (self.r * factor).clamp(0.0, 1.0),
+            g: (self.g * factor).clamp(0.0, 1.0),
+            b: (self.b * factor).clamp(0.0, 1.0),
+            a: self.a,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -305,6 +314,10 @@ pub struct BodyDraw {
     /// with `body` as the outer end (`accent.Darken(0.1)`). None renders
     /// the flat two-band body.
     pub inner_colour: Option<Colour>,
+    /// Legacy outer shadow alpha scale (`fade * global_alpha`); `0.0` when
+    /// `inner_colour` is `None`. Decoupled from `border_colour.a` so the
+    /// shadow ramp follows the drawable fade rather than border alpha.
+    pub shadow_alpha: f32,
 }
 
 #[allow(dead_code)]
@@ -360,6 +373,19 @@ impl DrawList {
     pub fn mark_body(&mut self) {
         let pos = self.run_start + self.run_len;
         self.body_marks.push((pos, self.bodies.len() - 1));
+    }
+
+    /// Pushes a slider body with `global_alpha` applied (matching `quad`/`tri`)
+    /// and records its draw-order anchor in `body_marks`.
+    pub fn push_body(&mut self, mut body: BodyDraw) {
+        let a = self.global_alpha;
+        if a < 1.0 {
+            body.body.a *= a;
+            body.border_colour.a *= a;
+            body.shadow_alpha *= a;
+        }
+        self.bodies.push(body);
+        self.mark_body();
     }
 
     pub fn set_blend(&mut self, blend: Blend) {

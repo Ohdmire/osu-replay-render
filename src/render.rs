@@ -699,12 +699,12 @@ fn fs_body_layer(in: VsOut) -> @location(0) vec4<f32> {
     let r = in.aux.y;
     let b = in.aux.z;
 
-    if (in.aux.w > 0.5) {
+    if (in.aux.w > 0.0) {
         let position = clamp(1.0 - d / r, 0.0, 1.0);
         let SHADOW = 0.078125;
         let BORDER = 0.1875;
         let px = 0.75 / r;
-        let ramp_a = 0.25 * clamp(position / SHADOW, 0.0, 1.0) * in.color2.a;
+        let ramp_a = 0.25 * clamp(position / SHADOW, 0.0, 1.0) * in.aux.w;
         let shadow_pm = vec4<f32>(0.0, 0.0, 0.0, ramp_a);
         let border_pm = vec4<f32>(in.color2.rgb * in.color2.a, in.color2.a);
         let w1 = smoothstep(SHADOW - px, SHADOW + px, position);
@@ -1656,7 +1656,12 @@ impl Renderer {
                     color: [body.body.r, body.body.g, body.body.b, body.body.a],
                     color2: [body.border_colour.r, body.border_colour.g, body.border_colour.b, body.border_colour.a],
                     uv: [corner[0], corner[1], inner.map(|c| c.b).unwrap_or(0.0), layer as f32],
-                    aux: [crate::draw::MODE_CAPSULE, body.radius, body.border, if inner.is_some() { 1.0 } else { 0.0 }],
+                    aux: [
+                        crate::draw::MODE_CAPSULE,
+                        body.radius,
+                        body.border,
+                        if inner.is_some() { body.shadow_alpha } else { 0.0 },
+                    ],
                 });
             }
             body_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);

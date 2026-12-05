@@ -770,6 +770,33 @@ pub(crate) fn cursor_expand_at(
     }
 }
 
+/// `DrawableOsuHitObject.applyDim`: dims `DimmablePieces` to
+/// `RGB(195, 195, 195)` until `StartTime - MISS_WINDOW (400ms)`, then fades
+/// linearly (in linear RGB space, matching osu-framework `FadeColour`) to
+/// `Color4.White` over 100ms (`StartTime - 300ms`).
+pub(crate) fn hit_object_dim(start_time: f64, t: f64) -> f32 {
+    const MISS_WINDOW: f64 = 400.0;
+    const UNDIM_DURATION: f64 = 100.0;
+    let dim_start = start_time - MISS_WINDOW;
+    if t >= dim_start + UNDIM_DURATION {
+        return 1.0;
+    }
+    let p = ((t - dim_start) / UNDIM_DURATION).clamp(0.0, 1.0) as f32;
+    Colour::lerp_linear(Colour::rgba_bytes(195, 195, 195, 255), Colour::WHITE, p).r
+}
+
+/// Which layers of `LegacyMainCirclePiece` to draw.
+/// `LegacySliderHeadHitCircle` proxies its `OverlayLayer` (overlay + digits)
+/// into `DrawableSlider.OverlayElementContainer` with `Depth = float.MinValue`
+/// so `LegacyReverseArrow` proxies sit between the head's circle sprite and
+/// its overlay/digits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyCircleLayers {
+    All,
+    BaseOnly,
+    OverlayOnly,
+}
+
 /// `SnakingSliderBody.UpdateProgress`. Snake-in covers `preempt/3` from
 /// the appear time. On the last span, snake-out tracks the ball; the
 /// forward span keeps the snake-in end (already 1 once the object has
@@ -1848,6 +1875,7 @@ impl SceneState {
             return;
         }
 
+        let dim = hit_object_dim(obj.start_time, t);
         draw_circle_piece(
             self.legacy.as_ref(),
             assets,
@@ -1856,6 +1884,7 @@ impl SceneState {
             obj,
             obj.colour,
             alpha as f32,
+            dim,
             obj.number,
             true,
             judged,
@@ -1864,6 +1893,7 @@ impl SceneState {
             t,
             self.hit_animations,
             shake_dx(obj, t),
+            LegacyCircleLayers::All,
         );
     }
 
@@ -1894,13 +1924,21 @@ impl SceneState {
         let head = obj.head_judged.map(|(time, r)| (time, hit_result_ext::is_hit(r)));
         let head_hit = head.map(|(ht, hit)| hit && t >= ht).unwrap_or(false);
 
-        let mut alpha = value_at(t, appear, appear + obj.fade_in, 0.0, 1.0, Easing::Linear);
-        if body_judged {
-            alpha *= value_at(t, bt, bt + 240.0, 1.0, 0.0, Easing::Linear);
-        }
-        if alpha <= 0.003 {
+        // Parent end fade (`DrawableSlider.UpdateHitStateTransforms`: 240ms
+        // fade-out at `bt` applies to all slider children: body, ticks,
+        // repeats, tail, head, ball, follow circle). `DrawableSlider` itself
+        // snaps to alpha 1 at `appear` (`DrawableHitObject.UpdateInitialTransforms`),
+        // while `Body` fades in over `obj.fade_in`.
+        let slider_end_fade = if body_judged {
+            value_at(t, bt, bt + 240.0, 1.0, 0.0, Easing::Linear)
+        } else {
+            1.0
+        };
+        if slider_end_fade <= 0.003 {
             return;
         }
+        let alpha = value_at(t, appear, appear + obj.fade_in, 0.0, 1.0, Easing::Linear) * slider_end_fade;
+        let dim = hit_object_dim(obj.start_time, t);
 
         let m = &self.mapper;
         let s = obj.scale * m.pf;
@@ -1948,26 +1986,15 @@ impl SceneState {
         // two binary searches over the cached arc lengths.
         let body_capsules = obj.body_segments(p0, p1);
         if !body_capsules.is_empty() {
-            let screen_segments: Vec<([f32; 2], [f32; 2])> = body_capsules
-                .iter()
-                .map(|(a, b)| {
-                    (
-                        m.pf([a[0] + body_dx, a[1]]),
-                        m.pf([b[0] + body_dx, b[1]]),
-                    )
-                })
-                .collect();
             // ArgonSliderBody: the whole path fades with the slider; the
             // BORDER colour is the plain accent while only the body accent
             // gets BodyAlpha (0.92 pro / 0.98 normal, applied to
             // AccentColour.Darken(4) = the accent at 20% - a dark TINT,
             // not black).
             // LegacySliderBody: border = `SliderBorder` ?? white, body =
-            // `SliderTrackOverride` ?? accent at 0.7 alpha (a constant
-            // track alpha regardless of the source colour), border band
-            // `border_portion` (0.1875) of the radius. (The stable
-            // gradient's inner shadow core is approximated by the flat
-            // two-band SDF body.)
+            // `SliderTrackOverride` ?? accent with constant 0.7 track alpha
+            // regardless of source colour (`Color4Extensions.Opacity` replaces
+            // alpha), border band `(0.078125, 0.1875]` of the radius.
             let mut fade = alpha as f32;
             // HD slider body: a LONG fade spanning from the default fade-in
             // end to the slider end (`Easing.Out` = OutQuad) - the track
@@ -1985,57 +2012,62 @@ impl SceneState {
             if body_judged && body_hit && head_hit && self.snaking_out && t > bt {
                 fade *= value_at(t, bt, bt + 40.0, 1.0, 0.0, Easing::Linear) as f32;
             }
-            let cap_r = path_radius * m.pf;
-            let (cap_border, border_col, body_col, inner_col) = match legacy.filter(|_| has_legacy_body) {
-                Some(lg) => {
-                    // `LegacyDrawableSliderPath.ColourAt`: from the edge
-                    // inward - transparent-black rim over `[0, 0.078]`,
-                    // the border colour over `(0.078, 0.1875]`, then the
-                    // sRGB lerp `accent.Darken(0.1) -> lighten(accent,
-                    // 0.5)` carrying the 0.7 track alpha. The composite
-                    // shader evaluates the full gradient per fragment;
-                    // `border` (the flat-mode band width) stays for the
-                    // join discs only.
-                    let accent = lg.slider_track_colour.unwrap_or(obj.colour).opacity(0.7 * fade);
-                    (
-                        (LEGACY_SLIDER_BORDER_PORTION - LEGACY_SLIDER_SHADOW_PORTION) * cap_r,
-                        lg.slider_border_colour.opacity(fade),
-                        accent.darken(0.1),
-                        Some(accent.lighten(0.5)),
-                    )
-                }
-                None => {
-                    let body_alpha = if self.pro_skin { 0.92 } else { 0.98 };
-                    (
-                        GRADIENT_THICKNESS * obj.scale * m.pf,
-                        obj.colour.opacity(fade),
-                        obj.colour.darken(4.0).opacity(fade * body_alpha),
-                        None,
-                    )
-                }
-            };
-            list.bodies.push(crate::draw::BodyDraw {
-                segments: screen_segments,
-                radius: cap_r,
-                border: cap_border,
-                body: body_col,
-                border_colour: border_col,
-                inner_colour: inner_col,
-            });
-            // Layer anchor: in lazer the body is part of the DrawableSlider,
-            // so an earlier slider's body covers later objects (and its own
-            // head/ball draw over it).
-            list.mark_body();
+            if fade > 0.003 {
+                let screen_segments: Vec<([f32; 2], [f32; 2])> = body_capsules
+                    .iter()
+                    .map(|(a, b)| {
+                        (
+                            m.pf([a[0] + body_dx, a[1]]),
+                            m.pf([b[0] + body_dx, b[1]]),
+                        )
+                    })
+                    .collect();
+                let cap_r = path_radius * m.pf;
+                let (cap_border, border_col, body_col, inner_col, shadow_alpha) =
+                    match legacy.filter(|_| has_legacy_body) {
+                        Some(lg) => {
+                            // `LegacyDrawableSliderPath.ColourAt`: from the edge
+                            // inward - transparent-black rim over `[0, 0.078]`,
+                            // the border colour over `(0.078, 0.1875]`, then the
+                            // sRGB lerp `accent.Darken(0.1) -> lighten(accent,
+                            // 0.5)` carrying the constant 0.7 track alpha.
+                            let accent = lg
+                                .slider_track_colour
+                                .unwrap_or(obj.colour)
+                                .with_alpha(0.7 * fade);
+                            (
+                                (LEGACY_SLIDER_BORDER_PORTION - LEGACY_SLIDER_SHADOW_PORTION) * cap_r,
+                                lg.slider_border_colour.scale_rgb(dim).opacity(fade),
+                                accent.darken(0.1).scale_rgb(dim),
+                                Some(accent.lighten(0.5).scale_rgb(dim)),
+                                fade,
+                            )
+                        }
+                        None => {
+                            let body_alpha = if self.pro_skin { 0.92 } else { 0.98 };
+                            (
+                                GRADIENT_THICKNESS * obj.scale * m.pf,
+                                obj.colour.scale_rgb(dim).with_alpha(fade),
+                                obj.colour.darken(4.0).scale_rgb(dim).with_alpha(fade * body_alpha),
+                                None,
+                                0.0,
+                            )
+                        }
+                    };
+                // Layer anchor: in lazer the body is part of the DrawableSlider,
+                // so an earlier slider's body covers later objects (and its own
+                // head/ball draw over it). `push_body` also applies `global_alpha`.
+                list.push_body(crate::draw::BodyDraw {
+                    segments: screen_segments,
+                    radius: cap_r,
+                    border: cap_border,
+                    body: body_col,
+                    border_colour: border_col,
+                    inner_colour: inner_col,
+                    shadow_alpha,
+                });
+            }
         }
-
-        // Parent end fade (`DrawableSlider.UpdateHitStateTransforms`: 240ms
-        // fade-out at `bt` applies to all slider children: ticks, repeats,
-        // tail, head, follow circle).
-        let slider_end_fade = if body_judged {
-            value_at(t, bt, bt + 240.0, 1.0, 0.0, Easing::Linear)
-        } else {
-            1.0
-        };
 
         // --- Legacy SliderTailHitCircle (sliderendcircle / hitcircle) --------
         // `DrawableSlider.cs:110-116`: `tailContainer.CreateProxy()` is placed
@@ -2099,6 +2131,7 @@ impl SceneState {
                         s * tail_scale,
                         obj.colour,
                         tail_alpha as f32,
+                        dim,
                         end_circle,
                         end_overlay,
                         classic_overlay,
@@ -2134,6 +2167,11 @@ impl SceneState {
         // snaked body tip (end repeats at SnakedEnd, head repeats at
         // SnakedStart) and aims along the current curve; hit repeats freeze
         // on the spot, missed ones keep following the retracting body.
+        // In lazer (`LegacyReverseArrow.cs:80`, `LegacySliderHeadHitCircle.cs:41`),
+        // `LegacyReverseArrow` proxies into `DrawableSlider.OverlayElementContainer`
+        // (above the head circle body, below the head's proxied `OverlayLayer`).
+        let has_legacy_reversearrow = self.legacy.as_ref().is_some_and(|l| l.reversearrow.is_some());
+        let mut deferred_legacy_arrows: Vec<([f32; 2], f64, Option<(f64, HitResult)>, f32, usize)> = Vec::new();
         {
             let span_duration = obj.duration / obj.span_count.max(1) as f64;
             let anim = &mut self.slider_anims[obj.index];
@@ -2190,12 +2228,17 @@ impl SceneState {
                     self.hidden,
                     self.hit_animations,
                     slider_end_fade,
+                    dim,
+                    !has_legacy_reversearrow,
                 );
+                if has_legacy_reversearrow {
+                    deferred_legacy_arrows.push((pos, n.time, n.judged, st.1, ri));
+                }
                 ri += 1;
             }
         }
 
-        // --- Head circle ---------------------------------------------------------------
+        // --- Head circle + OverlayElementContainer -------------------------------------
         let (h_judged, h_hit, h_time) = match head {
             Some((time, hit)) => (true, hit, time),
             None => (false, false, 0.0),
@@ -2237,6 +2280,7 @@ impl SceneState {
             alpha
         };
         let combined = head_base * head_alpha;
+        let split_legacy_head = has_legacy_head && !deferred_legacy_arrows.is_empty();
         if combined > 0.003 {
             draw_circle_piece(
                 self.legacy.as_ref(),
@@ -2246,6 +2290,7 @@ impl SceneState {
                 obj,
                 obj.colour,
                 combined as f32,
+                dim,
                 obj.number,
                 false,
                 h_judged,
@@ -2254,6 +2299,59 @@ impl SceneState {
                 t,
                 self.hit_animations,
                 head_dx,
+                if split_legacy_head {
+                    LegacyCircleLayers::BaseOnly
+                } else {
+                    LegacyCircleLayers::All
+                },
+            );
+        }
+        // `DrawableSlider.OverlayElementContainer`: `LegacyReverseArrow` proxies
+        // sit above the slider head's circle body, while `LegacySliderHeadHitCircle`'s
+        // proxied `OverlayLayer` (`Depth = float.MinValue`) sits on top of them.
+        if let Some(lg) = self.legacy.as_ref()
+            && let Some(tex) = lg.reversearrow
+        {
+            for (pos, time, judged, rot, ri) in deferred_legacy_arrows {
+                draw_legacy_reverse_arrow_sprite(
+                    lg,
+                    tex,
+                    assets,
+                    list,
+                    m,
+                    obj,
+                    pos,
+                    time,
+                    judged,
+                    t,
+                    rot,
+                    ri,
+                    self.snaking_in,
+                    self.hidden,
+                    slider_end_fade,
+                    dim,
+                );
+            }
+        }
+        if combined > 0.003 && split_legacy_head {
+            draw_circle_piece(
+                self.legacy.as_ref(),
+                assets,
+                list,
+                m,
+                obj,
+                obj.colour,
+                combined as f32,
+                dim,
+                obj.number,
+                false,
+                h_judged,
+                h_hit,
+                h_time,
+                t,
+                self.hit_animations,
+                head_dx,
+                LegacyCircleLayers::OverlayOnly,
             );
         }
 
@@ -2272,7 +2370,7 @@ impl SceneState {
                 1.0
             } else {
                 value_at(t, obj.start_time, obj.start_time + 200.0, 0.0, 1.0, Easing::OutQuint)
-            }) * alpha;
+            }) * slider_end_fade;
             if body_judged && t >= bt {
                 if has_legacy_ball {
                     ball_alpha = 0.0;
@@ -3238,6 +3336,7 @@ fn draw_legacy_unnumbered_circle(
     scale: f32,
     accent: Colour,
     alpha: f32,
+    dim: f32,
     circle: SkinTexture,
     overlay: Option<SkinTexture>,
     classic_overlay: bool,
@@ -3250,7 +3349,7 @@ fn draw_legacy_unnumbered_circle(
         centre,
         scale,
         0.0,
-        accent.opacity(alpha),
+        accent.scale_rgb(dim).opacity(alpha),
         Blend::Alpha,
         MAX_CIRCLE_SIZE,
     );
@@ -3262,7 +3361,7 @@ fn draw_legacy_unnumbered_circle(
             centre,
             scale,
             0.0,
-            Colour::WHITE.opacity(alpha),
+            Colour::WHITE.scale_rgb(dim).opacity(alpha),
             Blend::Alpha,
             MAX_CIRCLE_SIZE,
         );
@@ -3270,7 +3369,7 @@ fn draw_legacy_unnumbered_circle(
         let d = circle.display_width().min(MAX_CIRCLE_SIZE) * scale;
         let outer = d * (118.0 / 128.0) * 0.5;
         let thickness = d * (9.0 / 128.0);
-        let col = Colour::WHITE.opacity(alpha);
+        let col = Colour::WHITE.scale_rgb(dim).opacity(alpha);
         list.ring(centre, outer, thickness, col, col, Blend::Alpha);
     }
 }
@@ -3285,6 +3384,7 @@ fn draw_circle_piece(
     obj: &ObjView,
     accent: Colour,
     alpha: f32,
+    dim: f32,
     number: u32,
     with_outer_fill: bool,
     judged: bool,
@@ -3293,6 +3393,7 @@ fn draw_circle_piece(
     t: f64,
     hit_animations: bool,
     dx: f32,
+    legacy_layers: LegacyCircleLayers,
 ) {
     if let Some(lg) = legacy {
         // SkinnableDrawable fallback semantics: a legacy skin serves the
@@ -3318,6 +3419,7 @@ fn draw_circle_piece(
                 obj,
                 accent,
                 alpha,
+                dim,
                 number,
                 judged,
                 hit,
@@ -3328,12 +3430,16 @@ fn draw_circle_piece(
                 overlay,
                 classic_overlay,
                 dx,
+                legacy_layers,
             );
             return;
         }
     }
     let _ = hit_animations; // only the legacy piece branches on it
-    draw_circle_piece_argon(assets, list, m, obj, accent, alpha, number, with_outer_fill, judged, hit, ht, t, dx)
+    if legacy_layers == LegacyCircleLayers::OverlayOnly {
+        return;
+    }
+    draw_circle_piece_argon(assets, list, m, obj, accent, alpha, dim, number, with_outer_fill, judged, hit, ht, t, dx)
 }
 
 /// `LegacyMainCirclePiece`: tinted `hitcircle` sprite, `hitcircleoverlay`,
@@ -3350,6 +3456,7 @@ fn draw_circle_piece_legacy(
     obj: &ObjView,
     accent: Colour,
     alpha: f32,
+    dim: f32,
     number: u32,
     judged: bool,
     hit: bool,
@@ -3360,6 +3467,7 @@ fn draw_circle_piece_legacy(
     overlay: Option<SkinTexture>,
     classic_overlay: bool,
     dx: f32,
+    layers: LegacyCircleLayers,
 ) {
     let centre = m.pf([obj.position[0] + dx, obj.position[1]]);
     let s = obj.scale * m.pf;
@@ -3381,7 +3489,8 @@ fn draw_circle_piece_legacy(
 
     // `LegacyColourCompatibility.DisallowZeroAlpha` only guards alpha == 0,
     // never lifts dark/saturated RGB channels.
-    let tint = accent;
+    let tint = accent.scale_rgb(dim);
+    let white = Colour::WHITE.scale_rgb(dim);
 
     let draw_sprite = |list: &mut DrawList, tex: SkinTexture, colour: Colour| {
         draw_legacy_sprite_clamped(
@@ -3397,7 +3506,12 @@ fn draw_circle_piece_legacy(
         );
     };
 
-    draw_sprite(list, circle, tint);
+    if layers != LegacyCircleLayers::OverlayOnly {
+        draw_sprite(list, circle, tint);
+    }
+    if layers == LegacyCircleLayers::BaseOnly {
+        return;
+    }
 
     // `HitCircleOverlayAboveNumber`: 1 = overlay covers the digits
     // (default). 0 = digits are painted last and stay visible.
@@ -3431,7 +3545,7 @@ fn draw_circle_piece_legacy(
                 &number.to_string(),
                 centre,
                 s * HITCIRCLE_TEXT_SCALE * number_scale,
-                Colour::WHITE.opacity(num_alpha),
+                white.opacity(num_alpha),
                 Blend::Alpha,
                 NumAlign::Centre,
             );
@@ -3447,7 +3561,7 @@ fn draw_circle_piece_legacy(
                 &num_text,
                 centre,
                 font_px,
-                Colour::WHITE.opacity(num_alpha),
+                white.opacity(num_alpha),
                 0.0,
                 Blend::Alpha,
             );
@@ -3455,14 +3569,14 @@ fn draw_circle_piece_legacy(
     };
     let draw_overlay = |list: &mut DrawList| {
         if let Some(overlay) = overlay {
-            draw_sprite(list, overlay, Colour::WHITE);
+            draw_sprite(list, overlay, white);
         } else if classic_overlay {
             // `DefaultLegacySkin` 的 hitcircleoverlay:128 画布上外沿约 118、
             // 环宽�?9 的白�?不吃 combo 色。皮肤没给这张图�?osu 用它�?
             let d = circle.display_width() * s * sprite_scale;
             let outer = d * (118.0 / 128.0) * 0.5;
             let thickness = d * (9.0 / 128.0);
-            let col = Colour::WHITE.opacity(alpha);
+            let col = white.opacity(alpha);
             list.ring(centre, outer, thickness, col, col, Blend::Alpha);
         }
     };
@@ -3475,6 +3589,7 @@ fn draw_circle_piece_legacy(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_circle_piece_argon(
     assets: &Assets,
     list: &mut DrawList,
@@ -3482,6 +3597,7 @@ fn draw_circle_piece_argon(
     obj: &ObjView,
     accent: Colour,
     alpha: f32,
+    dim: f32,
     number: u32,
     with_outer_fill: bool,
     judged: bool,
@@ -3541,7 +3657,8 @@ fn draw_circle_piece_argon(
     }
 
     // `ArgonMainCirclePiece.cs:140`: `outerFill.Colour = innerFill.Colour = colour.Darken(4)`.
-    let dark_fill = accent.darken(4.0);
+    let dark_fill = accent.darken(4.0).scale_rgb(dim);
+    let white = Colour::WHITE.scale_rgb(dim);
     if with_outer_fill && outer_fill_a > 0.003 {
         let r = (128.0 - 1.0) * 0.5;
         list.disc(centre, r * s, dark_fill.opacity(outer_fill_a), dark_fill.opacity(outer_fill_a), Blend::Alpha);
@@ -3549,12 +3666,18 @@ fn draw_circle_piece_argon(
     if outer_grad_a > 0.003 {
         // GradientVertical(accent, accent.Darken(0.1)) blended to pure white
         // over the first 80ms (FadeColour), gamma-correct like the framework.
-        let top = Colour::lerp_linear(accent, Colour::WHITE, outer_grad_white);
-        let bottom = Colour::lerp_linear(accent.darken(0.1), Colour::WHITE, outer_grad_white);
+        let top = Colour::lerp_linear(accent, Colour::WHITE, outer_grad_white).scale_rgb(dim);
+        let bottom = Colour::lerp_linear(accent.darken(0.1), Colour::WHITE, outer_grad_white).scale_rgb(dim);
         list.disc(centre, outer_grad_size * 0.5 * s, top.opacity(outer_grad_a), bottom.opacity(outer_grad_a), Blend::Alpha);
     }
     if inner_grad_a > 0.003 {
-        list.disc(centre, INNER_GRADIENT_SIZE * 0.5 * s, accent.darken(0.5).opacity(inner_grad_a), accent.darken(0.6).opacity(inner_grad_a), Blend::Alpha);
+        list.disc(
+            centre,
+            INNER_GRADIENT_SIZE * 0.5 * s,
+            accent.darken(0.5).scale_rgb(dim).opacity(inner_grad_a),
+            accent.darken(0.6).scale_rgb(dim).opacity(inner_grad_a),
+            Blend::Alpha,
+        );
     }
     if inner_fill_a > 0.003 {
         list.disc(centre, INNER_FILL_SIZE * 0.5 * s, dark_fill.opacity(inner_fill_a), dark_fill.opacity(inner_fill_a), Blend::Alpha);
@@ -3564,7 +3687,7 @@ fn draw_circle_piece_argon(
     if number_a > 0.003 && number > 0 {
         let text = number.to_string();
         let pos = [centre[0], centre[1] - 2.0 * obj.scale * m.pf];
-        draw_ttf_text(list, assets.atlas, assets.bold, true, &text, pos, 52.0 * obj.scale * m.pf, Colour::WHITE.opacity(number_a), 0.0, Blend::Alpha);
+        draw_ttf_text(list, assets.atlas, assets.bold, true, &text, pos, 52.0 * obj.scale * m.pf, white.opacity(number_a), 0.0, Blend::Alpha);
     }
 
     // Flash: the FlashPiece renders ONLY its EdgeEffect glow (Child.Alpha =
@@ -3574,7 +3697,7 @@ fn draw_circle_piece_argon(
     // OBJECT_RADIUS * 0.6 = 38.4. Additive, raw accent colour; only the
     // piece fade scales it. Gone by 300ms - faster than the ring.
     if flash_a > 0.003 {
-        list.glow_fill(centre, 32.0 * s, 38.4 * s, accent.opacity(flash_a as f32 * alpha));
+        list.glow_fill(centre, 32.0 * s, 38.4 * s, accent.scale_rgb(dim).opacity(flash_a as f32 * alpha));
     }
 
     // Border ring (topmost layer, per lazer child order).
@@ -3585,11 +3708,11 @@ fn draw_circle_piece_argon(
         // interpolation. The whole ring is then uniformly multiplied by the
         // piece fade (`this.FadeOut(640, OutQuad)`, non-hit-lighting branch).
         let f = value_at(x, 0.0, 800.0, 0.0, 1.0, Easing::Linear) as f32;
-        let top = Colour::lerp_linear(Colour::WHITE, accent.opacity(0.5), f).opacity(alpha);
-        let bottom = Colour::lerp_linear(Colour::WHITE, accent.opacity(0.0), f).opacity(alpha);
+        let top = Colour::lerp_linear(Colour::WHITE, accent.opacity(0.5), f).scale_rgb(dim).opacity(alpha);
+        let bottom = Colour::lerp_linear(Colour::WHITE, accent.opacity(0.0), f).scale_rgb(dim).opacity(alpha);
         list.ring(centre, br * s, BORDER_THICKNESS * s, top, bottom, Blend::Alpha);
     } else {
-        list.ring(centre, br * s, BORDER_THICKNESS * s, Colour::WHITE.opacity(alpha), Colour::WHITE.opacity(alpha), Blend::Alpha);
+        list.ring(centre, br * s, BORDER_THICKNESS * s, white.opacity(alpha), white.opacity(alpha), Blend::Alpha);
     }
 }
 
@@ -3705,6 +3828,8 @@ fn draw_repeat_arrow(
     hidden: bool,
     hit_animations: bool,
     parent_alpha: f64,
+    dim: f32,
+    draw_arrow: bool,
 ) {
     let (j_time, j_hit) = match judged {
         Some((time, r)) => (Some(time), hit_result_ext::is_hit(r)),
@@ -3792,11 +3917,16 @@ fn draw_repeat_arrow(
                 s * circle_scale,
                 obj.colour,
                 circle_alpha as f32,
+                dim,
                 end_circle,
                 end_overlay,
                 lg.sliderendcircle.is_none(),
             );
         }
+    }
+
+    if !draw_arrow {
+        return;
     }
 
     let alpha = repeat_fade(t, fade_start, fade_time, judged, anim_duration) * parent_alpha;
@@ -3805,38 +3935,27 @@ fn draw_repeat_arrow(
     }
 
     // `LegacyReverseArrow`: the skin's `reversearrow` sprite replaces the
-    // whole argon assembly. v1.0 skins wobble the rotation (+-5.625 deg
-    // over the 300ms loop) and pulse the scale linearly; newer skins only
-    // pulse the scale (Out). On hit the arrow pops 1 -> 1.4 over
-    // min(300, spanDuration) Out.
+    // whole argon assembly.
     if let Some(lg) = legacy
         && let Some(tex) = lg.reversearrow
     {
-        let loop_t = (t - anim_start).max(0.0) % 300.0;
-        let old_skin = lg.version <= 1.0;
-        let (mut scale, wobble) = if old_skin {
-            (
-                value_at(loop_t, 0.0, 300.0, 1.3, 1.0, Easing::Linear),
-                value_at(loop_t, 0.0, 300.0, 5.625, -5.625, Easing::Linear) as f32,
-            )
-        } else {
-            (value_at(loop_t, 0.0, 300.0, 1.3, 1.0, Easing::Out), 0.0)
-        };
-        if let Some(jt) = j_time {
-            if j_hit && t >= jt {
-                scale = value_at(t, jt, jt + anim_duration, 1.0, 1.4, Easing::Out);
-            }
-        }
-        draw_legacy_sprite_clamped(
-            list,
-            assets.atlas,
+        draw_legacy_reverse_arrow_sprite(
+            lg,
             tex,
-            pos,
-            s * scale as f32,
-            rot + wobble,
-            Colour::WHITE.opacity(alpha as f32),
-            Blend::Alpha,
-            256.0, // LegacyReverseArrow: OsuHitObject.OBJECT_DIMENSIONS * 2
+            assets,
+            list,
+            m,
+            obj,
+            position,
+            time,
+            judged,
+            t,
+            rot,
+            repeat_index,
+            snaking_in,
+            hidden,
+            parent_alpha,
+            dim,
         );
         return;
     }
@@ -3858,6 +3977,7 @@ fn draw_repeat_arrow(
         t - anim_start
     };
     let pulse = pulse_at(anim_time);
+    let white = Colour::WHITE.scale_rgb(dim);
 
     // `ArgonReverseArrow.cs:42-74`: `main` (white pill + chevrons) is added
     // FIRST, and `side` (`RepeatEdge`) is added SECOND (on top).
@@ -3870,7 +3990,7 @@ fn draw_repeat_arrow(
         [pos[0] - cr * half_l, pos[1] - sr * half_l],
         [pos[0] + cr * half_l, pos[1] + sr * half_l],
         pill_h * 0.5,
-        Colour::WHITE.opacity(alpha as f32),
+        white.opacity(alpha as f32),
         Blend::Alpha,
     );
 
@@ -3878,7 +3998,7 @@ fn draw_repeat_arrow(
     let unit = s * pulse as f32 * scale as f32;
     let chev_size = 11.85 * unit;
     let chev_thickness = 11.85 * 0.094 * unit;
-    let chev_col = obj.colour.darken(4.0).opacity(alpha as f32);
+    let chev_col = obj.colour.darken(4.0).scale_rgb(dim).opacity(alpha as f32);
     let off = 3.1 * unit;
     let p1 = [pos[0] - cr * off, pos[1] - sr * off];
     let p2 = [pos[0] + cr * off, pos[1] + sr * off];
@@ -3898,10 +4018,90 @@ fn draw_repeat_arrow(
             [pos[0] + crr * shift, pos[1] + srr * shift],
             [size, size],
             rot_deg,
-            Colour::WHITE.opacity(alpha as f32),
+            white.opacity(alpha as f32),
             Blend::Alpha,
         );
     }
+}
+
+/// `LegacyReverseArrow` sprite draw (proxied into `DrawableSlider.OverlayElementContainer`
+/// so it sits above the slider head's `CircleSprite` and below its `OverlayLayer`).
+#[allow(clippy::too_many_arguments)]
+fn draw_legacy_reverse_arrow_sprite(
+    lg: &LegacyCache,
+    tex: SkinTexture,
+    assets: &Assets,
+    list: &mut DrawList,
+    m: &Mapper,
+    obj: &ObjView,
+    position: [f32; 2],
+    time: f64,
+    judged: Option<(f64, HitResult)>,
+    t: f64,
+    rot: f32,
+    repeat_index: usize,
+    snaking_in: bool,
+    hidden: bool,
+    parent_alpha: f64,
+    dim: f32,
+) {
+    let (j_time, j_hit) = match judged {
+        Some((time, r)) => (Some(time), hit_result_ext::is_hit(r)),
+        None => (None, false),
+    };
+    let span_duration = obj.duration / obj.span_count.max(1) as f64;
+    let anim_duration = 300.0f64.min(span_duration);
+    if let Some(jt) = j_time {
+        if (hidden && t >= jt) || t > jt + anim_duration {
+            return;
+        }
+    }
+    let (fade_start, fade_time) = if repeat_index == 0 {
+        let delay = if snaking_in { obj.preempt / 3.0 } else { 0.0 };
+        (obj.start_time - obj.preempt + delay, 150.0f64)
+    } else {
+        (time - 2.0 * span_duration, 150.0f64.min(span_duration))
+    };
+    let anim_start = if repeat_index == 0 {
+        obj.start_time - obj.preempt
+    } else {
+        time - 2.0 * span_duration
+    };
+    if t < anim_start {
+        return;
+    }
+    let alpha = repeat_fade(t, fade_start, fade_time, judged, anim_duration) * parent_alpha;
+    if alpha <= 0.003 {
+        return;
+    }
+    let pos = m.pf(position);
+    let s = obj.scale * m.pf;
+    let loop_t = (t - anim_start).max(0.0) % 300.0;
+    let old_skin = lg.version <= 1.0;
+    let (mut scale, wobble) = if old_skin {
+        (
+            value_at(loop_t, 0.0, 300.0, 1.3, 1.0, Easing::Linear),
+            value_at(loop_t, 0.0, 300.0, 5.625, -5.625, Easing::Linear) as f32,
+        )
+    } else {
+        (value_at(loop_t, 0.0, 300.0, 1.3, 1.0, Easing::Out), 0.0)
+    };
+    if let Some(jt) = j_time {
+        if j_hit && t >= jt {
+            scale = value_at(t, jt, jt + anim_duration, 1.0, 1.4, Easing::Out);
+        }
+    }
+    draw_legacy_sprite_clamped(
+        list,
+        assets.atlas,
+        tex,
+        pos,
+        s * scale as f32,
+        rot + wobble,
+        Colour::WHITE.scale_rgb(dim).opacity(alpha as f32),
+        Blend::Alpha,
+        256.0, // LegacyReverseArrow: OsuHitObject.OBJECT_DIMENSIONS * 2
+    );
 }
 
 /// Screen-space body geometry for a slider at time `t`: (sub-path points,
@@ -4650,6 +4850,153 @@ SliderTickRate:1
 
         let (_, la) = legacy_follow_circle_at(&obj, 950.0);
         assert!(la.abs() < 1e-6, "legacy alpha after break+tick must remain 0, got {la}");
+    }
+
+    /// `DrawableOsuHitObject.applyDim`: `RGB(195, 195, 195)` until
+    /// `StartTime - 400ms`, then linear-space fade to `White` over 100ms.
+    #[test]
+    fn hit_object_dim_matches_lazer_apply_dim() {
+        let dim_195 = 195.0 / 255.0;
+        assert!((hit_object_dim(1000.0, 400.0) - dim_195).abs() < 1e-5);
+        assert!((hit_object_dim(1000.0, 600.0) - dim_195).abs() < 1e-5);
+        let mid = Colour::lerp_linear(Colour::rgba_bytes(195, 195, 195, 255), Colour::WHITE, 0.5).r;
+        assert!((hit_object_dim(1000.0, 650.0) - mid).abs() < 1e-5);
+        assert!((hit_object_dim(1000.0, 700.0) - 1.0).abs() < 1e-6);
+        assert!((hit_object_dim(1000.0, 1000.0) - 1.0).abs() < 1e-6);
+    }
+
+    /// `DrawList::push_body` must multiply `body.a`, `border_colour.a`, and
+    /// `shadow_alpha` by `global_alpha` (matching `quad`/`tri`) and record a
+    /// draw-order mark so results transitions fade slider bodies together with
+    /// circles/heads/balls.
+    #[test]
+    fn slider_body_push_applies_global_alpha_and_shadow_is_decoupled() {
+        let mut list = DrawList::new();
+        list.global_alpha = 0.5;
+        list.push_body(crate::draw::BodyDraw {
+            segments: vec![([0.0, 0.0], [100.0, 0.0])],
+            radius: 40.0,
+            border: 5.0,
+            body: Colour::rgb(1.0, 0.0, 0.0).with_alpha(0.7),
+            border_colour: Colour::WHITE.with_alpha(0.4),
+            inner_colour: Some(Colour::rgb(1.0, 0.5, 0.5).with_alpha(0.7)),
+            shadow_alpha: 1.0,
+        });
+        assert_eq!(list.bodies.len(), 1);
+        assert_eq!(list.body_marks, vec![(0, 0)]);
+        let b = &list.bodies[0];
+        assert!((b.body.a - 0.35).abs() < 1e-6);
+        assert!((b.border_colour.a - 0.20).abs() < 1e-6);
+        assert!((b.shadow_alpha - 0.50).abs() < 1e-6);
+    }
+
+    /// `DrawableSlider.OverlayElementContainer` + `LegacyReverseArrow` +
+    /// `LegacySliderHeadHitCircle`: in legacy skins, `reversearrow` is proxied
+    /// ABOVE the head's `CircleSprite` (`hitcircle` / `sliderstartcircle`) and
+    /// BELOW the head's `OverlayLayer` (`hitcircleoverlay` + digits, `Depth = MinValue`).
+    #[test]
+    fn legacy_slider_overlay_element_container_order() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,2,0,L|300:200,2,200
+";
+        let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "osu_replay_render_legacy_overlay_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let write_png = |name: &str, rgba: [u8; 4]| {
+            let file = std::fs::File::create(tmp.join(name)).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 16, 16);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let data: Vec<u8> = rgba.into_iter().cycle().take(16 * 16 * 4).collect();
+            enc.write_header().unwrap().write_image_data(&data).unwrap();
+        };
+        write_png("hitcircle.png", [255, 0, 0, 255]);
+        write_png("hitcircleoverlay.png", [0, 255, 0, 255]);
+        write_png("reversearrow.png", [0, 0, 255, 255]);
+
+        let mut skin = crate::skin::load_skin(Some(&tmp)).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+
+        let mut scene = SceneState::new(&game, 1280, 720);
+        scene.legacy = Some(LegacyCache::new(assets.skin, &game.custom_colours));
+        let lg = scene.legacy.as_ref().unwrap();
+        let uv_tl = |r: crate::draw::Region| -> [f32; 2] {
+            let rect = atlas.region_rect(r);
+            [rect.x0 / atlas.width as f32, rect.y0 / atlas.height as f32]
+        };
+        let hc_uv = uv_tl(lg.hitcircle.unwrap().0.region);
+        let ov_uv = uv_tl(lg.hitcircle.unwrap().1.unwrap().region);
+        let ra_uv = uv_tl(lg.reversearrow.unwrap().region);
+
+        let obj = &game.objects[0];
+        let mut list = DrawList::new();
+        // t = 900ms: slider is fully faded in & undimmed; head, tail, repeat circle,
+        // and reverse arrow are all visible before the start time (1000ms).
+        scene.draw_slider(&assets, &mut list, obj, 900.0, 16.0);
+
+        let head_screen = scene.mapper.pf(obj.position);
+        let near_head = |q: &[crate::draw::Vertex]| {
+            let cx = (q[0].pos[0] + q[2].pos[0]) * 0.5;
+            let cy = (q[0].pos[1] + q[2].pos[1]) * 0.5;
+            (cx - head_screen[0]).abs() < 1.0 && (cy - head_screen[1]).abs() < 1.0
+        };
+        let uv_eq = |q: &[crate::draw::Vertex], uv: [f32; 2]| {
+            (q[0].uv[0] - uv[0]).abs() < 1e-4 && (q[0].uv[1] - uv[1]).abs() < 1e-4
+        };
+
+        let head_circle_idx = list
+            .vertices
+            .chunks_exact(4)
+            .position(|q| uv_eq(q, hc_uv) && near_head(q))
+            .expect("expected legacy head hitcircle quad");
+        let reverse_arrow_idx = list
+            .vertices
+            .chunks_exact(4)
+            .position(|q| uv_eq(q, ra_uv))
+            .expect("expected legacy reversearrow quad");
+        let head_overlay_idx = list
+            .vertices
+            .chunks_exact(4)
+            .position(|q| uv_eq(q, ov_uv) && near_head(q))
+            .expect("expected legacy head hitcircleoverlay quad");
+
+        assert!(
+            head_circle_idx < reverse_arrow_idx && reverse_arrow_idx < head_overlay_idx,
+            "expected head circle ({head_circle_idx}) < reversearrow ({reverse_arrow_idx}) < head overlay ({head_overlay_idx})"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 
