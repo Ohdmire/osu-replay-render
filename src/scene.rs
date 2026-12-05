@@ -109,7 +109,7 @@ pub fn effective_brightness(base: f32, lighten: bool, game: &GameData, t: f64) -
     }
     let first = game.objects.first().map(|o| o.start_time);
     let last = game.objects.last().map(|o| o.end_time);
-    (base + break_lighten_at(&game.breaks, first, last, t)).min(1.0)
+    (base + break_lighten_at_rate(&game.breaks, first, last, t, game.rate)).min(1.0)
 }
 
 /// `LetterboxOverlay` alpha at `t` for breaks with `HasEffect` (duration >= 650ms).
@@ -133,9 +133,24 @@ fn letterbox_alpha(breaks: &[(f64, f64)], t: f64) -> f32 {
 }
 
 pub fn break_lighten_at(breaks: &[(f64, f64)], first_start: Option<f64>, last_end: Option<f64>, t: f64) -> f32 {
+    break_lighten_at_rate(breaks, first_start, last_end, t, 1.0)
+}
+
+/// Rate-aware [`break_lighten_at`]: `BreakTracker` triggers edges on
+/// `FrameStableClock` (map time `t`), while `UserDimContainer`'s 800ms fade
+/// runs on the real-time UI clock (`800 * rate` map ms).
+pub fn break_lighten_at_rate(
+    breaks: &[(f64, f64)],
+    first_start: Option<f64>,
+    last_end: Option<f64>,
+    t: f64,
+    rate: f64,
+) -> f32 {
     const BREAK_FADE: f64 = 325.0;
     const MIN_BREAK: f64 = 650.0;
     const FADE: f64 = 800.0;
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    let fade_map = FADE * rate;
     // (edge time, lightened target); the lead-in starts lightened
     // (`isBreakTime` initial value is true).
     let mut edges: Vec<(f64, bool)> = vec![(f64::NEG_INFINITY, true)];
@@ -159,7 +174,7 @@ pub fn break_lighten_at(breaks: &[(f64, f64)], first_start: Option<f64>, last_en
             cur = e;
         }
     }
-    let x = ((t - cur.0) / FADE).clamp(0.0, 1.0);
+    let x = ((t - cur.0) / fade_map).clamp(0.0, 1.0);
     let eased = Easing::OutQuint.apply(x) as f32;
     0.3 * if cur.1 { eased } else { 1.0 - eased }
 }
@@ -1369,17 +1384,18 @@ impl SceneState {
         let prev_alpha = list.global_alpha;
         list.global_alpha = gameplay_alpha;
 
+        let rate = if game.rate.is_finite() && game.rate > 0.0 { game.rate } else { 1.0 };
         let dt = if self.last_t > f64::NEG_INFINITY / 2.0 && t > self.last_t {
             (t - self.last_t).max(0.001)
         } else {
-            1000.0 / 60.0
+            1000.0 / 60.0 * rate
         };
 
         // Hard time jump: a seek landing / a long stall, or a host that
         // restarts the clock. Aria anchors the audio clock by up to 80ms
         // per frame, so small backward corrections must NOT reset.
         let jumped = self.last_t.is_finite()
-            && (t < self.last_t - 100.0 || t - self.last_t > 500.0);
+            && (t < self.last_t - 100.0 * rate || t - self.last_t > 500.0 * rate);
         if jumped {
             self.reset_animations();
         }
@@ -1406,7 +1422,7 @@ impl SceneState {
         // Cursor trail. Off (`ShowCursorTrail`) drops accumulation so
         // turning it back on doesn't dump a stale streak.
         if self.show_cursor && self.show_cursor_trail {
-            self.update_trail(cursor_screen, t);
+            self.update_trail(cursor_screen, t, rate);
         } else {
             self.trail.clear();
         }
@@ -1436,7 +1452,7 @@ impl SceneState {
                 let op = if self.break_lighten {
                     let first = game.objects.first().map(|o| o.start_time);
                     let last = game.objects.last().map(|o| o.end_time);
-                    (op + break_lighten_at(&game.breaks, first, last, t)).min(1.0)
+                    (op + break_lighten_at_rate(&game.breaks, first, last, t, rate)).min(1.0)
                 } else {
                     op
                 };
@@ -1577,7 +1593,7 @@ impl SceneState {
 
         if self.show_cursor {
             if self.show_cursor_trail {
-                self.draw_trail(list, assets, t);
+                self.draw_trail(list, assets, t, rate);
             }
             if self.show_cursor_ripples {
                 self.draw_ripples(game, list, assets, t);
@@ -1632,12 +1648,16 @@ impl SceneState {
         )
     }
 
-    fn update_trail(&mut self, cursor: [f32; 2], t: f64) {
+    fn update_trail(&mut self, cursor: [f32; 2], t: f64, rate: f64) {
         // 时间不连�?实时预览�?seek 跳变,含回退):拖尾是光标运动的
         // 时间连续性产�?跳变时旧轨迹整体作废且不做插值。否则回退�?
         // 旧点年龄为负、永�?retire �?draw �?clamp 成全�?前进大跳
         // 会在相距很远的两位置间插出一条贯穿屏幕的长尾,越拖越多。
-        let (fade, spacing, disjoint) = self.trail_metrics();
+        // `CursorTrail.cs:87`: `Clock = new FramedClock()` (real wall-clock
+        // time, 1.0x), so scale real-ms durations by `rate` against map time `t`.
+        let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+        let (fade_real, spacing, disjoint) = self.trail_metrics();
+        let fade = fade_real * rate;
         let part_scale = self.cursor_expand as f32;
         let part_rot = |time: f64| -> f32 {
             if let Some(lg) = &self.legacy
@@ -1658,8 +1678,9 @@ impl SceneState {
         }
         if disjoint {
             // `LegacyCursorTrail`: no path interpolation. A new part every
-            // 1000/60 ms at the current cursor.
-            let due = self.trail.last().map_or(true, |p| t - p.time >= 1000.0 / 60.0);
+            // 1000/60 real ms (`1000/60 * rate` map ms) at the current cursor.
+            let step = (1000.0 / 60.0) * rate;
+            let due = self.trail.last().map_or(true, |p| t - p.time >= step);
             if due {
                 self.trail.push(TrailPart {
                     pos: cursor,
@@ -1705,17 +1726,18 @@ impl SceneState {
         self.trail.retain(|p| (t - p.time).abs() < fade);
     }
 
-    fn draw_trail(&mut self, list: &mut DrawList, assets: &Assets, t: f64) {
+    fn draw_trail(&mut self, list: &mut DrawList, assets: &Assets, t: f64, rate: f64) {
+        let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
         // Legacy trail (`LegacyCursorTrail`): sprite trail; disjoint skins
-        // (no cursormiddle) drop one part every 60ms with a 150ms linear
-        // fade, continuous skins interpolate along the movement with an
-        // additive 500ms fade.
+        // (no cursormiddle) drop one part every 1000/60 real ms with a 150ms
+        // real-time linear fade, continuous skins interpolate along the
+        // movement with an additive 500ms real-time fade.
         if let Some(lg) = &self.legacy
             && let Some(tex) = lg.cursortrail
         {
             // `sh_CursorTrail.vs`: alpha *= pow(clamp(partTime - clock, 0, 1), exponent).
             // Legacy exponent is 1 (linear). The clock is age / FadeDuration.
-            let fade_duration = if lg.disjoint_trail { 150.0 } else { 500.0 };
+            let fade_duration = (if lg.disjoint_trail { 150.0 } else { 500.0 }) * rate;
             for p in &self.trail {
                 let age = (t - p.time).clamp(0.0, fade_duration) / fade_duration;
                 let alpha = 1.0 - age as f32;
@@ -1754,8 +1776,9 @@ impl SceneState {
             return;
         }
 
+        let fade_duration = TRAIL_DURATION * rate;
         for p in &self.trail {
-            let age = (t - p.time).clamp(0.0, TRAIL_DURATION) / TRAIL_DURATION;
+            let age = (t - p.time).clamp(0.0, fade_duration) / fade_duration;
             let alpha = (1.0 - age as f32).powf(TRAIL_FADE_EXPONENT) * TRAIL_ALPHA;
             if alpha > 0.004 {
                 // `CursorTrail.cs`: each part stores its birth `NewPartScale`
@@ -2724,12 +2747,22 @@ impl SceneState {
         } else {
             1.0
         };
+        // Legacy spinner (`LegacySpinner` + `LegacyOldStyleSpinner` /
+        // `LegacyNewStyleSpinner`): only active when the skin provides
+        // `spinner-background` or `spinner-top` (`OsuLegacySkinTransformer.cs:276-284`);
+        // partial skins fall back to the Argon spinner.
+        let is_legacy_spinner = self
+            .legacy
+            .as_ref()
+            .is_some_and(|lg| lg.spinner_background.is_some() || lg.spinner_top.is_some());
+
         // Legacy spinners fade the whole sprite stack in over TimeFadeIn
-        // (`LegacyOldStyleSpinner.UpdateStateTransforms`: FadeOut at
-        // StartTime - preempt, then FadeInFromZero(TimeFadeIn) reaching
+        // (`LegacyOldStyleSpinner` / `LegacyNewStyleSpinner.UpdateStateTransforms`:
+        // FadeOut at StartTime - preempt, then FadeInFromZero(TimeFadeIn) reaching
         // full alpha at StartTime). The argon spinner appears through its
-        // disc/centre pop-in scale instead.
-        if self.legacy.is_some() {
+        // disc/centre pop-in scale instead (partial legacy skins falling back
+        // to Argon must NOT apply the legacy fade-in).
+        if is_legacy_spinner {
             alpha *= value_at(t, obj.start_time - obj.fade_in, obj.start_time, 0.0, 1.0, Easing::Linear);
         }
         if self.hidden {
@@ -2747,20 +2780,24 @@ impl SceneState {
         }
         let a = alpha as f32;
 
-        // Legacy spinner (`LegacySpinner` + `LegacyOldStyleSpinner` /
-        // `LegacyNewStyleSpinner`): only active when the skin provides
-        // `spinner-background` or `spinner-top` (`OsuLegacySkinTransformer.cs:276-284`);
-        // partial skins fall back to the Argon spinner.
-        if let Some(lg) = &self.legacy
-            && (lg.spinner_background.is_some() || lg.spinner_top.is_some())
-        {
+        if is_legacy_spinner && let Some(lg) = &self.legacy {
             let hit_time = if judged && hit { Some(jt) } else { None };
+            // `LegacySpinner.cs:206-213`: `spin` fades out 300ms on the first
+            // hit `DrawableSpinnerTick` (never on mere tracking or miss ticks).
             let first_tick_time = game
                 .spinner_ticks
                 .iter()
-                .find(|&&(idx, _, _)| idx == obj.index)
-                .map(|&(_, tt, _)| tt)
-                .or(anim.spm_started);
+                .find(|&&(oi, _, _)| oi == obj.index)
+                .map(|&(_, tt, _)| tt);
+            // `LegacyNewStyleSpinner.cs:127-130`: `glow.FlashColour(White, 200)`
+            // fires ONLY on hit `DrawableSpinnerBonusTick` (`large == true`),
+            // never on MAX revolutions past `MaximumBonusSpins`.
+            let last_bonus_tick_time = game
+                .spinner_ticks
+                .iter()
+                .rev()
+                .find(|&&(oi, tt, large)| oi == obj.index && large && tt <= t)
+                .map(|&(_, tt, _)| tt);
             draw_spinner_legacy(
                 lg,
                 assets,
@@ -2778,54 +2815,65 @@ impl SceneState {
                 hit_time,
                 self.hidden,
                 first_tick_time,
+                last_bonus_tick_time,
             );
             return;
         }
 
-        // Pop-in scales (ArgonSpinnerDisc.updateStateTransforms): phase 1
+        // Pop-in scales (`ArgonSpinnerDisc.updateStateTransforms`): phase 1
         // over [0.5p, 0.75p] (centre -> 0.3, disc -> 0.2), a hold, then
-        // phase 2 over [p, 1.5p] (nested BeginDelayedSequence(preempt/2))
+        // phase 2 over [p, 1.5p] (nested `BeginDelayedSequence(preempt/2)`)
         // to centre 0.8 / disc 1.0 - finishing half a preempt AFTER the
         // spinner starts.
         let t0 = appear;
         let p = obj.preempt;
-        let mut centre_scale = 0.0f64;
-        let mut disc_scale = 0.0f64;
-        if t >= t0 + p * 0.5 {
-            centre_scale = value_at(t, t0 + p * 0.5, t0 + p * 0.75, 0.0, 0.3, Easing::OutQuint);
-            disc_scale = value_at(t, t0 + p * 0.5, t0 + p * 0.75, 0.0, 0.2, Easing::OutQuint);
-        }
-        if t >= t0 + p {
-            centre_scale = value_at(t, t0 + p, t0 + p * 1.5, 0.3, 0.8, Easing::OutQuint);
-            disc_scale = value_at(t, t0 + p, t0 + p * 1.5, 0.2, 1.0, Easing::OutQuint);
-        }
-        // Hit/miss end animations (at the judgement time):
-        // hit -> disc 1.2x (320, Out) + the ticks spin an extra half turn;
-        // miss -> disc 0.8x (320, In).
-        let mut end_spin = 0.0f64;
-        if judged && t >= jt {
-            if hit {
-                disc_scale = value_at(t, jt, jt + 320.0, disc_scale, 1.2, Easing::Out);
-                end_spin = value_at(t, jt, jt + 320.0, 0.0, 180.0, Easing::Linear);
-            } else {
-                disc_scale = value_at(t, jt, jt + 320.0, disc_scale, 0.8, Easing::In);
+        let pre_judgement_scales = |time: f64| -> (f64, f64) {
+            let mut cs = 0.0f64;
+            let mut ds = 0.0f64;
+            if time >= t0 + p * 0.5 {
+                cs = value_at(time, t0 + p * 0.5, t0 + p * 0.75, 0.0, 0.3, Easing::OutQuint);
+                ds = value_at(time, t0 + p * 0.5, t0 + p * 0.75, 0.0, 0.2, Easing::OutQuint);
             }
-        }
+            if time >= t0 + p {
+                cs = value_at(time, t0 + p, t0 + p * 1.5, 0.3, 0.8, Easing::OutQuint);
+                ds = value_at(time, t0 + p, t0 + p * 1.5, 0.2, 1.0, Easing::OutQuint);
+            }
+            (cs, ds)
+        };
+        // Ambient rotation (`ticksContainer`): `RotateTo(25 * Duration / 2000,
+        // TimePreempt + Duration)` started at `StartTime - TimePreempt/2`, so
+        // it ends at `StartTime + TimePreempt/2 + Duration`.
+        let ambient_at = |time: f64| -> f64 {
+            value_at(
+                time,
+                t0 + p / 2.0,
+                t0 + p * 1.5 + obj.duration,
+                0.0,
+                25.0 * obj.duration / 2000.0,
+                Easing::Linear,
+            )
+        };
+
+        let (centre_scale, mut disc_scale) = pre_judgement_scales(t);
+        // Hit/miss end animations at `jt` overwrite any in-flight `disc` scale
+        // and (on hit) `ticksContainer` rotation, starting from their values AT `jt`
+        // (`ArgonSpinnerDisc.cs:258-264`).
+        let ticks_container_rot = if judged && t >= jt {
+            let (_, disc_at_jt) = pre_judgement_scales(jt);
+            if hit {
+                disc_scale = value_at(t, jt, jt + 320.0, disc_at_jt, 1.2, Easing::Out);
+                let amb_jt = ambient_at(jt);
+                value_at(t, jt, jt + 320.0, amb_jt, amb_jt + 180.0, Easing::Linear)
+            } else {
+                disc_scale = value_at(t, jt, jt + 320.0, disc_at_jt, 0.8, Easing::In);
+                ambient_at(t)
+            }
+        } else {
+            ambient_at(t)
+        };
         if disc_scale <= 0.001 {
             return;
         }
-
-        // Ambient rotation (ticksContainer): `RotateTo(25 * Duration / 2000,
-        // TimePreempt + Duration)` started at `StartTime - TimePreempt/2`, so
-        // it ends at `StartTime + TimePreempt/2 + Duration`.
-        let ambient = value_at(
-            t,
-            t0 + p / 2.0,
-            t0 + p * 1.5 + obj.duration,
-            0.0,
-            25.0 * obj.duration / 2000.0,
-            Easing::Linear,
-        );
 
         // --- Draw: ArgonSpinnerDisc ------------------------------------------
         // `ArgonSpinnerDisc` is 384x384 gamefield units (`AspectContainer`,
@@ -2859,7 +2907,7 @@ impl SceneState {
         // 0.2 `EdgeEffectType.Shadow` of radius 30. Positions are relative
         // to the padded (8) ticks container, at 0.75 of its radius, rotated
         // by the ambient container + the rotation tracker (and +180 on hit).
-        let tick_ring_rot = (ambient + end_spin + frame.display_rotation as f64) as f32;
+        let tick_ring_rot = (ticks_container_rot + frame.display_rotation as f64) as f32;
         let ticks_size = (unit - 16.0 * s) * disc;
         let tick_radius = 0.375 * ticks_size;
         let tick_half = [15.0 * s * disc, 2.5 * s * disc];
@@ -2994,45 +3042,46 @@ impl SceneState {
             list.ring(centre, cs * 0.5, 3.0 * s * centre_scale as f32, Colour::WHITE.opacity(a), Colour::WHITE.opacity(a), Blend::Alpha);
         }
 
-        // SPM + bonus counters. The SPM fades in from the FIRST tracking
-        // moment (`Result.TimeStarted`), not the spinner start.
+        // Bonus counter (`ArgonSpinner.cs:43-50, 87-106`, sibling of `spmContainer`):
+        // normal pops 1.5 -> 1.0 and fades over 1500ms; at MAX it pops to 2.8
+        // and flashes pink, fading over 500ms.
+        if let Some((bt, is_max)) = anim.bonus_flash {
+            if anim.bonus_score > 0 && t < bt + 1500.0 {
+                let x = t - bt;
+                let (pop, ba) = if is_max {
+                    (
+                        value_at(x, 0.0, 1000.0, 1.5, 2.8, Easing::OutQuint) as f32,
+                        value_at(x, 0.0, 500.0, 1.0, 0.0, Easing::Linear) as f32 * a,
+                    )
+                } else {
+                    (
+                        value_at(x, 0.0, 1000.0, 1.5, 1.0, Easing::OutQuint) as f32,
+                        value_at(x, 0.0, 1500.0, 1.0, 0.0, Easing::Linear) as f32 * a,
+                    )
+                };
+                let text = if is_max { "MAX".to_string() } else { anim.bonus_score.to_string() };
+                let pos = [centre[0], centre[1] - 100.0 * s];
+                // Default text is white. Only the MAX branch calls
+                // `FlashColour(FC618F, 400)`, which paints the text pink
+                // and eases it back to white.
+                let col = if is_max {
+                    let back = value_at(x, 0.0, 400.0, 0.0, 1.0, Easing::Linear) as f32;
+                    Colour::lerp_linear(Colour::from_hex(0xFC618F), Colour::WHITE, back)
+                } else {
+                    Colour::WHITE
+                };
+                draw_ttf_text(list, assets.atlas, assets.bold, true, &text, pos, 28.0 * s * pop, col.opacity(ba), 0.0, Blend::Alpha);
+            }
+        }
+
+        // SPM counter (`ArgonSpinner.cs:51-75, 122-128`): fades in from the
+        // FIRST tracking moment (`Result.TimeStarted`), not the spinner start.
         if let Some(started) = anim.spm_started {
             let spm_a = ((t - started) / obj.fade_in).clamp(0.0, 1.0) as f32 * a;
             let spm_pos = [centre[0], centre[1] + 60.0 * s];
             draw_ttf_text(list, assets.atlas, assets.semibold, false, &(frame.spm.trunc() as i64).to_string(), spm_pos, 28.0 * s, Colour::WHITE.opacity(spm_a), 0.0, Blend::Alpha);
             let label_pos = [spm_pos[0], spm_pos[1] + 30.0 * s];
-            draw_ttf_text(list, assets.atlas, assets.semibold, false, "SPINS PER MINUTE", label_pos, 16.0 * s, Colour::WHITE.opacity(spm_a * 0.8), 2.0 * s, Blend::Alpha);
-
-            // Bonus counter: normal pops 1.5 -> 1.0 and fades over 1500ms;
-            // at MAX it pops to 2.8 and flashes pink, fading over 500ms.
-            if let Some((bt, is_max)) = anim.bonus_flash {
-                if anim.bonus_score > 0 && t < bt + 1500.0 {
-                    let x = t - bt;
-                    let (pop, ba) = if is_max {
-                        (
-                            value_at(x, 0.0, 1000.0, 1.5, 2.8, Easing::OutQuint) as f32,
-                            value_at(x, 0.0, 500.0, 1.0, 0.0, Easing::Linear) as f32 * a,
-                        )
-                    } else {
-                        (
-                            value_at(x, 0.0, 1000.0, 1.5, 1.0, Easing::OutQuint) as f32,
-                            value_at(x, 0.0, 1500.0, 1.0, 0.0, Easing::Linear) as f32 * a,
-                        )
-                    };
-                    let text = if is_max { "MAX".to_string() } else { anim.bonus_score.to_string() };
-                    let pos = [centre[0], centre[1] - 100.0 * s];
-                    // Default text is white. Only the MAX branch calls
-                    // `FlashColour(FC618F, 400)`, which paints the text pink
-                    // and eases it back to white.
-                    let col = if is_max {
-                        let back = value_at(x, 0.0, 400.0, 0.0, 1.0, Easing::Linear) as f32;
-                        Colour::lerp_linear(Colour::from_hex(0xFC618F), Colour::WHITE, back)
-                    } else {
-                        Colour::WHITE
-                    };
-                    draw_ttf_text(list, assets.atlas, assets.bold, true, &text, pos, 28.0 * s * pop, col.opacity(ba), 0.0, Blend::Alpha);
-                }
-            }
+            draw_ttf_text(list, assets.atlas, assets.semibold, false, "SPINS PER MINUTE", label_pos, 16.0 * s, Colour::WHITE.opacity(spm_a), 0.0, Blend::Alpha);
         }
     }
 }
@@ -3062,6 +3111,7 @@ fn draw_spinner_legacy(
     hit_time: Option<f64>,
     hidden: bool,
     first_tick_time: Option<f64>,
+    last_bonus_tick_time: Option<f64>,
 ) {
     let unit = m.win_unit();
     let centre = m.win([320.0, LEGACY_SPINNER_Y_CENTRE]);
@@ -3084,17 +3134,17 @@ fn draw_spinner_legacy(
 
         if let Some(glow) = lg.spinner_glow {
             // Additive, tinted (3, 151, 255); alpha tracks the raw
-            // progress, flashes white per bonus tick hit, and fades out
-            // over 300ms from the hit state.
+            // progress, flashes white per `DrawableSpinnerBonusTick` hit
+            // (linear RGB `FlashColour`), and fades out over 300ms on hit.
             let mut glow_a = (progress as f32).clamp(0.0, 1.0);
             if let Some(ht) = hit_time {
                 glow_a *= 1.0 - ((t - ht) / 300.0).clamp(0.0, 1.0) as f32;
             }
             let mut col = Colour::rgba_bytes(3, 151, 255, 255);
-            if let Some((bt, _)) = bonus_flash {
-                // `FlashColour(White, 200)`: snaps to white, back over 200ms.
+            if let Some(bt) = last_bonus_tick_time {
+                // `FlashColour(White, 200)`: snaps to white, eases back in linear RGB.
                 let k = 1.0 - ((t - bt) / 200.0).clamp(0.0, 1.0) as f32;
-                col = Colour::lerp(col, Colour::WHITE, k);
+                col = Colour::lerp_linear(col, Colour::WHITE, k);
             }
             draw_sprite(list, glow, centre, stack_s, 0.0, col.opacity(glow_a * alpha), Blend::Additive);
         }
@@ -3114,9 +3164,9 @@ fn draw_spinner_legacy(
             draw_sprite(list, middle2, centre, stack_s, rot, Colour::WHITE.opacity(alpha), Blend::Alpha);
         }
         if let Some(middle) = lg.spinner_middle {
-            // `fixedMiddle.FadeColour(Red, Duration)` from StartTime.
+            // `fixedMiddle.FadeColour(Red, Duration)` from StartTime (linear RGB).
             let red = value_at(t, obj.start_time, obj.start_time + obj.duration, 0.0, 1.0, Easing::Linear) as f32;
-            let col = Colour::lerp(Colour::WHITE, Colour::rgba_bytes(255, 0, 0, 255), red);
+            let col = Colour::lerp_linear(Colour::WHITE, Colour::rgba_bytes(255, 0, 0, 255), red);
             draw_sprite(list, middle, centre, stack_s, 0.0, col.opacity(alpha), Blend::Alpha);
         }
     } else {
@@ -3235,12 +3285,13 @@ fn draw_spinner_legacy(
         }
     }
 
-    // "clear" sprite on completion (`onCompletedChanged`): fade in 400
-    // Out, scale 2x -> 0.8x (240 Out) -> 1x (160), gone 50ms before the
-    // judgement.
+    // "clear" sprite on completion (`LegacySpinner.onCompletedChanged`):
+    // `startTime = Math.Min(Time.Current, HitStateUpdateTime - 400)` so late
+    // completions still finish fading in before disappearing 50ms before `jt`.
     if let (Some(clear), Some(ct)) = (lg.spinner_clear, complete_at) {
-        let jt = obj.end_time.max(ct);
-        let x = t - ct;
+        let jt = hit_time.unwrap_or(obj.end_time).max(ct);
+        let start_t = ct.min(jt - 400.0);
+        let x = t - start_t;
         let clear_alpha = value_at(x, 0.0, 400.0, 0.0, 1.0, Easing::Out)
             * value_at(t, jt - 50.0, jt, 1.0, 0.0, Easing::Linear);
         if clear_alpha > 0.003 && t < jt {
@@ -4556,7 +4607,7 @@ SliderTickRate: 1
         });
         scene.cursor_expand = 1.0;
         let mut list = DrawList::new();
-        scene.draw_trail(&mut list, &assets, 1000.0);
+        scene.draw_trail(&mut list, &assets, 1000.0, 1.0);
         assert_eq!(list.vertices.len(), 4, "expected 1 Argon trail glow quad");
         let half_w = (list.vertices[1].pos[0] - list.vertices[0].pos[0]) * 0.5;
         let expected_r = ARGON_TRAIL_UNITS * 0.5 * scene.mapper.pf * 1.2 * scene.cursor_size;
@@ -4997,6 +5048,153 @@ SliderTickRate:1
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Partial legacy skin (no `spinner-background` and no `spinner-top`) falls
+    /// back to `ArgonSpinner`, which appears via pop-in scale during
+    /// `[start - 0.5*preempt, start]` and must NOT be hidden by the legacy
+    /// `[start - fade_in, start]` fade-in.
+    #[test]
+    fn partial_legacy_skin_argon_spinner_fallback_does_not_apply_legacy_fade_in() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:5
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,2000,12,0,4000,0:0:0:0:
+";
+        // AR 5 -> preempt = 1200ms, fade_in = 400ms.
+        // At t = 1500ms: inside Argon pop-in [1400, 1700], BEFORE legacy fade_in [1600, 2000]!
+        let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "osu_replay_render_partial_spinner_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = std::fs::File::create(tmp.join("hitcircle.png")).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 16, 16);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&vec![255u8; 16 * 16 * 4]).unwrap();
+
+        let mut skin = crate::skin::load_skin(Some(&tmp)).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mut scene = SceneState::new(&game, 1280, 720);
+        scene.legacy = Some(LegacyCache::new(assets.skin, &game.custom_colours));
+        let snap = crate::game::FrameSnap {
+            time: 1500.0,
+            cursor: osu_replay_judge::vec2::Vec2::new(256.0, 192.0),
+            left: false,
+            right: false,
+            smoke: false,
+            sliders: Vec::new(),
+            spinners: vec![osu_replay_judge::engine::SpinnerSnap {
+                object_index: 0,
+                visual_rotation: 0.0,
+                display_rotation: 0.0,
+                total_rotation: 0.0,
+                spm: 0.0,
+                tracking: false,
+            }],
+        };
+        let mut list = DrawList::new();
+        scene.draw_spinner(&game, &assets, &mut list, 0, 1500.0, 16.0, &snap);
+        assert!(
+            !list.vertices.is_empty(),
+            "Argon fallback spinner must render during [start - 0.5*preempt, start - fade_in]"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// `CursorTrail` (`Clock = new FramedClock()`) and `UserDimContainer`
+    /// (`break_lighten_at_rate`) run on real wall-clock time (1.0x), so under
+    /// DT (1.5x) their map-time durations scale by `rate`.
+    #[test]
+    fn cursor_trail_and_break_lighten_use_real_time_under_dt() {
+        // 1. break_lighten_at_rate: break starts at 11000ms.
+        //    800ms real time = 1200ms map time under DT (1.5).
+        //    At t = 11400ms (+400ms map = +266.7ms real), DT is less faded in than NM (+400ms real).
+        let breaks = [(11000.0, 15000.0)];
+        let nm_400 = break_lighten_at_rate(&breaks, Some(10000.0), Some(20000.0), 11400.0, 1.0);
+        let dt_400 = break_lighten_at_rate(&breaks, Some(10000.0), Some(20000.0), 11400.0, 1.5);
+        let dt_600 = break_lighten_at_rate(&breaks, Some(10000.0), Some(20000.0), 11600.0, 1.5);
+        assert!(dt_400 < nm_400, "at +400ms map-time under DT, fade progress should lag NM");
+        assert!(
+            (dt_600 - nm_400).abs() < 1e-5,
+            "+600ms map-time under DT (400ms real) must match +400ms NM"
+        );
+
+        // 2. CursorTrail: Argon trail fades over 300ms real time (= 450ms map time under DT).
+        //    At +360ms map time after emission: expired under NM (360 > 300), still visible under DT (360 < 450).
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+";
+        let game = crate::game::load_autoplay_content(map, 64, false, false).unwrap();
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mut scene = SceneState::new(&game, 1280, 720);
+        scene.trail.push(TrailPart {
+            pos: [640.0, 360.0],
+            time: 1000.0,
+            scale: 1.0,
+            rotation: 0.0,
+        });
+        let mut list_nm = DrawList::new();
+        scene.draw_trail(&mut list_nm, &assets, 1320.0, 1.0);
+        assert!(list_nm.vertices.is_empty(), "NM trail part must expire after 300ms");
+
+        let mut list_dt = DrawList::new();
+        scene.draw_trail(&mut list_dt, &assets, 1320.0, 1.5);
+        assert_eq!(list_dt.vertices.len(), 4, "DT trail part at +320ms map (=213ms real) must remain visible");
     }
 }
 

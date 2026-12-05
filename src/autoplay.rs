@@ -101,11 +101,35 @@ pub struct AutoGenerator<'a> {
     /// `MIN_FRAME_SEPARATION_FOR_ALTERNATING`.
     button_index: i32,
     preempt: f64,
+    /// Gameplay clock rate (`IApplicableToRate`: 1.5 for DT/NC, 0.75 for HT,
+    /// 1.0 for NM). Scales `GetFrameDelay`, `getReactionTime`, and divides
+    /// `ApplyModsToTimeDelta` for alternating separation and spinner spin rate.
+    rate: f64,
 }
 
 impl<'a> AutoGenerator<'a> {
     pub fn new(objects: &'a [ProcObject], ar: f64) -> Self {
-        AutoGenerator { objects, frames: Vec::new(), button_index: 0, preempt: preempt_from_ar(ar) }
+        Self::with_rate(objects, ar, 1.0)
+    }
+
+    pub fn with_rate(objects: &'a [ProcObject], ar: f64, rate: f64) -> Self {
+        let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+        AutoGenerator { objects, frames: Vec::new(), button_index: 0, preempt: preempt_from_ar(ar), rate }
+    }
+
+    /// `OsuAutoGeneratorBase.GetFrameDelay`: `ApplyModsToRate(time, 1000/60)`.
+    fn frame_delay(&self) -> f64 {
+        FRAME_DELAY * self.rate
+    }
+
+    /// `OsuAutoGenerator.getReactionTime`: `ApplyModsToRate(time, 100)`.
+    fn reaction_time(&self) -> f64 {
+        REACTION_TIME * self.rate
+    }
+
+    /// `OsuAutoGeneratorBase.ApplyModsToTimeDelta`: `(end - start) / rate`.
+    fn apply_mods_to_time_delta(&self, start_time: f64, end_time: f64) -> f64 {
+        (end_time - start_time) / self.rate
     }
 
     pub fn generate(mut self) -> Vec<ReplayFrame> {
@@ -220,7 +244,7 @@ impl<'a> AutoGenerator<'a> {
         let mut last = self.frames[self.frames.len() - 1];
 
         // Wait until Auto could "see and react" to the next note.
-        let wait_time = h.start_time - (self.preempt - REACTION_TIME).max(0.0);
+        let wait_time = h.start_time - (self.preempt - self.reaction_time()).max(0.0);
         let mut has_waited = false;
         if wait_time > last.time {
             last = Frame { time: wait_time, ..last };
@@ -228,7 +252,7 @@ impl<'a> AutoGenerator<'a> {
             self.add_frame(last);
         }
 
-        let time_difference = h.start_time - last.time;
+        let time_difference = self.apply_mods_to_time_delta(last.time, h.start_time);
 
         if time_difference >= 0.0 {
             // If the last frame is a key-up frame and there has been no
@@ -247,17 +271,18 @@ impl<'a> AutoGenerator<'a> {
             // Perform the rest of the eased movement until the target
             // position is reached.
             let last_position = last.pos;
-            let mut time = last.time + FRAME_DELAY;
+            let frame_delay = self.frame_delay();
+            let mut time = last.time + frame_delay;
             while time < h.start_time {
                 let t = ((time - last.time) / (h.start_time - last.time)).clamp(0.0, 1.0);
                 let pos = Vec2::lerp(last_position, target_pos, easing(t));
                 self.add_frame(Frame { time: time.floor(), pos, action: last.action, key_up: false });
-                time += FRAME_DELAY;
+                time += frame_delay;
             }
         }
 
         // Start alternating once the time separation is too small
-        // (faster than ~225BPM).
+        // (faster than ~225BPM real-time).
         if time_difference >= 0.0 && time_difference < MIN_FRAME_SEPARATION_FOR_ALTERNATING {
             self.button_index += 1;
         } else {
@@ -325,19 +350,22 @@ impl<'a> AutoGenerator<'a> {
                 let radius = difference.length();
                 let mut angle = if radius == 0.0 { 0.0 } else { difference.y.atan2(difference.x) };
 
+                let frame_delay = self.frame_delay();
                 let mut previous_frame_time = h.start_time;
-                let mut next_frame = h.start_time + FRAME_DELAY;
+                let mut next_frame = h.start_time + frame_delay;
                 while next_frame < h.end_time {
-                    angle += (next_frame - previous_frame_time) as f32 * spinner_direction * SPIN_RADS_PER_MS;
+                    let dt = self.apply_mods_to_time_delta(previous_frame_time, next_frame);
+                    angle += dt as f32 * spinner_direction * SPIN_RADS_PER_MS;
 
                     let pos = SPINNER_CENTRE + Vec2::new(angle.cos() * SPIN_RADIUS, angle.sin() * SPIN_RADIUS);
                     self.add_frame(Frame { time: next_frame.floor(), pos, action: Some(action), key_up: false });
 
                     previous_frame_time = next_frame;
-                    next_frame += FRAME_DELAY;
+                    next_frame += frame_delay;
                 }
 
-                angle += (h.end_time - previous_frame_time) as f32 * spinner_direction * SPIN_RADS_PER_MS;
+                let dt = self.apply_mods_to_time_delta(previous_frame_time, h.end_time);
+                angle += dt as f32 * spinner_direction * SPIN_RADS_PER_MS;
                 let end_position = SPINNER_CENTRE + Vec2::new(angle.cos() * SPIN_RADIUS, angle.sin() * SPIN_RADIUS);
 
                 self.add_frame(Frame { time: h.end_time, pos: end_position, action: Some(action), key_up: false });
@@ -346,11 +374,12 @@ impl<'a> AutoGenerator<'a> {
             }
             ProcKind::Slider { path, span_count, duration, .. } => {
                 let stacked = stacked_position(h);
-                let mut j = FRAME_DELAY;
+                let frame_delay = self.frame_delay();
+                let mut j = frame_delay;
                 while j < *duration {
                     let pos = stacked + curve_position_at(path, *span_count, j / *duration);
                     self.add_frame(Frame { time: h.start_time + j, pos, action: Some(action), key_up: false });
-                    j += FRAME_DELAY;
+                    j += frame_delay;
                 }
                 self.add_frame(Frame { time: h.end_time, pos: stacked_end_position(h), action: Some(action), key_up: false });
             }
@@ -361,5 +390,91 @@ impl<'a> AutoGenerator<'a> {
         if self.frames[self.frames.len() - 1].time <= end_frame.time {
             self.add_frame(end_frame);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use osu_replay_judge::mods::legacy_bits;
+
+    #[test]
+    fn autoplay_spinner_spm_matches_477_under_nm_dt_and_ht() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,1000,12,0,3000,0:0:0:0:
+";
+        for (label, bits) in [
+            ("NM", 0u32),
+            ("DT", legacy_bits::DOUBLETIME),
+            ("HT", legacy_bits::HALFTIME),
+        ] {
+            let game = crate::game::load_autoplay_content(map, bits, false, false).unwrap();
+            // Sample mid-spinner SPM around t = 2500ms (well past the 595ms warm-up window).
+            let snap = game
+                .snapshots
+                .iter()
+                .find(|s| s.time >= 2500.0 && !s.spinners.is_empty())
+                .expect("expected mid-spinner snapshot");
+            let spm = snap.spinners[0].spm;
+            assert!(
+                (spm - 477.0).abs() < 20.0,
+                "{label}: expected ~477 SPM (matching lazer OsuAutoGenerator), got {spm}"
+            );
+        }
+    }
+
+    #[test]
+    fn autoplay_alternating_threshold_scales_with_rate() {
+        // Two circles 350ms map-time apart (after KEY_UP_DELAY=50ms, delta = 300ms):
+        // - NM (1.0): 300ms real >= 266ms -> single-tap (same button: Left, Left).
+        // - DT (1.5): 200ms real < 266ms -> alternate (Left, Right).
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+150,192,1000,1,0,0:0:0:0:
+350,192,1350,1,0,0:0:0:0:
+";
+        let nm = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        let dt = crate::game::load_autoplay_content(map, legacy_bits::DOUBLETIME, false, false).unwrap();
+        let press_at = |g: &crate::game::GameData, t: f64| -> (bool, bool) {
+            let l = g.key_transitions[0].iter().any(|e| e.pressed && (e.time - t).abs() < 1.0);
+            let r = g.key_transitions[1].iter().any(|e| e.pressed && (e.time - t).abs() < 1.0);
+            (l, r)
+        };
+        assert_eq!(press_at(&nm, 1000.0), (true, false));
+        assert_eq!(press_at(&nm, 1350.0), (true, false), "NM 300ms post-keyup separation should singletap");
+        assert_eq!(press_at(&dt, 1000.0), (true, false));
+        assert_eq!(press_at(&dt, 1350.0), (false, true), "DT 300ms map (=200ms real < 266ms) should alternate");
     }
 }

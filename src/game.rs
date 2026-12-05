@@ -892,9 +892,9 @@ pub fn load_autoplay_content(osu_text: &str, mods_bits: u32, hidden: bool, with_
     let difficulty = process::apply_difficulty_mods(map.difficulty, mods.hard_rock, mods.easy);
     let processed = process::process(&map, difficulty, classic, mods.hard_rock);
 
-    // The generator works entirely in gameplay-clock ms (object times and
-    // preempt are map-time values), so rate mods need no adjustments here.
-    let frames = crate::autoplay::AutoGenerator::new(&processed.objects, difficulty.ar as f64).generate();
+    // `OsuAutoGenerator` scales `GetFrameDelay`, `getReactionTime`, alternating
+    // separation, and spinner spin angle deltas by the rate-affecting mods.
+    let frames = crate::autoplay::AutoGenerator::with_rate(&processed.objects, difficulty.ar as f64, mods.rate).generate();
     let breaks = processed.breaks.clone();
 
     let mut engine = Engine::new(processed, &mods);
@@ -1154,7 +1154,9 @@ pub fn build(
                 }
             }
             "stick" => {
-                spinner_ticks.push((entry.object_index, entry.time, entry.result == HitResult::LargeBonus));
+                if osu_replay_judge::score::hit_result_ext::is_hit(entry.result) {
+                    spinner_ticks.push((entry.object_index, entry.time, entry.result == HitResult::LargeBonus));
+                }
             }
             "smax" => {
                 spinner_max_ticks.push((entry.object_index, entry.time));
