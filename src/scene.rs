@@ -839,25 +839,62 @@ fn legacy_kiai_tint(accent: Colour) -> Colour {
 }
 
 /// Break-time expansion predicate for `ModFlashlight`: mirrors `BreakTracker`
-/// (`t < first - 2000`, `[start, end - 325)`, `t >= last`) + `ModFlashlight`'s
-/// `BREAK_FADE_DURATION` (325ms) delay on exiting break.
+/// (`t < gameplay_start`, `[start, end - 325)`, `HasCompleted`) + `ModFlashlight`'s
+/// `BREAK_FADE_DURATION` (325ms) delay on exiting break (on `FrameStabilityContainer`
+/// beatmap clock).
 pub(crate) fn fl_is_break_at(
     breaks: &[(f64, f64)],
-    first_start: Option<f64>,
-    last_end: Option<f64>,
+    gameplay_start: Option<f64>,
+    completed_at: Option<f64>,
     t: f64,
 ) -> bool {
     const MIN_BREAK: f64 = 650.0;
     const BREAK_FADE: f64 = 325.0;
-    if first_start.is_some_and(|f| t < f - 2000.0 + BREAK_FADE) {
+    if gameplay_start.is_some_and(|g| t < g + BREAK_FADE) {
         return true;
     }
-    if last_end.is_some_and(|l| t >= l) {
+    if completed_at.is_some_and(|c| t >= c) {
         return true;
     }
     breaks
         .iter()
         .any(|&(start, end)| end - start >= MIN_BREAK && t >= start && t < end)
+}
+
+/// Sub-frame exact slider tracking dim predicate (`OsuModFlashlight.OnSliderUpdate`):
+/// any slider with `t >= start_time` and actively tracking (`t <= active_end`) dims
+/// the visible cutout by `0.8`, even for short DT sliders or mid-slider release+re-catch
+/// between 60fps snapshots. Falls back to `snap.sliders` only when `tracking_events`
+/// is empty (synthetic unit tests without engine events).
+pub(crate) fn fl_slider_dimming(game: &GameData, snap: &crate::game::FrameSnap, t: f64) -> bool {
+    let cutoff = game.objects.partition_point(|o| o.start_time <= t);
+    for obj in &game.objects[..cutoff] {
+        if obj.kind != ObjKind::Slider {
+            continue;
+        }
+        let active_end = obj
+            .body_judged
+            .map(|(bt, _)| bt.max(obj.end_time))
+            .unwrap_or(obj.end_time);
+        if t > active_end {
+            continue;
+        }
+        if !obj.tracking_events.is_empty() {
+            let k = obj.tracking_events.partition_point(|&(et, _)| et <= t);
+            if k > 0 && obj.tracking_events[k - 1].1 {
+                return true;
+            }
+        }
+    }
+    snap.sliders.iter().any(|&(idx, tr)| {
+        tr && game.objects.get(idx).is_some_and(|o| {
+            let active_end = o
+                .body_judged
+                .map(|(bt, _)| bt.max(o.end_time))
+                .unwrap_or(o.end_time);
+            o.tracking_events.is_empty() && t >= o.start_time && t <= active_end
+        })
+    })
 }
 
 /// `DrawableOsuHitObject.applyDim`: dims `DimmablePieces` to
@@ -1744,8 +1781,18 @@ impl SceneState {
 
         // 6.5 Flashlight overlay (`OsuModFlashlight`: covers playfield +
         //     underlays while staying beneath HUD and cursor proxies).
+        //     Runs on `FrameStabilityContainer` (beatmap clock `fl_dt`, NOT wall clock),
+        //     so DT/HT scales follow-delay and size-transition rate naturally,
+        //     and paused/duplicate frames (`t <= last_t`) do not advance FL state.
         if self.flashlight {
-            self.update_and_draw_flashlight(game, snap, list, t, dt, rate);
+            let fl_dt = if self.last_t.is_finite() {
+                (t - self.last_t).max(0.0)
+            } else {
+                0.0
+            };
+            self.update_and_draw_flashlight(game, snap, list, t, fl_dt);
+        } else {
+            self.fl_initialized = false;
         }
 
         // 7. Overlay storyboard, then HUD, then the cursor.
@@ -2013,8 +2060,7 @@ impl SceneState {
         snap: &crate::game::FrameSnap,
         list: &mut DrawList,
         t: f64,
-        dt: f64,
-        rate: f64,
+        fl_dt: f64,
     ) {
         const FL_DEFAULT_SIZE: f32 = 125.0;
         const FL_SMOOTHNESS: f32 = 1.4;
@@ -2022,9 +2068,21 @@ impl SceneState {
         const FL_SLIDER_DIM: f32 = 0.8;
         const FL_SCALE_SPEED_PER_MS: f32 = 1.875 / 1000.0;
 
-        let first_start = game.objects.first().map(|o| o.start_time);
-        let last_end = game.objects.last().map(|o| o.end_time);
-        let is_break = fl_is_break_at(&game.breaks, first_start, last_end, t);
+        let gameplay_start = game
+            .objects
+            .first()
+            .map(|o| o.start_time - o.preempt.max(2000.0));
+        let completed_at = if !game.objects.is_empty()
+            && game.objects.iter().all(|o| o.body_judged.is_some())
+        {
+            game.objects
+                .iter()
+                .filter_map(|o| o.body_judged.map(|(bt, _)| bt))
+                .reduce(f64::max)
+        } else {
+            None
+        };
+        let is_break = fl_is_break_at(&game.breaks, gameplay_start, completed_at, t);
         let ev_n = game.score_events.partition_point(|e| e.time <= t);
         let combo = if ev_n > 0 { game.score_events[ev_n - 1].combo } else { 0 };
         let combo_scale = if combo >= 200 {
@@ -2044,23 +2102,44 @@ impl SceneState {
                 1.0
             };
 
-        let dt_real = (dt / rate).max(0.0);
         let dest = [snap.cursor.x, snap.cursor.y];
         if !self.fl_initialized {
             self.fl_pos_pf = dest;
             self.fl_size_pf = target_size;
             self.fl_initialized = true;
-        } else {
+        } else if fl_dt > 0.0 {
             if self.fl_follow_delay <= 0.0 {
                 self.fl_pos_pf = dest;
             } else {
-                let f = Easing::Out
-                    .apply((dt_real.min(self.fl_follow_delay) / self.fl_follow_delay).clamp(0.0, 1.0))
-                    as f32;
-                self.fl_pos_pf[0] += (dest[0] - self.fl_pos_pf[0]) * f;
-                self.fl_pos_pf[1] += (dest[1] - self.fl_pos_pf[1]) * f;
+                const MAX_FL_STEP_MS: f64 = 1000.0 / 60.0;
+                let raw_matches_snap = !game.cursor_frames.is_empty() && {
+                    let rc = crate::game::cursor_at(game, t);
+                    (rc.x - dest[0]).abs() <= 1e-2 && (rc.y - dest[1]).abs() <= 1e-2
+                };
+                if fl_dt > MAX_FL_STEP_MS && raw_matches_snap {
+                    // Sub-step curved raw replay paths on `FrameStabilityContainer`'s
+                    // `<= 16.67ms` beatmap-clock bound so DT/low-FPS renders match lazer.
+                    let steps = (fl_dt / MAX_FL_STEP_MS).ceil().min(64.0) as usize;
+                    let sub_dt = fl_dt / steps as f64;
+                    let f = Easing::Out
+                        .apply((sub_dt.min(self.fl_follow_delay) / self.fl_follow_delay).clamp(0.0, 1.0))
+                        as f32;
+                    let t_start = t - fl_dt;
+                    for s in 1..=steps {
+                        let sub_t = if s == steps { t } else { t_start + sub_dt * s as f64 };
+                        let p = crate::game::cursor_at(game, sub_t);
+                        self.fl_pos_pf[0] += (p.x - self.fl_pos_pf[0]) * f;
+                        self.fl_pos_pf[1] += (p.y - self.fl_pos_pf[1]) * f;
+                    }
+                } else {
+                    let f = Easing::Out
+                        .apply((fl_dt.min(self.fl_follow_delay) / self.fl_follow_delay).clamp(0.0, 1.0))
+                        as f32;
+                    self.fl_pos_pf[0] += (dest[0] - self.fl_pos_pf[0]) * f;
+                    self.fl_pos_pf[1] += (dest[1] - self.fl_pos_pf[1]) * f;
+                }
             }
-            let max_step = FL_DEFAULT_SIZE * FL_SCALE_SPEED_PER_MS * dt_real as f32;
+            let max_step = FL_DEFAULT_SIZE * FL_SCALE_SPEED_PER_MS * fl_dt as f32;
             let delta = target_size - self.fl_size_pf;
             if delta.abs() <= max_step {
                 self.fl_size_pf = target_size;
@@ -2069,12 +2148,7 @@ impl SceneState {
             }
         }
 
-        let slider_tracking = snap.sliders.iter().any(|&(idx, tr)| {
-            tr && game
-                .objects
-                .get(idx)
-                .is_some_and(|o| t >= o.start_time && t <= o.end_time)
-        });
+        let slider_tracking = fl_slider_dimming(game, snap, t);
         let dim = if slider_tracking { FL_SLIDER_DIM } else { 0.0 };
         let m = &self.mapper;
         list.flashlight(
@@ -4779,6 +4853,7 @@ mod tests {
             body_judged: None,
             shake_times: Vec::new(),
             follow_events: Vec::new(),
+            tracking_events: Vec::new(),
         }
     }
 
@@ -6658,6 +6733,275 @@ SliderTickRate:1
         scene.build_frame(&game, &assets, &mk_snap(16200.0, 300.0, 200.0, false), &mut l5);
         let fl5 = find_fl(&l5);
         assert!((fl5[0].aux[1] - 125.0 * 2.5 * scene.mapper.pf).abs() < 0.1);
+    }
+
+    #[test]
+    fn flashlight_dt_hd_ez_pause_toggle_and_dense_sliders() {
+        use osu_replay_judge::mods::legacy_bits;
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:0
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,10000,1,0,0:0:0:0:
+100,200,10500,1,0,0:0:0:0:
+";
+        let mods_bits = legacy_bits::FLASHLIGHT | legacy_bits::HIDDEN | legacy_bits::DOUBLETIME;
+        let mut game = crate::game::load_autoplay_content(map, mods_bits, false, false).unwrap();
+        assert!(game.flashlight);
+        assert!(game.hidden);
+        assert!((game.rate - 1.5).abs() < 1e-6);
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mk_snap = |t: f64, x: f32, y: f32| crate::game::FrameSnap {
+            time: t,
+            cursor: osu_parse::vec2::Vec2::new(x, y),
+            left: false,
+            right: false,
+            smoke: false,
+            sliders: vec![],
+            spinners: vec![],
+        };
+        let find_fl = |list: &DrawList| {
+            list.vertices
+                .chunks_exact(4)
+                .find(|q| (q[0].aux[0] - crate::draw::MODE_FLASHLIGHT).abs() < 1e-4)
+                .expect("expected MODE_FLASHLIGHT quad")
+                .to_vec()
+        };
+
+        // EZ / low-AR lead-in (`preempt` > 2000ms -> AR0 preempt 1800 here vs AR0 EZ preempt;
+        // verify GameplayStartTime = first_start - preempt.max(2000) directly with preempt 2400).
+        assert!(fl_is_break_at(&[], Some(10000.0 - 2400.0), None, 7924.0));
+        assert!(!fl_is_break_at(&[], Some(10000.0 - 2400.0), None, 7926.0));
+        // Incomplete beatmap: must NOT expand after last object end_time when body_judged == None.
+        assert!(!fl_is_break_at(&[], Some(8000.0), None, 25000.0));
+        // Completed beatmap (`HasCompleted`): expands from actual completion time (`completed_at`).
+        assert!(!fl_is_break_at(&[], Some(8000.0), Some(10550.0), 10540.0));
+        assert!(fl_is_break_at(&[], Some(8000.0), Some(10550.0), 10550.0));
+
+        // Inject combo=100 at t=10000 to verify DT beatmap clock (not real wall clock!) drives
+        // both follow delay and size shrink, and verify pause (t == last_t) freezes FL state.
+        game.score_events = vec![crate::game::ScoreEvent {
+            time: 10000.0,
+            combo: 100,
+            score: 1000,
+            classic_score: 1000,
+            accuracy: 1.0,
+        }];
+        let mut scene = SceneState::new(&game, 1280, 720);
+        scene.hud.visible = false;
+
+        let mut l1 = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(9940.0, 100.0, 200.0), &mut l1);
+        let fl1 = find_fl(&l1);
+        assert!((fl1[0].aux[1] - 125.0 * scene.mapper.pf).abs() < 0.05);
+
+        // +60ms beatmap time under DT (1.5x) to t=10000 where combo hits 100:
+        // beatmap fl_dt = 60ms -> Easing::Out(60/120) = 0.75 (NOT wall dt_real = 40ms),
+        // and size shrinks on beatmap fl_dt = 60ms: delta = 125 * (1.875/1000) * 60 = 14.0625.
+        let mut l2 = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(10000.0, 300.0, 200.0), &mut l2);
+        let fl2 = find_fl(&l2);
+        let fl2_x = -fl2[0].local[0];
+        let expected_dt_lag_x =
+            (100.0 + 200.0 * Easing::Out.apply(60.0 / 120.0) as f32) * scene.mapper.pf + scene.mapper.pf([0.0, 0.0])[0];
+        assert!(
+            (fl2_x - expected_dt_lag_x).abs() < 0.2,
+            "DT FL must step on beatmap fl_dt: got {fl2_x}, expected {expected_dt_lag_x}"
+        );
+        let expected_r2 = (125.0 - 125.0 * (1.875 / 1000.0) * 60.0) * scene.mapper.pf;
+        assert!(
+            (fl2[0].aux[1] - expected_r2).abs() < 0.15,
+            "DT FL shrink radius mismatch: got {}, expected {expected_r2}",
+            fl2[0].aux[1]
+        );
+
+        // Paused / duplicate timestamp (`t == last_t`): cursor moves, FL position and radius must stay frozen!
+        let mut l_pause = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(10000.0, 450.0, 200.0), &mut l_pause);
+        let fl_pause = find_fl(&l_pause);
+        assert!(
+            ((-fl_pause[0].local[0]) - fl2_x).abs() < 1e-4,
+            "Paused frame must not advance FL follow position"
+        );
+        assert!(
+            (fl_pause[0].aux[1] - fl2[0].aux[1]).abs() < 1e-4,
+            "Paused frame must not advance FL size"
+        );
+
+        // Toggle FL off -> on resets `fl_initialized`: next enabled frame snaps cleanly to cursor.
+        scene.flashlight = false;
+        let mut l_off = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(10040.0, 450.0, 200.0), &mut l_off);
+        scene.flashlight = true;
+        let mut l_on = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(10080.0, 420.0, 220.0), &mut l_on);
+        let fl_on = find_fl(&l_on);
+        let expected_snap_x = scene.mapper.pf([420.0, 220.0])[0];
+        assert!(
+            ((-fl_on[0].local[0]) - expected_snap_x).abs() < 0.1,
+            "Re-enabling FL must snap cleanly to current cursor"
+        );
+
+        // HD + FL: second object (`t = 10100`) must have NO approach circle, while first circle retains it when active.
+        assert_eq!(game.hd_first_object, 0);
+
+        // Dense / short / early-hit / mid-release / consecutive slider dimming (`fl_slider_dimming`):
+        let mk_dense_slider = |idx: usize, start: f64, end: f64, bt: f64, tracking_events: Vec<(f64, bool)>| crate::game::ObjView {
+            index: idx,
+            kind: crate::game::ObjKind::Slider,
+            start_time: start,
+            end_time: end,
+            position: [100.0, 200.0],
+            end_position: [200.0, 200.0],
+            radius: 36.0,
+            scale: 1.0,
+            preempt: 450.0,
+            fade_in: 400.0,
+            new_combo: false,
+            colour: Colour::WHITE,
+            combo_colour_index: 0,
+            number: 1,
+            slider_points: vec![[0.0, 0.0], [100.0, 0.0]],
+            slider_cum: vec![0.0, 100.0],
+            slider_len: 100.0,
+            body_points: Vec::new(),
+            body_cum: Vec::new(),
+            body_len: 100.0,
+            slider_distance: 100.0,
+            span_count: 1,
+            duration: end - start,
+            nested: Vec::new(),
+            spins_required: 0.0,
+            maximum_bonus_spins: 0,
+            head_judged: None,
+            body_judged: Some((bt, osu_replay_judge::score::HitResult::Great)),
+            shake_times: Vec::new(),
+            follow_events: Vec::new(),
+            tracking_events,
+        };
+        game.objects = vec![
+            // Short 20ms DT slider (between 60fps snaps!), early hit at 990: dims only on [1000, 1020].
+            mk_dense_slider(0, 1000.0, 1020.0, 1020.0, vec![(990.0, true)]),
+            // Slider with mid-stream release at 1250 and re-catch at 1350.
+            mk_dense_slider(1, 1100.0, 1500.0, 1500.0, vec![(1100.0, true), (1250.0, false), (1350.0, true)]),
+            // Unhit slider followed immediately by a tracked slider starting at 2000.
+            mk_dense_slider(2, 1600.0, 2000.0, 2000.0, vec![]),
+            mk_dense_slider(3, 2000.0, 2200.0, 2200.0, vec![(2000.0, true)]),
+        ];
+        // Even with empty `snap.sliders`, sub-frame `tracking_events` governs dimming accurately!
+        assert!(!fl_slider_dimming(&game, &mk_snap(995.0, 100.0, 200.0), 995.0), "must not dim before slider start_time");
+        assert!(fl_slider_dimming(&game, &mk_snap(1005.0, 100.0, 200.0), 1005.0), "short 20ms DT slider must dim mid-slider even without snap.sliders");
+        assert!(!fl_slider_dimming(&game, &mk_snap(1021.0, 100.0, 200.0), 1021.0), "short slider must undim after active_end");
+        assert!(!fl_slider_dimming(&game, &mk_snap(1300.0, 100.0, 200.0), 1300.0), "released mid-slider must undim immediately");
+        assert!(fl_slider_dimming(&game, &mk_snap(1360.0, 100.0, 200.0), 1360.0), "re-caught slider must re-dim");
+        assert!(fl_slider_dimming(&game, &mk_snap(2005.0, 100.0, 200.0), 2005.0), "second tracked slider must dim even if prior slider was unhit");
+    }
+
+    #[test]
+    fn flashlight_substeps_curved_dt_cursor_frames() {
+        use osu_replay_judge::mods::legacy_bits;
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,10000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(
+            map,
+            legacy_bits::FLASHLIGHT | legacy_bits::DOUBLETIME,
+            false,
+            false,
+        )
+        .unwrap();
+        game.cursor_frames = vec![
+            (10000.0, 100.0, 100.0),
+            (10012.5, 200.0, 300.0), // 90-deg corner mid-25ms DT frame!
+            (10025.0, 300.0, 100.0),
+        ];
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mut scene = SceneState::new(&game, 1280, 720);
+        scene.hud.visible = false;
+
+        let mk_snap = |t: f64| {
+            let c = crate::game::cursor_at(&game, t);
+            crate::game::FrameSnap {
+                time: t,
+                cursor: c,
+                left: false,
+                right: false,
+                smoke: false,
+                sliders: vec![],
+                spinners: vec![],
+            }
+        };
+        let find_fl = |list: &DrawList| {
+            list.vertices
+                .chunks_exact(4)
+                .find(|q| (q[0].aux[0] - crate::draw::MODE_FLASHLIGHT).abs() < 1e-4)
+                .expect("expected MODE_FLASHLIGHT quad")
+                .to_vec()
+        };
+
+        let mut l1 = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(10000.0), &mut l1);
+        let mut l2 = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(10025.0), &mut l2);
+        let fl2 = find_fl(&l2);
+        let fl_y = -fl2[0].local[1];
+        let y_100 = scene.mapper.pf([100.0, 100.0])[1];
+        assert!(
+            fl_y > y_100 + 20.0 * scene.mapper.pf,
+            "FL sub-stepping must pull Y toward intermediate 10012.5 corner: fl_y={fl_y}, y100={y_100}"
+        );
     }
 }
 

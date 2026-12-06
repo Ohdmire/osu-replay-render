@@ -587,9 +587,46 @@ fn slide_loop_samples(obj_samples: &[HitSample], obj_normal: HitSample, sound_ty
     out
 }
 
-/// Tracking runs of a slider (map ms): consecutive tracked snapshots
-/// extend a run to the next frame boundary, an untracked frame flushes.
+/// Tracking runs of a slider (map ms): prefers exact sub-frame
+/// `obj.tracking_events` clamped to `[obj.start_time, obj.end_time]` so short
+/// DT sliders and mid-frame drops/re-catches are never clipped to 60fps
+/// snapshots; falls back to `game.snapshots` only when `tracking_events` is empty.
 fn tracked_runs(game: &GameData, obj: &crate::game::ObjView) -> Vec<(f64, f64)> {
+    if !obj.tracking_events.is_empty() {
+        let mut runs: Vec<(f64, f64)> = Vec::new();
+        let mut active = false;
+        let mut run_start: Option<f64> = None;
+        for &(et, tr) in &obj.tracking_events {
+            if et > obj.end_time {
+                break;
+            }
+            if et <= obj.start_time {
+                active = tr;
+                continue;
+            }
+            if active && run_start.is_none() {
+                run_start = Some(obj.start_time);
+            }
+            if tr && !active {
+                run_start = Some(et);
+            } else if !tr && active {
+                if let Some(a) = run_start.take()
+                    && et > a
+                {
+                    runs.push((a, et));
+                }
+            }
+            active = tr;
+        }
+        if active {
+            let a = run_start.unwrap_or(obj.start_time);
+            if obj.end_time > a {
+                runs.push((a, obj.end_time));
+            }
+        }
+        return runs;
+    }
+
     let mut runs: Vec<(f64, f64)> = Vec::new();
     let mut run: Option<(f64, f64)> = None;
     for (i, snap) in game.snapshots.iter().enumerate() {
@@ -3063,5 +3100,44 @@ mod beatmap_layer_tests {
         assert_eq!(second.volume, 80);
         assert_eq!(second.slot(), SampleSlot::File { filename: "tickle.wav".to_string() });
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tracked_runs_uses_subframe_tracking_events_for_short_dt_sliders() {
+        use osu_replay_judge::mods::legacy_bits;
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,2,0,L|150:200,1,50
+";
+        let mut game = crate::game::load_autoplay_content(map, legacy_bits::DOUBLETIME, false, false).unwrap();
+        // Wipe snapshots in [900, 1600] to prove `tracked_runs` reads sub-frame `tracking_events` directly.
+        game.snapshots.clear();
+        let mut s_short = game.objects[0].clone();
+        s_short.start_time = 1000.0;
+        s_short.end_time = 1015.0;
+        s_short.tracking_events = vec![(995.0, true)];
+        assert_eq!(tracked_runs(&game, &s_short), vec![(1000.0, 1015.0)]);
+
+        let mut s_split = game.objects[0].clone();
+        s_split.start_time = 1000.0;
+        s_split.end_time = 1500.0;
+        s_split.tracking_events = vec![(990.0, true), (1120.0, false), (1210.0, true)];
+        assert_eq!(tracked_runs(&game, &s_split), vec![(1000.0, 1120.0), (1210.0, 1500.0)]);
     }
 }
