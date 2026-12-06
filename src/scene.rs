@@ -1995,15 +1995,15 @@ impl SceneState {
         let head_hit = head.map(|(ht, hit)| hit && t >= ht).unwrap_or(false);
 
         // Parent end fade (`DrawableSlider.UpdateHitStateTransforms`: 240ms
-        // fade-out at `bt` applies to all slider children: body, ticks,
-        // repeats, tail, head, ball, follow circle). `DrawableSlider` itself
-        // snaps to alpha 1 at `appear` (`DrawableHitObject.UpdateInitialTransforms`),
-        // while `Body` fades in over `obj.fade_in`.
-        let slider_end_fade = if body_judged {
-            value_at(t, bt, bt + 240.0, 1.0, 0.0, Easing::Linear)
-        } else {
-            1.0
-        };
+        // fade-out at `HitStateUpdateTime` applies to all slider children:
+        // body, ticks, repeats, tail, head, ball, follow circle). `Slider`
+        // uses `HitWindows.Empty`, so `HitStateUpdateTime == obj.end_time`
+        // even when `bt` (`RawTime`) is later on a DT frame or late head hit,
+        // and the 240ms fade runs in all states (Idle / Hit / Miss).
+        // `DrawableSlider` itself snaps to alpha 1 at `appear`, while `Body`
+        // fades in over `obj.fade_in`.
+        let slider_hit_time = if body_judged { obj.end_time.min(bt) } else { obj.end_time };
+        let slider_end_fade = value_at(t, slider_hit_time, slider_hit_time + 240.0, 1.0, 0.0, Easing::Linear);
         if slider_end_fade <= 0.003 {
             return;
         }
@@ -2079,8 +2079,8 @@ impl SceneState {
                     Easing::OutQuad,
                 ) as f32;
             }
-            if body_judged && body_hit && head_hit && self.snaking_out && t > bt {
-                fade *= value_at(t, bt, bt + 40.0, 1.0, 0.0, Easing::Linear) as f32;
+            if body_judged && body_hit && head_hit && self.snaking_out && t >= bt {
+                fade *= value_at(t, slider_hit_time, slider_hit_time + 40.0, 1.0, 0.0, Easing::Linear) as f32;
             }
             if fade > 0.003 {
                 let screen_segments: Vec<([f32; 2], [f32; 2])> = body_capsules
@@ -3909,22 +3909,23 @@ fn draw_slider_tick(
         return;
     }
 
-    let (j_time, j_hit) = match judged {
-        Some((time, r)) => (Some(time), hit_result_ext::is_hit(r)),
-        None => (None, false),
-    };
-
     let mut alpha = value_at(t, appear, appear + 150.0, 0.0, 1.0, Easing::Linear) * parent_alpha;
     let mut scale = value_at(t, appear, appear + 600.0, 0.5, 1.0, Easing::OutElasticHalf);
-    if let Some(jt) = j_time {
-        if t > jt {
-            alpha *= value_at(t, jt, jt + 150.0, 1.0, 0.0, Easing::OutQuint);
-            if j_hit {
-                // `DrawableSliderTick.cs:96`: `this.ScaleTo(Scale * 1.5f, ANIM_DURATION, Easing.Out)`.
-                let scale_at_jt = value_at(jt, appear, appear + 600.0, 0.5, 1.0, Easing::OutElasticHalf);
-                scale = value_at(t, jt, jt + 150.0, scale_at_jt, scale_at_jt * 1.5, Easing::Out);
-            }
+    // `SliderTick` uses `HitWindows.Empty`, so `HitStateUpdateTime == min(RawTime, time) == time`.
+    if let Some((jt, r)) = judged
+        && t >= jt
+    {
+        let hit_time = time.min(jt);
+        alpha *= value_at(t, hit_time, hit_time + 150.0, 1.0, 0.0, Easing::OutQuint);
+        if hit_result_ext::is_hit(r) {
+            // `DrawableSliderTick.cs:96`: `this.ScaleTo(Scale * 1.5f, ANIM_DURATION, Easing.Out)`.
+            let scale_at_hit = value_at(hit_time, appear, appear + 600.0, 0.5, 1.0, Easing::OutElasticHalf);
+            let scale_at_jt = value_at(jt, appear, appear + 600.0, 0.5, 1.0, Easing::OutElasticHalf);
+            scale = value_at(t, hit_time, hit_time + 150.0, scale_at_hit, scale_at_jt * 1.5, Easing::Out);
         }
+    } else if t >= time + tick_preempt {
+        // `DrawableSliderTick.UpdateHitStateTransforms(Idle)`: `this.Delay(TimePreempt).FadeOut()`.
+        return;
     }
     // HD tick window (`OsuModHidden.cs`: `Math.Min(tick.TimePreempt - 150, 1000)`).
     if hidden {
@@ -3959,22 +3960,38 @@ fn draw_slider_tick(
     list.ring(pos, size, border, obj.colour.opacity(alpha as f32), obj.colour.opacity(alpha as f32), Blend::Alpha);
 }
 
-/// Repeat-arrow fade: `ApplyRepeatFadeIn` in, then the hit/miss fade of
-/// `DrawableSliderRepeat.UpdateHitStateTransforms` (Out / linear 300ms or
-/// spanDuration, whichever is shorter).
+/// Repeat-arrow fade: `ApplyRepeatFadeIn` in, then the state transform of
+/// `DrawableSliderRepeat.UpdateHitStateTransforms` / `OsuModHidden`:
+/// - `SliderEndCircle` uses `HitWindows.Empty`, so `HitStateUpdateTime` is
+///   `min(RawTime, time) == time` (`repeat.StartTime`), NOT `jt` (`RawTime`,
+///   which can be up to +25ms later on 60Hz DT or much later on a late head hit).
+/// - Under HD (`OsuModHidden.cs:103-104`), `sliderRepeat.FadeOut()` runs at
+///   `HitStateUpdateTime == time` in all states (Idle / Hit / Miss).
+/// - Under NM, `Idle` hides at `time + repeat_preempt`, while `Hit`/`Miss`
+///   fade out over `[hit_time, hit_time + anim_duration]` once `t >= jt`.
+#[allow(clippy::too_many_arguments)]
 fn repeat_fade(
     t: f64,
+    time: f64,
+    repeat_preempt: f64,
     fade_start: f64,
     fade_time: f64,
     judged: Option<(f64, HitResult)>,
     anim_duration: f64,
+    hidden: bool,
 ) -> f64 {
+    if hidden && t >= time {
+        return 0.0;
+    }
     let mut alpha = value_at(t, fade_start, fade_start + fade_time, 0.0, 1.0, Easing::Linear);
-    if let Some((jt, r)) = judged {
-        if t > jt {
-            let e = if hit_result_ext::is_hit(r) { Easing::Out } else { Easing::Linear };
-            alpha *= value_at(t, jt, jt + anim_duration, 1.0, 0.0, e);
-        }
+    if let Some((jt, r)) = judged
+        && t >= jt
+    {
+        let hit_time = time.min(jt);
+        let e = if hit_result_ext::is_hit(r) { Easing::Out } else { Easing::Linear };
+        alpha *= value_at(t, hit_time, hit_time + anim_duration, 1.0, 0.0, e);
+    } else if t >= time + repeat_preempt {
+        return 0.0;
     }
     alpha
 }
@@ -4000,16 +4017,29 @@ fn draw_repeat_arrow(
     draw_arrow: bool,
 ) {
     let (j_time, j_hit) = match judged {
-        Some((time, r)) => (Some(time), hit_result_ext::is_hit(r)),
+        Some((jt, r)) => (Some(jt), hit_result_ext::is_hit(r)),
         None => (None, false),
     };
     let span_duration = obj.duration / obj.span_count.max(1) as f64;
     let anim_duration = 300.0f64.min(span_duration);
-    if let Some(jt) = j_time {
-        // `OsuModHidden.cs:98-106`: repeat arrow hides instantly on judgement.
-        if (hidden && t >= jt) || t > jt + anim_duration {
+    let repeat_preempt = if repeat_index == 0 {
+        obj.preempt + span_duration
+    } else {
+        2.0 * span_duration
+    };
+    // `OsuModHidden.cs:103-104`: `sliderRepeat.FadeOut()` runs at
+    // `HitStateUpdateTime == time` regardless of `State` or `RawTime` (`jt`).
+    if hidden && t >= time {
+        return;
+    }
+    let is_judged_now = j_time.is_some_and(|jt| t >= jt);
+    let hit_time = j_time.map(|jt| time.min(jt)).unwrap_or(time);
+    if is_judged_now {
+        if t > hit_time + anim_duration {
             return;
         }
+    } else if t >= time + repeat_preempt {
+        return;
     }
 
     // `SliderEndCircle.ApplyDefaultsToSelf`:
@@ -4067,22 +4097,17 @@ fn draw_repeat_arrow(
         } else {
             value_at(t, fade_start, fade_start + circle_fade_time, 0.0, 1.0, Easing::Linear)
         };
-        let parent_hit_fade = if let Some((jt, r)) = judged
-            && t > jt
-        {
-            let e = if hit_result_ext::is_hit(r) { Easing::Out } else { Easing::Linear };
-            value_at(t, jt, jt + anim_duration, 1.0, 0.0, e)
+        let parent_hit_fade = if is_judged_now {
+            let e = if j_hit { Easing::Out } else { Easing::Linear };
+            value_at(t, hit_time, hit_time + anim_duration, 1.0, 0.0, e)
         } else {
             1.0
         };
         let mut circle_alpha = circle_piece_alpha * parent_hit_fade * parent_alpha;
         let mut circle_scale = 1.0f32;
-        if let Some(jt) = j_time
-            && j_hit
-            && t >= jt
-        {
-            circle_alpha *= value_at(t, jt, jt + 240.0, 1.0, 0.0, Easing::Linear);
-            circle_scale = value_at(t, jt, jt + 240.0, 1.0, 1.4, Easing::Out) as f32;
+        if is_judged_now && j_hit {
+            circle_alpha *= value_at(t, hit_time, hit_time + 240.0, 1.0, 0.0, Easing::Linear);
+            circle_scale = value_at(t, hit_time, hit_time + 240.0, 1.0, 1.4, Easing::Out) as f32;
         }
         if circle_alpha > 0.003 {
             draw_legacy_unnumbered_circle(
@@ -4104,7 +4129,7 @@ fn draw_repeat_arrow(
         return;
     }
 
-    let alpha = repeat_fade(t, fade_start, fade_time, judged, anim_duration) * parent_alpha;
+    let alpha = repeat_fade(t, time, repeat_preempt, fade_start, fade_time, judged, anim_duration, hidden) * parent_alpha;
     if alpha <= 0.003 {
         return;
     }
@@ -4136,10 +4161,8 @@ fn draw_repeat_arrow(
     }
 
     let mut scale = 1.0f64;
-    if let Some(jt) = j_time {
-        if j_hit && t >= jt {
-            scale = value_at(t, jt, jt + anim_duration, 1.0, 1.5, Easing::Out);
-        }
+    if is_judged_now && j_hit {
+        scale = value_at(t, hit_time, hit_time + anim_duration, 1.0, 1.5, Easing::Out);
     }
     // The 300ms loop pulses the whole `main` container (pill + chevrons)
     // and slides the edge piece, phased from the repeat's lifetime start.
@@ -4221,15 +4244,27 @@ fn draw_legacy_reverse_arrow_sprite(
     dim: f32,
 ) {
     let (j_time, j_hit) = match judged {
-        Some((time, r)) => (Some(time), hit_result_ext::is_hit(r)),
+        Some((jt, r)) => (Some(jt), hit_result_ext::is_hit(r)),
         None => (None, false),
     };
     let span_duration = obj.duration / obj.span_count.max(1) as f64;
     let anim_duration = 300.0f64.min(span_duration);
-    if let Some(jt) = j_time {
-        if (hidden && t >= jt) || t > jt + anim_duration {
+    let repeat_preempt = if repeat_index == 0 {
+        obj.preempt + span_duration
+    } else {
+        2.0 * span_duration
+    };
+    if hidden && t >= time {
+        return;
+    }
+    let is_judged_now = j_time.is_some_and(|jt| t >= jt);
+    let hit_time = j_time.map(|jt| time.min(jt)).unwrap_or(time);
+    if is_judged_now {
+        if t > hit_time + anim_duration {
             return;
         }
+    } else if t >= time + repeat_preempt {
+        return;
     }
     let (fade_start, fade_time) = if repeat_index == 0 {
         let delay = if snaking_in { obj.preempt / 3.0 } else { 0.0 };
@@ -4245,7 +4280,7 @@ fn draw_legacy_reverse_arrow_sprite(
     if t < anim_start {
         return;
     }
-    let alpha = repeat_fade(t, fade_start, fade_time, judged, anim_duration) * parent_alpha;
+    let alpha = repeat_fade(t, time, repeat_preempt, fade_start, fade_time, judged, anim_duration, hidden) * parent_alpha;
     if alpha <= 0.003 {
         return;
     }
@@ -4253,7 +4288,7 @@ fn draw_legacy_reverse_arrow_sprite(
     let s = obj.scale * m.pf;
     // `LegacyReverseArrow.cs:87-109`: on hit, `Update` enters the hit branch
     // and only updates `arrow.Scale`, freezing `arrow.Rotation` (v1.0 wobble)
-    // at its value at `jt`.
+    // at its value at `jt`, while scaling from `HitStateUpdateTime == hit_time`.
     let anim_time = if j_hit {
         j_time.map(|jt| jt.min(t) - anim_start).unwrap_or(t - anim_start)
     } else {
@@ -4269,10 +4304,8 @@ fn draw_legacy_reverse_arrow_sprite(
     } else {
         (value_at(loop_t, 0.0, 300.0, 1.3, 1.0, Easing::Out), 0.0)
     };
-    if let Some(jt) = j_time {
-        if j_hit && t >= jt {
-            scale = value_at(t, jt, jt + anim_duration, 1.0, 1.4, Easing::Out);
-        }
+    if is_judged_now && j_hit {
+        scale = value_at(t, hit_time, hit_time + anim_duration, 1.0, 1.4, Easing::Out);
     }
     draw_legacy_sprite_clamped(
         list,
@@ -5865,6 +5898,80 @@ SliderTickRate:1
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&tmp_partial);
     }
+
+    /// `SliderEndCircle`, `SliderTick`, and `Slider` all use `HitWindows.Empty`,
+    /// so `HitStateUpdateTime == min(RawTime, HitObject.EndTime) == HitObject.EndTime`
+    /// even when a DT frame or late head hit sets `jt > time`.
+    /// - Under HD, `DrawableSliderRepeat` hides immediately at `t >= repeat.time`
+    ///   even while `t < jt` or unjudged.
+    /// - Under NM, `Idle` stays visible until `jt` (expiring at `time + repeat_preempt`),
+    ///   and once `t >= jt` the fade runs from `time` (not `jt`).
+    /// - Same for `DrawableSliderTick` (`HitStateUpdateTime == tick.time`).
+    #[test]
+    fn repeat_and_tick_use_clamped_hit_state_update_time_under_nm_hd_and_dt() {
+        let time = 1500.0;
+        let fade_start = 600.0;
+        let fade_time = 150.0;
+        let anim_dur = 300.0;
+        let repeat_preempt = 1100.0;
+        // Simulate a DT frame or late head hit where judgement lands 20ms after `time`.
+        let late_hit = Some((time + 20.0, HitResult::LargeTickHit));
+
+        // 1. HD: hides immediately at `t >= time`, BEFORE `jt` (and when `None`).
+        assert!(repeat_fade(time - 1.0, time, repeat_preempt, fade_start, fade_time, late_hit, anim_dur, true) > 0.99);
+        assert_eq!(repeat_fade(time, time, repeat_preempt, fade_start, fade_time, late_hit, anim_dur, true), 0.0);
+        assert_eq!(repeat_fade(time + 10.0, time, repeat_preempt, fade_start, fade_time, late_hit, anim_dur, true), 0.0);
+        assert_eq!(repeat_fade(time + 10.0, time, repeat_preempt, fade_start, fade_time, None, anim_dur, true), 0.0);
+
+        // 2. NM: stays Idle (alpha = 1) while `t < jt`, then fades from `time` (not `jt`).
+        assert!((repeat_fade(time + 10.0, time, repeat_preempt, fade_start, fade_time, late_hit, anim_dur, false) - 1.0).abs() < 1e-6);
+        let at_jt = repeat_fade(time + 20.0, time, repeat_preempt, fade_start, fade_time, late_hit, anim_dur, false);
+        let expected_at_jt = value_at(time + 20.0, time, time + anim_dur, 1.0, 0.0, Easing::Out);
+        assert!(
+            (at_jt - expected_at_jt).abs() < 1e-6,
+            "NM repeat fade at jt should be anchored at repeat.time: got {at_jt}, expected {expected_at_jt}"
+        );
+        // Must already be completely gone at `time + anim_dur` (not `jt + anim_dur`).
+        assert_eq!(
+            repeat_fade(time + anim_dur, time, repeat_preempt, fade_start, fade_time, late_hit, anim_dur, false),
+            0.0
+        );
+        // Idle expiry at `time + repeat_preempt` when unjudged.
+        assert!((repeat_fade(time + repeat_preempt - 1.0, time, repeat_preempt, fade_start, fade_time, None, anim_dur, false) - 1.0).abs() < 1e-6);
+        assert_eq!(
+            repeat_fade(time + repeat_preempt, time, repeat_preempt, fade_start, fade_time, None, anim_dur, false),
+            0.0
+        );
+
+        // 3. `draw_slider_tick`: with `jt = tick.time + 20ms`, at `t = tick.time + 150ms`
+        //    the tick must already be fully faded out (fade anchored at `tick.time`, not `jt`).
+        let mut obj = test_slider(1);
+        obj.start_time = 1000.0;
+        obj.end_time = 2000.0;
+        obj.duration = 1000.0;
+        let tick_time = 1500.0;
+        let tick_judged = Some((tick_time + 20.0, HitResult::LargeTickHit));
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let m = Mapper::new(1280, 720);
+
+        let mut list_before = DrawList::new();
+        draw_slider_tick(None, &assets, &mut list_before, &m, &obj, [200.0, 200.0], tick_time, 0, tick_judged, tick_time + 10.0, false, 0.0, 1.0);
+        assert!(!list_before.vertices.is_empty(), "tick should still be visible while Idle (t < jt)");
+
+        let mut list_after = DrawList::new();
+        draw_slider_tick(None, &assets, &mut list_after, &m, &obj, [200.0, 200.0], tick_time, 0, tick_judged, tick_time + 150.0, false, 0.0, 1.0);
+        assert!(list_after.vertices.is_empty(), "tick must be fully faded out at tick.time + 150ms even when jt = tick.time + 20ms");
+    }
 }
 
 /// Slider ball rotation: `DrawableSliderBall.UpdateProgress` -
@@ -5955,15 +6062,30 @@ impl SceneState {
                 } else {
                     n.time - 2.0 * span_duration
                 };
+                let repeat_preempt = if ri == 0 {
+                    obj.preempt + span_duration
+                } else {
+                    2.0 * span_duration
+                };
                 let (fade_start, fade_time) = if ri == 0 {
-                    (obj.start_time - obj.preempt + obj.preempt / 3.0, 150.0f64)
+                    let delay = if self.snaking_in { obj.preempt / 3.0 } else { 0.0 };
+                    (obj.start_time - obj.preempt + delay, 150.0f64)
                 } else {
                     (n.time - 2.0 * span_duration, 150.0f64.min(span_duration))
                 };
                 let a = if t < anim_start {
                     0.0
                 } else {
-                    repeat_fade(t, fade_start, fade_time, n.judged, 300.0f64.min(span_duration))
+                    repeat_fade(
+                        t,
+                        n.time,
+                        repeat_preempt,
+                        fade_start,
+                        fade_time,
+                        n.judged,
+                        300.0f64.min(span_duration),
+                        self.hidden,
+                    )
                 };
                 let sp = m.pf(pos);
                 let rad = rot.to_radians();
