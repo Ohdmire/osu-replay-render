@@ -1827,8 +1827,12 @@ fn draw_statistics(game: &GameData, assets: &Assets, m: &Mapper, list: &mut Draw
             }
         }
         // Simple statistic table: Average Hit Error / Unstable Rate.
+        // Derived from `game.ur_events` (`AffectsUnstableRate`: all hits with
+        // non-empty `HitWindows`, including Classic slider heads `LargeTickHit`),
+        // so the results screen matches both the live HUD UR and osu!lazer's
+        // `HitEventExtensions.CalculateAverageHitError` / `CalculateUnstableRate`.
         let table_y = t_area[1] + graph_h + 15.0;
-        let (avg, ur) = hit_error_stats(&timed, game.rate);
+        let (avg, ur) = hit_error_stats_from_ur(&game.ur_events, game.rate);
         let avg_text = match avg {
             Some(v) => format!("{:.2} ms {}", v.abs(), if v < 0.0 { "early" } else { "late" }),
             None => "(not available)".to_string(),
@@ -2032,18 +2036,20 @@ fn draw_statistics(game: &GameData, assets: &Assets, m: &Mapper, list: &mut Draw
     }
 }
 
-/// `HitEventExtensions.CalculateAverageHitError` (raw clock offsets - NO
-/// rate division) + `CalculateUnstableRate` (10 x stddev with each offset
-/// divided by the gameplay rate: "Division by gameplay rate is to account
-/// for TimeOffset scaling with gameplay rate").
-fn hit_error_stats(ev: &[crate::game::ResultsHitEvent], rate: f64) -> (Option<f64>, Option<f64>) {
-    if ev.is_empty() {
+/// `HitEventExtensions.CalculateAverageHitError` (raw beatmap-clock offsets —
+/// NO rate division) + `CalculateUnstableRate` (10 x stddev with each offset
+/// divided by `gameplay_rate`: DT 1.5x divides UR by 1.5, HT 0.75x divides by
+/// 0.75). Uses `game.ur_events` directly so the event set (`has_windows &&
+/// is_hit`, including Classic slider heads `LargeTickHit`) matches the live
+/// HUD UR counter and lazer's `AffectsUnstableRate` exactly.
+fn hit_error_stats_from_ur(ur_events: &[crate::game::UrEvent], rate: f64) -> (Option<f64>, Option<f64>) {
+    let Some(last) = ur_events.last() else {
         return (None, None);
-    }
-    let n = ev.len() as f64;
-    let mean = ev.iter().map(|e| e.offset).sum::<f64>() / n;
-    let var = ev.iter().map(|e| (e.offset - mean).powi(2)).sum::<f64>() / n;
-    (Some(mean), Some(10.0 * var.sqrt() / rate))
+    };
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    // `UrEvent.mean` is the mean of `time_offset / rate`; multiply back by
+    // `rate` to recover `CalculateAverageHitError` (raw `TimeOffset.Average()`).
+    (Some(last.mean * rate), Some(last.ur))
 }
 
 /// `AccuracyHeatmap` port shared by the results screen and the live
@@ -2765,5 +2771,22 @@ mod tests {
         let pill = super::star_colour(6.51);
         let text = super::star_text_colour(6.51);
         assert!((pill.r - text.r).abs() + (pill.g - text.g).abs() + (pill.b - text.b).abs() > 0.4);
+    }
+
+    #[test]
+    fn results_hit_error_stats_match_lazer_dt_and_classic_heads() {
+        use crate::game::UrEvent;
+        use osu_replay_judge::score::HitResult;
+        // Two hits under DT (rate 1.5): raw offsets +30ms and -15ms
+        // -> real offsets +20ms and -10ms -> mean_real = +5ms, mean_raw = +7.5ms,
+        // stddev_real = 15ms -> UR = 150. Includes Classic `LargeTickHit`.
+        let rate = 1.5;
+        let ur_events = vec![
+            UrEvent { time: 100.0, offset: 30.0 / rate, result: HitResult::Great, ur: 0.0, mean: 20.0 },
+            UrEvent { time: 200.0, offset: -15.0 / rate, result: HitResult::LargeTickHit, ur: 150.0, mean: 5.0 },
+        ];
+        let (avg, ur) = super::hit_error_stats_from_ur(&ur_events, rate);
+        assert!((avg.unwrap() - 7.5).abs() < 1e-9, "avg hit error should be raw 7.5ms, got {:?}", avg);
+        assert!((ur.unwrap() - 150.0).abs() < 1e-9, "DT UR should be converted 150, got {:?}", ur);
     }
 }
