@@ -1,4 +1,4 @@
-//! osu_replay_render: offscreen osu! replay renderer (wgpu + Argon skin).
+//! osu_replay_render: offscreen osu! replay renderer (wgpu + Argon Pro skin).
 //!
 //! Usage:
 //!   osu_replay_render <beatmap.osu> [replay.osr] [options]
@@ -31,11 +31,12 @@
 //!   --end <ms>             End time in replay ms (default: end)
 //!   --score classic        Show classic (stable-style) score
 //!   --skin <dir|argon|argon-pro>
-//!                          Render with a user skin: an unpacked .osk
-//!                          directory (skin.ini + sprites; @2x, animation
-//!                          frames and number fonts resolved like lazer,
-//!                          missing elements fall back to the built-in
-//!                          argon visuals)
+//!                          Render with built-in Argon Pro (`argon` and
+//!                          `argon-pro` are equivalent aliases; plain Argon
+//!                          is deliberately omitted), or a user skin: an
+//!                          unpacked .osk directory (skin.ini + sprites; @2x,
+//!                          animation frames and number fonts resolved like
+//!                          lazer, missing elements fall back to Argon Pro)
 //!   --audio-offset <ms>    BGM alignment offset (default 0)
 //!   --hitsounds            Synthesize the hitsound track (user skin
 //!                          samples mixed with the built-in ArgonPro set,
@@ -68,6 +69,10 @@
 //!                          Default on
 //!   --hd [auto|on|off]     Hidden visual override (default auto: follow the
 //!                          replay's own mods)
+//!   --fl [auto|on|off]     Flashlight visual override (default auto: follow the
+//!                          replay's own mods; complete OsuModFlashlight overlay)
+//!   --kiai-flash [on|off]  Legacy Kiai beat-synced circle flashing (intentional
+//!                          opt-in implementation; default off)
 //!   --bg [on|off]          Beatmap background image (default on)
 //!   --storyboard [on|off]  Storyboard sprite layers (default off)
 //!   --video [on|off]       Storyboard video layer (default off; frames are
@@ -99,6 +104,16 @@ enum HdMode {
     Off,
 }
 
+/// Flashlight mod visual override.
+enum FlMode {
+    /// Follow the replay's own mods (default).
+    Auto,
+    /// `--fl`: force FL visuals on regardless of the replay's mods.
+    On,
+    /// `--fl off`: force FL visuals off even when the replay has the mod.
+    Off,
+}
+
 struct Options {
     out: Option<String>,
     png_dir: Option<String>,
@@ -108,8 +123,9 @@ struct Options {
     start: Option<f64>,
     end: Option<f64>,
     classic_score: bool,
-    skin: String,
-    /// User skin directory (`--skin <dir>`): legacy skin rendering.
+    /// User skin directory (`--skin <dir>`): legacy skin rendering;
+    /// `None` uses the built-in Argon Pro skin (plain Argon is
+    /// deliberately omitted; `"argon"` and `"argon-pro"` both resolve here).
     skin_dir: Option<std::path::PathBuf>,
     /// auto (default: probe hevc_nvenc, then h264_nvenc, then x264) |
     /// x264 | x265 | nvenc | hevc-nvenc.
@@ -182,6 +198,16 @@ struct Options {
     /// stay computed from the replay's actual mods (HD changes no
     /// judgement anyway).
     hd: HdMode,
+    /// Force the Flashlight mod visuals (`--fl [auto|on|off]`), overriding the
+    /// replay's own mods. Visual only — score/judgement/rank stay from the
+    /// replay's actual mods.
+    fl: FlMode,
+    fl_follow_delay: f64,
+    fl_size: f32,
+    fl_combo_size: bool,
+    /// Legacy Kiai beat-synced flashing (`--kiai-flash [on|off]`).
+    /// Deliberate opt-in implementation: default OFF (`false`).
+    kiai_flash: bool,
     /// Synthesize the hitsound track (ArgonPro skin samples, lazer
     /// gameplay-audio parity: hit-only judgements, beatmap volumes/banks,
     /// slider loops, samples at their natural rate — no DT/HT pitch
@@ -285,6 +311,11 @@ struct ConfigJson {
     audio_offset: Option<f64>,
     autoplay: Option<bool>,
     hd: Option<String>,
+    fl: Option<String>,
+    fl_follow_delay: Option<f64>,
+    fl_size: Option<f32>,
+    fl_combo_size: Option<bool>,
+    kiai_flash: Option<bool>,
     hitsounds: Option<bool>,
     hitsounds_volume: Option<f32>,
     hitsounds_mixer_volume: Option<f32>,
@@ -343,19 +374,22 @@ fn parse_on_off(args: &[String], i: &mut usize, flag: &str) -> Result<bool, Stri
 }
 
 /// `--skin` value shared by the CLI flag and the config's `skin` key.
+///
+/// Deliberate implementation choice: the built-in Argon skin is exclusively
+/// Argon Pro (`ArgonProSkin`); plain Argon is deliberately removed, `"argon"`
+/// and `"argon-pro"` both resolve to `skin_dir = None` (Argon Pro), and
+/// user legacy skin directories fall back to Argon Pro on missing elements.
 fn set_skin(opts: &mut Options, skin: &str) -> Result<(), String> {
     if skin == "argon" || skin == "argon-pro" {
-        opts.skin = skin.to_string();
         opts.skin_dir = None;
     } else {
         // A user skin directory (unpacked .osk): legacy skin rendering
-        // with per-element argon fallbacks.
+        // with per-element Argon Pro fallbacks.
         let p = std::path::Path::new(skin);
         if !p.is_dir() {
             return Err(format!("skin: not a directory: {} (or argon|argon-pro)", skin));
         }
         opts.skin_dir = Some(p.to_path_buf());
-        opts.skin = "argon".to_string();
     }
     Ok(())
 }
@@ -419,6 +453,18 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
             other => return Err(format!("config hd must be auto, on or off (got {})", other)),
         };
     }
+    if let Some(v) = c.fl {
+        opts.fl = match v.as_str() {
+            "on" => FlMode::On,
+            "off" => FlMode::Off,
+            "auto" => FlMode::Auto,
+            other => return Err(format!("config fl must be auto, on or off (got {})", other)),
+        };
+    }
+    if let Some(v) = c.fl_follow_delay { opts.fl_follow_delay = v; }
+    if let Some(v) = c.fl_size { opts.fl_size = v; }
+    if let Some(v) = c.fl_combo_size { opts.fl_combo_size = v; }
+    if let Some(v) = c.kiai_flash { opts.kiai_flash = v; }
     if let Some(true) = c.hitsounds { opts.hitsounds = true; }
     if let Some(v) = c.hitsounds_volume { opts.hitsounds_volume = v; }
     if let Some(v) = c.hitsounds_mixer_volume { opts.hitsounds_mixer_volume = v; }
@@ -479,7 +525,7 @@ fn help_text() -> &'static str {
   CPU 编码:  --encoder x264 --preset superfast --crf 22
   体积优先:  --encoder nvenc --preset p4 --cq 30
 
-其他: --skin --audio --hitsounds --bg --storyboard --video --hud --pp --hd ...
+其他: --skin --audio --hitsounds --bg --storyboard --video --hud --pp --hd --fl --kiai-flash ...
       完整说明见 README.md
 "#
 }
@@ -508,7 +554,6 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         start: None,
         end: None,
         classic_score: false,
-        skin: "argon-pro".to_string(),
         skin_dir: None,
         encoder: "auto".to_string(),
         quality: 18,
@@ -536,6 +581,11 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         audio_offset: None,
         autoplay,
         hd: HdMode::Auto,
+        fl: FlMode::Auto,
+        fl_follow_delay: 120.0,
+        fl_size: 1.0,
+        fl_combo_size: true,
+        kiai_flash: false,
         hitsounds: false,
         hitsounds_volume: 0.6,
         hitsounds_mixer_volume: 0.6,
@@ -771,6 +821,47 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
                     }
                     _ => HdMode::On,
                 };
+            }
+            "--fl" => {
+                opts.fl = match args.get(i + 1) {
+                    Some(v) if !v.starts_with("--") => {
+                        let v = v.clone();
+                        i += 1;
+                        match v.as_str() {
+                            "on" | "true" | "1" => FlMode::On,
+                            "off" | "false" | "0" => FlMode::Off,
+                            "auto" => FlMode::Auto,
+                            other => return Err(format!("--fl must be auto, on or off (got {})", other)),
+                        }
+                    }
+                    _ => FlMode::On,
+                };
+            }
+            "--fl-follow-delay" => {
+                i += 1;
+                opts.fl_follow_delay = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("bad --fl-follow-delay (expected ms)")?;
+                if opts.fl_follow_delay < 0.0 {
+                    return Err("--fl-follow-delay must be >= 0".into());
+                }
+            }
+            "--fl-size" => {
+                i += 1;
+                opts.fl_size = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("bad --fl-size (expected 0.5..=2.0)")?;
+                if !(0.5..=2.0).contains(&opts.fl_size) {
+                    return Err("--fl-size must be within 0.5..=2.0".into());
+                }
+            }
+            "--fl-combo-size" => {
+                opts.fl_combo_size = parse_on_off(&args, &mut i, "fl-combo-size")?;
+            }
+            "--kiai-flash" => {
+                opts.kiai_flash = parse_on_off(&args, &mut i, "kiai-flash")?;
             }
             "--hitsounds" => {
                 opts.hitsounds = true;
@@ -1079,6 +1170,11 @@ fn main() {
         HdMode::On => game.hidden = true,
         HdMode::Off => game.hidden = false,
     }
+    match opts.fl {
+        FlMode::Auto => {}
+        FlMode::On => game.flashlight = true,
+        FlMode::Off => game.flashlight = false,
+    }
     eprintln!(
         "player: {} | objects: {} | snapshots: {} | final score: {} (max combo {}) | pp: {} / {} max",
         game.player,
@@ -1206,7 +1302,6 @@ fn main() {
             std::process::exit(1);
         }
     };
-    resolved_skin.set_argon_pro_samples(opts.skin == "argon-pro");
     game::apply_skin_combo_colours(&mut game, &resolved_skin, opts.skin_colours);
 
     // Custom results-screen avatar (`--avatar <image>` / config
@@ -1290,7 +1385,6 @@ fn main() {
         sb.set_video_upscale(opts.upscale, sb_slot);
     }
     let mut state = SceneState::new(&game, opts.width, opts.height);
-    state.pro_skin = opts.skin == "argon-pro";
     state.hud.ur_guides = opts.guides;
     state.hud.visible = opts.hud;
     state.hud.pp_display = opts.pp;
@@ -1323,6 +1417,10 @@ fn main() {
     state.snaking_out = opts.snaking_out;
     state.show_cursor_trail = opts.show_cursor_trail;
     state.show_cursor_ripples = opts.show_cursor_ripples;
+    state.fl_follow_delay = opts.fl_follow_delay;
+    state.fl_size_multiplier = opts.fl_size;
+    state.fl_combo_based_size = opts.fl_combo_size;
+    state.kiai_flash = opts.kiai_flash;
     if opts.classic_score {
         state.hud.use_classic_score();
     }
@@ -1442,14 +1540,13 @@ fn main() {
         );
         let p = format!("{}.hits.wav", opts.out.as_ref().unwrap());
         std::fs::write(&p, wav).unwrap_or_else(|e| panic!("write {}: {}", p, e));
-        let builtin_label = if opts.skin == "argon-pro" { "ArgonPro" } else { "Argon" };
         eprintln!(
             "hitsounds: {} ({}, {:.1}s gameplay / {:.1}s total)",
             p,
             if resolved_skin.is_legacy() {
-                format!("beatmap/user skin mixed with {builtin_label}")
+                "beatmap/user skin mixed with ArgonPro"
             } else {
-                format!("beatmap samples + {builtin_label}")
+                "beatmap samples + ArgonPro"
             },
             gameplay_secs,
             wall_secs

@@ -1,10 +1,17 @@
-//! Port of `osu.Game/Skinning/ArgonSkin.cs` reduced to what this renderer
-//! consumes: the game's default skin. Its hit objects are vector-drawn
-//! (the existing `scene.rs` Argon visuals ARE this skin), so the only
-//! textures it serves are the three embedded sprites the Argon components
-//! use. `GetConfig` answers the argon combo colours - everything else
-//! misses so lookups fall through to the user skin first when chained
-//! (lazer: user skin container wraps the default skin container).
+//! Port of `osu.Game/Skinning/ArgonProSkin.cs` (+ `ArgonSkin.cs`) reduced to
+//! what this renderer consumes: the game's default built-in skin.
+//!
+//! Deliberate implementation choice: this renderer exclusively ports
+//! **Argon Pro** (`ArgonProSkin`) as its built-in skin — plain `ArgonSkin` is
+//! deliberately omitted, and every "argon" symbol/fallback in this codebase
+//! refers to Argon Pro. Its hit objects are vector-drawn (the `scene.rs` Argon
+//! visuals ARE Argon Pro: no `Great`/`Perfect` burst text, slider `BodyAlpha = 0.92`,
+//! and `Gameplay/ArgonPro/` hitsounds falling back to `Gameplay/Argon/` only
+//! for entries absent from ArgonPro), so the only textures it serves are the
+//! three embedded sprites the Argon components use. `GetConfig` answers the
+//! argon combo colours - everything else misses so lookups fall through to
+//! the user skin first when chained (lazer: user skin container wraps the
+//! default skin container).
 
 use std::path::PathBuf;
 
@@ -21,7 +28,9 @@ const CURSOR_TRAIL_PNG: &[u8] = include_bytes!("../../assets/cursor/cursortrail.
 const REPEAT_EDGE_PNG: &[u8] = include_bytes!("../../assets/cursor/repeat-edge-piece.png");
 const APPROACH_CIRCLE_PNG: &[u8] = include_bytes!("../../assets/cursor/approachcircle.png");
 
-/// The built-in Argon (default) skin.
+/// The built-in Argon Pro (`ArgonProSkin`) default skin.
+///
+/// Deliberately Argon Pro only (plain `ArgonSkin` is not supported).
 pub struct ArgonSkin {
     configuration: SkinConfiguration,
     textures: Vec<(&'static str, Image, Option<SkinTexture>)>,
@@ -68,7 +77,7 @@ impl Default for ArgonSkin {
 
 impl Skin for ArgonSkin {
     fn name(&self) -> &str {
-        "osu! \"argon\""
+        "osu! \"argon\" pro (2022)"
     }
 
     fn configuration(&self) -> &SkinConfiguration {

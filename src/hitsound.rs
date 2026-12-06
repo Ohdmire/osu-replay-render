@@ -774,17 +774,17 @@ pub fn collect_loop_events(game: &GameData, data: &SampleData) -> Vec<LoopSoundE
 
 // ---------------------------------------------------------------------------
 // Skin samples (embedded ArgonPro hitsounds)
+//
+// Deliberate implementation choice: the built-in fallback sound set is
+// exclusively Argon Pro (`Gameplay/ArgonPro/`). Plain Argon hitsounds
+// (`Gameplay/Argon/`) are deliberately omitted except for the 4 entries absent
+// from ArgonPro (`combobreak`, `spinnerspin`, `spinnerbonus`, `spinnerbonus-max`),
+// which `ArgonProSkin.GetSample` in osu!lazer itself falls back to `Gameplay/Argon/`.
 // ---------------------------------------------------------------------------
 
 macro_rules! wav {
     ($file:literal) => {
         include_bytes!(concat!("../assets/sounds/ArgonPro/", $file, ".wav"))
-    };
-}
-
-macro_rules! argon_wav {
-    ($file:literal) => {
-        include_bytes!(concat!("../assets/sounds/Argon/", $file, ".wav"))
     };
 }
 
@@ -798,50 +798,9 @@ const SPINNERSPIN: &[u8] = include_bytes!("../assets/sounds/Argon/spinnerspin.wa
 const SPINNERBONUS: &[u8] = include_bytes!("../assets/sounds/Argon/spinnerbonus.wav");
 const SPINNERBONUS_MAX: &[u8] = include_bytes!("../assets/sounds/Argon/spinnerbonus-max.wav");
 
-fn sample_bytes_for(bank: &str, name: &str, argon_pro: bool) -> Option<&'static [u8]> {
-    if argon_pro {
-        sample_bytes(bank, name)
-    } else {
-        let bytes: &[u8] = match (bank, name) {
-            ("normal", "hitnormal") => argon_wav!("normal-hitnormal"),
-            ("normal", "hitwhistle") => argon_wav!("normal-hitwhistle"),
-            ("normal", "hitfinish") => argon_wav!("normal-hitfinish"),
-            ("normal", "hitclap") => argon_wav!("normal-hitclap"),
-            ("normal", "slidertick") => argon_wav!("normal-slidertick"),
-            ("normal", "sliderslide") => argon_wav!("normal-sliderslide"),
-            ("normal", "sliderwhistle") => argon_wav!("normal-sliderwhistle"),
-            ("soft", "hitnormal") => argon_wav!("soft-hitnormal"),
-            ("soft", "hitwhistle") => argon_wav!("soft-hitwhistle"),
-            ("soft", "hitfinish") => argon_wav!("soft-hitfinish"),
-            ("soft", "hitclap") => argon_wav!("soft-hitclap"),
-            ("soft", "slidertick") => argon_wav!("soft-slidertick"),
-            ("soft", "sliderslide") => argon_wav!("soft-sliderslide"),
-            ("soft", "sliderwhistle") => argon_wav!("soft-sliderwhistle"),
-            ("drum", "hitnormal") => argon_wav!("drum-hitnormal"),
-            ("drum", "hitwhistle") => argon_wav!("drum-hitwhistle"),
-            ("drum", "hitfinish") => argon_wav!("drum-hitfinish"),
-            ("drum", "hitclap") => argon_wav!("drum-hitclap"),
-            ("drum", "slidertick") => argon_wav!("drum-slidertick"),
-            ("drum", "sliderslide") => argon_wav!("drum-sliderslide"),
-            ("drum", "sliderwhistle") => argon_wav!("normal-sliderwhistle"),
-            (_, "combobreak") => COMBOBREAK,
-            (_, "spinnerspin") => SPINNERSPIN,
-            (_, "spinnerbonus") => SPINNERBONUS,
-            (_, "spinnerbonus-max") => SPINNERBONUS_MAX,
-            _ => return None,
-        };
-        Some(bytes)
-    }
-}
-
-/// Resolve embedded ArgonPro (`argon_pro = true`) or plain Argon (`false`) sample clip.
-fn sample_clip_for(bank: &str, name: &str, argon_pro: bool) -> Option<Clip> {
-    sample_bytes_for(bank, name, argon_pro).and_then(decode_wav)
-}
-
-#[cfg(test)]
+/// Resolve embedded ArgonPro sample clip (plain Argon is deliberately omitted).
 fn sample_clip(bank: &str, name: &str) -> Option<Clip> {
-    sample_clip_for(bank, name, true)
+    sample_bytes(bank, name).and_then(decode_wav)
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,10 +990,6 @@ pub struct SampleResolver<'a> {
     /// skin, a layered hit sample is replaced by `SampleVirtual` — i.e. silence
     /// that terminates the chain (it does not fall through to ArgonPro).
     mute_layered: bool,
-    /// Built-in fallback sound set: `true` = ArgonPro, `false` = Argon.
-    argon_pro: bool,
-    /// Keyed by slot AND the layered flag: the same slot can be produced by a
-    /// plain (`None`/Normal) set and by a layered one, and `LayeredHitSounds: 0`
     /// silences only the latter.
     cache: HashMap<(Bank, &'static str, i32, Option<String>, bool), Option<Arc<Clip>>>,
     /// Decoded clips deduplicated by the resource they came from, so two slots
@@ -1058,7 +1013,6 @@ impl<'a> SampleResolver<'a> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
             mute_layered: mutes_layered_hit_sounds(skin),
-            argon_pro: skin.use_argon_pro_samples(),
             cache: HashMap::new(),
             by_source: HashMap::new(),
         }
@@ -1071,7 +1025,6 @@ impl<'a> SampleResolver<'a> {
             beatmap: None,
             frequency_modulate: true,
             mute_layered: false,
-            argon_pro: true,
             cache: HashMap::new(),
             by_source: HashMap::new(),
         }
@@ -1179,9 +1132,8 @@ impl<'a> SampleResolver<'a> {
                 None => {
                     let name = if filename.is_some() { "hitnormal" } else { sample.name };
                     let bank = if filename.is_some() { "normal" } else { bank };
-                    let ap = self.argon_pro;
-                    match sample_clip_for(bank, name, ap) {
-                        Some(c) => Some(self.intern(format!("builtin:{}:{bank}-{name}", if ap { "pro" } else { "argon" }), c)),
+                    match sample_clip(bank, name) {
+                        Some(c) => Some(self.intern(format!("builtin:pro:{bank}-{name}"), c)),
                         None => None,
                     }
                 }
@@ -1264,12 +1216,12 @@ pub fn resolve_sample_parts(
             return sample_file_bytes(&path);
         }
     }
-    // 4. 皮肤未提供该槽位(或非 legacy 皮肤):回退内置默认(File 槽按
+    // 4. 皮肤未提供该槽位(或非 legacy 皮肤):回退内置 ArgonPro 默认(File 槽按
     // normal-hitnormal)。`spinnerbonus-max` 保留原名,MAX 音效和普通
     // bonus 是两条采样。
     let name = if filename.is_some() { "hitnormal" } else { name };
     let bank = if filename.is_some() { "normal" } else { bank };
-    sample_bytes_for(bank, name, skin.use_argon_pro_samples()).map(|b| b.to_vec())
+    sample_bytes(bank, name).map(|b| b.to_vec())
 }
 
 /// 采样文件 → WAV 字节:wav 原样透传(0 字节占位 = Some(empty) → 静音),

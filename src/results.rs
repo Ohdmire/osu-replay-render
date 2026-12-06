@@ -134,8 +134,8 @@ impl Rank {
     }
 
     /// `ScoreProcessor.RankFromScore` + `OsuScoreProcessor` miss downgrade
-    /// + `ModHidden.AdjustRank`.
-    pub fn from_score(accuracy: f64, misses: i64, hidden: bool) -> Rank {
+    /// + `ModHidden.AdjustRank` / `ModFlashlight.AdjustRank`.
+    pub fn from_score(accuracy: f64, misses: i64, silver: bool) -> Rank {
         let mut rank = if accuracy == ACC_X {
             Rank::X
         } else if accuracy >= ACC_S {
@@ -153,7 +153,7 @@ impl Rank {
         if matches!(rank, Rank::S | Rank::X) && misses > 0 {
             rank = Rank::A;
         }
-        if hidden {
+        if silver {
             rank = match rank {
                 Rank::X => Rank::XH,
                 Rank::S => Rank::SH,
@@ -821,7 +821,8 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
     let px = |v: [f32; 2]| -> [f32; 2] { [v[0] * s, v[1] * s] };
     // Score values.
     let misses = stat_count(&game.final_statistics, HitResult::Miss) as i64;
-    let rank = Rank::from_score(game.final_accuracy, misses, game.mods.hidden);
+    let silver = game.mods.hidden || game.mods.flashlight;
+    let rank = Rank::from_score(game.final_accuracy, misses, silver);
     let failed_s = game.final_accuracy >= ACC_S && rank == Rank::A;
     let score = if view.classic_score { game.final_classic_score } else { game.final_score };
 
@@ -1115,7 +1116,7 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
     ] {
         // Badges above the achieved rank stay hidden; the failed-S state
         // pulls the S badge away.
-        let badge_rank = if game.mods.hidden {
+        let badge_rank = if silver {
             match b_rank {
                 Rank::X => Rank::XH,
                 Rank::S => Rank::SH,
@@ -2420,7 +2421,8 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
     let big_h = 20.0 * score_scale * K;
     let small_h = 17.0 * score_scale * K;
     let misses = stat_count(&game.final_statistics, HitResult::Miss) as i64;
-    let rank = Rank::from_score(game.final_accuracy, misses, game.mods.hidden);
+    let silver = game.mods.hidden || game.mods.flashlight;
+    let rank = Rank::from_score(game.final_accuracy, misses, silver);
     let score = if view.classic_score { game.final_classic_score } else { game.final_score };
     let great = stat_count(&game.final_statistics, HitResult::Great);
     let ok = stat_count(&game.final_statistics, HitResult::Ok);
@@ -2788,5 +2790,20 @@ mod tests {
         let (avg, ur) = super::hit_error_stats_from_ur(&ur_events, rate);
         assert!((avg.unwrap() - 7.5).abs() < 1e-9, "avg hit error should be raw 7.5ms, got {:?}", avg);
         assert!((ur.unwrap() - 150.0).abs() < 1e-9, "DT UR should be converted 150, got {:?}", ur);
+    }
+
+    #[test]
+    fn rank_from_score_upgrades_to_silver_with_flashlight() {
+        use super::Rank;
+        use osu_replay_judge::mods::{legacy_bits, Mods};
+
+        let fl_only = Mods::from_legacy(legacy_bits::FLASHLIGHT, false).unwrap();
+        assert!(fl_only.flashlight && !fl_only.hidden);
+        let silver = fl_only.hidden || fl_only.flashlight;
+        assert_eq!(Rank::from_score(1.0, 0, silver), Rank::XH);
+        assert_eq!(Rank::from_score(0.95, 0, silver), Rank::SH);
+        assert_eq!(Rank::from_score(0.95, 1, silver), Rank::A);
+        assert_eq!(Rank::from_score(1.0, 0, false), Rank::X);
+        assert_eq!(Rank::from_score(0.95, 0, false), Rank::S);
     }
 }

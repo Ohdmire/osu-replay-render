@@ -504,6 +504,8 @@ pub enum JudgementDisplay {
     Text,
     /// Small additive dot (slider tick miss).
     TickMiss,
+    /// Legacy v1.x slider tick / tail hit (`sliderpoint30` / `sliderpoint10`).
+    TickHit,
     /// No display.
     None,
 }
@@ -765,6 +767,16 @@ pub struct GameData {
     /// (`IsFirstAdjustableObject`): under HD it keeps its approach circle
     /// (`IncreaseFirstObjectVisibility`, default on).
     pub hd_first_object: usize,
+    /// Flashlight mod (`OsuModFlashlight`): visual blackout overlay with a
+    /// cursor-following circular cutout, combo-shrinking radius, break
+    /// expansion, and slider-tracking extra dim.
+    pub flashlight: bool,
+    /// Uninherited BPM timing points from `.osu` `[TimingPoints]`
+    /// (sorted by time) for optional legacy Kiai beat-synced flashing.
+    pub timing_points: Vec<beatmap::TimingPoint>,
+    /// Kiai effect state transitions `(time, kiai_active)` extracted from
+    /// `.osu` `[TimingPoints]` (sorted by time).
+    pub kiai_points: Vec<(f64, bool)>,
 }
 
 /// 完整渲染:判定引擎的快照从「首物件时间 − 抢先量」才开始,谱面前奏
@@ -822,6 +834,12 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     data.key_events = key_events;
     data.cursor_actions = build_cursor_actions(&rep.frames);
     data.breaks = breaks;
+    data.timing_points = map.timing_points;
+    data.kiai_points = map
+        .difficulty_points
+        .iter()
+        .map(|dp| (dp.time, (dp.effects & 1) != 0))
+        .collect();
     data.player = rep.header.player_name.clone();
     data.played_at_ticks = Some(rep.header.timestamp);
     // Beatmap extras for the assembly stage (audio/background/hitsounds):
@@ -875,7 +893,8 @@ const AUTOPLAY_MODS_MASK: u32 = osu_replay_judge::mods::legacy_bits::HIDDEN
     | osu_replay_judge::mods::legacy_bits::EASY
     | osu_replay_judge::mods::legacy_bits::DOUBLETIME
     | osu_replay_judge::mods::legacy_bits::HALFTIME
-    | osu_replay_judge::mods::legacy_bits::NIGHTCORE;
+    | osu_replay_judge::mods::legacy_bits::NIGHTCORE
+    | osu_replay_judge::mods::legacy_bits::FLASHLIGHT;
 
 /// [`load_autoplay`] for zero-copy hosts (osu!lazer content-addressed
 /// storage): the beatmap text is supplied by the host, which reads it
@@ -906,6 +925,12 @@ pub fn load_autoplay_content(osu_text: &str, mods_bits: u32, hidden: bool, with_
     data.key_events = key_events;
     data.cursor_actions = build_cursor_actions(&frames);
     data.breaks = breaks;
+    data.timing_points = map.timing_points;
+    data.kiai_points = map
+        .difficulty_points
+        .iter()
+        .map(|dp| (dp.time, (dp.effects & 1) != 0))
+        .collect();
     // lazer's autoplay attribution.
     data.player = "osu!".to_string();
     data.map_audio = map.general.audio_filename.clone();
@@ -1190,6 +1215,8 @@ pub fn build(
         let (display, scale) = if is_nested_tick_or_repeat {
             if entry.result == HitResult::LargeTickMiss {
                 (JudgementDisplay::TickMiss, obj.scale)
+            } else if entry.result == HitResult::LargeTickHit {
+                (JudgementDisplay::TickHit, obj.scale)
             } else {
                 (JudgementDisplay::None, obj.scale)
             }
@@ -1201,6 +1228,8 @@ pub fn build(
                         // Classic slider heads are LargeTickHit/Miss.
                         if entry.result == HitResult::LargeTickMiss {
                             (JudgementDisplay::TickMiss, obj.scale)
+                        } else if entry.result == HitResult::LargeTickHit {
+                            (JudgementDisplay::TickHit, obj.scale)
                         } else {
                             (JudgementDisplay::None, obj.scale)
                         }
@@ -1220,6 +1249,8 @@ pub fn build(
                 "tail" => {
                     if !classic && entry.result == HitResult::IgnoreMiss {
                         (JudgementDisplay::TickMiss, obj.scale)
+                    } else if !classic && entry.result == HitResult::SliderTailHit {
+                        (JudgementDisplay::TickHit, obj.scale)
                     } else {
                         (JudgementDisplay::None, obj.scale)
                     }
@@ -1444,6 +1475,9 @@ pub fn build(
         hit_times,
         hidden: mods.hidden,
         hd_first_object,
+        flashlight: mods.flashlight,
+        timing_points: Vec::new(),
+        kiai_points: Vec::new(),
     })
 }
 

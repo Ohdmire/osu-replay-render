@@ -587,6 +587,8 @@ const CONSUMED_TEXTURE_NAMES: &[&str] = &[
     "sliderb-spec",
     "sliderfollowcircle",
     "sliderscorepoint",
+    "sliderpoint10",
+    "sliderpoint30",
     "slidertickmiss",
     "sliderendmiss",
     "cursor",
@@ -602,6 +604,9 @@ const CONSUMED_TEXTURE_NAMES: &[&str] = &[
     "hit300",
     "hit300g",
     "hit300k",
+    "particle50",
+    "particle100",
+    "particle300",
     // osu!stable ranking screen (`--results-style stable`). g0v0
     // `LegacySkin.GetTexture` loads these on demand; the atlas only
     // decodes names listed here, so the results screen must name them.

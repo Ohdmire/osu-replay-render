@@ -58,8 +58,7 @@ impl Player {
         let (atlas, fonts) = build_atlas(None, None, None, &mut skin, 8192, None);
         let start = game.snapshots.first().map(|s| s.time).unwrap_or(0.0).max(0.0);
         let end = game.snapshots.last().map(|s| s.time).unwrap_or(0.0).max(start + 1.0);
-        let mut state = scene::SceneState::new(&game, SCENE_W, SCENE_H);
-        state.pro_skin = true;
+        let state = scene::SceneState::new(&game, SCENE_W, SCENE_H);
         let t = start_ms.map(|v| v.clamp(start, end)).unwrap_or(start);
         Ok(Self {
             rate: game.rate,
@@ -87,7 +86,6 @@ impl Player {
     fn seek_to(&mut self, t: f64) {
         self.t = t.clamp(self.start, self.end);
         self.state = scene::SceneState::new(&self.game, SCENE_W, SCENE_H);
-        self.state.pro_skin = true;
         self.last_tick = Instant::now();
         self.ui_until = Instant::now() + UI_HOLD;
     }

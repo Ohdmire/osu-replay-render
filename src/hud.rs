@@ -34,6 +34,17 @@ const ARGON_MISS_GLOW_END: Colour = Colour { r: 253.0 / 255.0, g: 0.0, b: 0.0, a
 /// `FailingLayer` uses `OsuColour.Red` (`#ED1121`).
 const FAILING_LAYER_COLOUR: u32 = 0xED1121;
 
+/// Formats `display_pct` (0..=100) into `(whole, ".xx")` using lazer's floor
+/// semantics (`FormatUtils.FormatAccuracy`) so e.g. `99.996` displays `"99.99"`
+/// rather than rounding `frac` up to `".100"` (`"99.100%"`).
+pub(crate) fn format_argon_accuracy(display_pct: f64) -> (String, String) {
+    let clamped = if display_pct.is_finite() { display_pct.clamp(0.0, 100.0) } else { 0.0 };
+    let centi = (clamped * 100.0 + 1e-9).floor() as i64;
+    let whole = centi / 100;
+    let frac = centi % 100;
+    (format!("{whole}"), format!(".{frac:02}"))
+}
+
 /// Two-stage colour transform chain in linear RGB space, matching
 /// osu-framework `TransformTo(...).Then().TransformTo(...)` on `Colour4`.
 #[derive(Clone, Copy)]
@@ -872,11 +883,7 @@ impl HudState {
             let acc_right = m.screen_w - 20.0 * m.virt;
             let acc_top = m.virt([0.0, 20.0])[1];
 
-            let acc_val = self.acc.display;
-            let whole = acc_val.trunc();
-            let frac = ((acc_val - whole) * 100.0).round();
-            let whole_s = format!("{}", whole as i64);
-            let frac_s = format!(".{:02}", frac as i64);
+            let (whole_s, frac_s) = format_argon_accuracy(self.acc.display);
 
             // Widths (texture-slot based), then place left-to-right ending at
             // acc_right. The fraction part keeps its component margin
@@ -1027,7 +1034,7 @@ impl HudState {
             let label_size = 12.0 * 1.3 * m.virt;
             let (lw, ltop, lbot) = ttf_measure(assets.bold, "COMBO", label_size, 0.0);
             let blue0 = Colour::from_hex(0x99DDFF);
-            let label_col = Colour::rgb(blue0.r * col.r, blue0.g * col.g, blue0.b * col.b).opacity(col.a);
+            let label_col = blue0.mul_linear(col);
             draw_ttf_text(
                 list,
                 assets.atlas,
@@ -2831,5 +2838,14 @@ SliderTickRate:1
                 assert!(q[0].color[3] > 0.1 && q[1].color[3] < 1e-4, "right tail must fade to 0 on outer right");
             }
         }
+    }
+
+    #[test]
+    fn argon_accuracy_floors_without_99_100_overflow() {
+        assert_eq!(super::format_argon_accuracy(99.996), ("99".into(), ".99".into()));
+        assert_eq!(super::format_argon_accuracy(98.996), ("98".into(), ".99".into()));
+        assert_eq!(super::format_argon_accuracy(89.9999), ("89".into(), ".99".into()));
+        assert_eq!(super::format_argon_accuracy(99.1), ("99".into(), ".10".into()));
+        assert_eq!(super::format_argon_accuracy(100.0), ("100".into(), ".00".into()));
     }
 }

@@ -298,6 +298,10 @@ pub const MODE_RRECT_BORDER: f32 = 19.0;
 pub const MODE_ARGON_BAR: f32 = 20.0;
 /// `ArgonHealthDisplayBackground` (`sh_ArgonBarPathBackground.fs`).
 pub const MODE_ARGON_BAR_BG: f32 = 21.0;
+/// `OsuModFlashlight` (`sh_Flashlight.h` + `sh_CircularFlashlight.fs`).
+/// Fullscreen blackout quad with a cursor-centred smoothstep cutout:
+/// `local` = screen offset from flashlight centre, `aux` = `(22, radius_px, smoothness, dim)`.
+pub const MODE_FLASHLIGHT: f32 = 22.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -746,6 +750,33 @@ impl DrawList {
             corner(x0 + sw, y0, lw, 0.0, alpha_right),
             corner(x0 + sw, y0 + sh, lw, lh, alpha_right),
             corner(x0, y0 + sh, 0.0, lh, alpha_left),
+        ]);
+    }
+
+    /// Circular Flashlight overlay (`sh_Flashlight.h` + `sh_CircularFlashlight.fs`).
+    pub fn flashlight(
+        &mut self,
+        screen_w: f32,
+        screen_h: f32,
+        pos_px: [f32; 2],
+        radius_px: f32,
+        smoothness: f32,
+        dim: f32,
+    ) {
+        let corner = |px: f32, py: f32| Vertex {
+            pos: [px, py],
+            local: [px - pos_px[0], py - pos_px[1]],
+            color: [0.0, 0.0, 0.0, 1.0],
+            color2: [0.0; 4],
+            uv: [0.0; 4],
+            aux: [MODE_FLASHLIGHT, radius_px, smoothness, dim],
+        };
+        self.set_blend(Blend::Alpha);
+        self.quad([
+            corner(0.0, 0.0),
+            corner(screen_w, 0.0),
+            corner(screen_w, screen_h),
+            corner(0.0, screen_h),
         ]);
     }
 
@@ -1559,6 +1590,21 @@ pub fn draw_ttf_text(
     list: &mut DrawList,
     atlas: &Atlas,
     font: &TtfFont,
+    bold: bool,
+    text: &str,
+    center: [f32; 2],
+    size_px: f32,
+    colour: Colour,
+    spacing: f32,
+    blend: Blend,
+) {
+    draw_ttf_text_rotated(list, atlas, font, bold, text, center, size_px, colour, spacing, blend, 0.0);
+}
+
+pub fn draw_ttf_text_rotated(
+    list: &mut DrawList,
+    atlas: &Atlas,
+    font: &TtfFont,
     _bold: bool,
     text: &str,
     center: [f32; 2],
@@ -1566,6 +1612,7 @@ pub fn draw_ttf_text(
     colour: Colour,
     spacing: f32,
     blend: Blend,
+    rotation_deg: f32,
 ) {
     let em = TtfFont::class_for(size_px);
     let scale = size_px / em as f32;
@@ -1601,6 +1648,20 @@ pub fn draw_ttf_text(
         center[1] - (top + bottom) * 0.5 * scale
     };
     let mut pen_x = center[0] - width * 0.5;
+    let rotated = rotation_deg.abs() > 1e-4;
+    let (rot_s, rot_c) = if rotated {
+        rotation_deg.to_radians().sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    let rotate_pt = |px: f32, py: f32| -> [f32; 2] {
+        if !rotated {
+            return [px, py];
+        }
+        let dx = px - center[0];
+        let dy = py - center[1];
+        [center[0] + dx * rot_c - dy * rot_s, center[1] + dx * rot_s + dy * rot_c]
+    };
 
     for c in chars {
         let g = match font.glyphs.get(&key(c)) {
@@ -1624,7 +1685,7 @@ pub fn draw_ttf_text(
         let h = g.h * scale;
 
         let corner = |px: f32, py: f32, u: f32, v: f32| Vertex {
-            pos: [px, py],
+            pos: rotate_pt(px, py),
             local: [0.0; 2],
             color: [colour.r, colour.g, colour.b, colour.a],
             color2: [0.0; 4],

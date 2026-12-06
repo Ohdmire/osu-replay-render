@@ -638,6 +638,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
         let a = col.a * in.color.a;
         c = vec4<f32>(col.rgb * a, a);
+    } else if (mode == 22.0) {
+        // Exact port of osu!'s `sh_Flashlight.h` + `sh_CircularFlashlight.fs` (`OsuModFlashlight`).
+        let dist = length(in.local);
+        let r = in.aux.y;
+        let smoothness = in.aux.z;
+        let dim = in.aux.w;
+        let edge_a = select(smoothstep(r, r * smoothness, dist), 1.0, r <= 0.0001);
+        let a = mix(edge_a, 1.0, dim) * in.color.a;
+        c = vec4<f32>(in.color.rgb * a, a);
     } else {
         // Flat colour.
         c = vec4<f32>(in.color.rgb * in.color.a, in.color.a);
