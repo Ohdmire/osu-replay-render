@@ -1425,33 +1425,28 @@ fn main() {
         state.hud.use_classic_score();
     }
 
-    // Frame selection: sample the replay at the requested fps.
+    // Frame selection: sample the replay cleanly on a uniform drift-free
+    // output-FPS grid (decoupled from 16.67ms `game.snapshots`, avoiding the
+    // `with_lead_in` -> gameplay seam under DT and preserving true raw-replay
+    // cursor + interpolated spinner motion at any FPS including 60fps).
     let start = opts.start.unwrap_or(f64::NEG_INFINITY);
     let end = opts.end.unwrap_or(f64::INFINITY);
     let first_snap = game.snapshots.first().map(|s| s.time).unwrap_or(0.0);
     let last_snap = game.snapshots.last().map(|s| s.time).unwrap_or(0.0);
 
     let mut frame_times: Vec<f64> = Vec::new();
-    if (opts.fps - 60.0).abs() < 1e-6 {
-        // Exact game-frame cadence: use the engine snapshots 1:1.
-        for s in &game.snapshots {
-            if s.time >= start && s.time <= end {
-                frame_times.push(s.time);
+    let step = 1000.0 / opts.fps * game.rate;
+    let t0 = first_snap.max(start.min(last_snap));
+    let t_end = last_snap.min(end);
+    if t0 <= t_end && step > 0.0 {
+        let mut i = 0u64;
+        loop {
+            let t = t0 + i as f64 * step;
+            if t > t_end + 1e-6 {
+                break;
             }
-        }
-    } else {
-        // Rate mods (DT/NC 1.5, HT 0.75) compress the replay's map-time
-        // timeline onto the video's wall timeline: one output frame
-        // (1/fps wall s) covers `rate` × 1/fps map ms — the 60fps branch
-        // gets this for free from the engine's game-frame snapshot
-        // cadence, and the audio side (hitsound placements / BGM atempo)
-        // assumes it. Without the factor a DT export plays at the map's
-        // original speed and desyncs from its audio.
-        let step = 1000.0 / opts.fps * game.rate;
-        let mut t = first_snap.max(start.min(last_snap));
-        while t <= last_snap.min(end) {
             frame_times.push(t);
-            t += step;
+            i += 1;
         }
     }
     let frame_times = match opts.limit {

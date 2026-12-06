@@ -120,6 +120,11 @@ pub struct ObjView {
     /// tick/repeat/tail hits & misses), built once at load for O(log M)
     /// zero-allocation per-frame evaluation.
     pub follow_events: Vec<FollowEvent>,
+    /// Exact sub-frame `SliderInputManager.Tracking` transitions
+    /// `(time, tracking)` from `osu-replay-judge`, sorted by time.
+    /// Drives exact FL slider-tracking dim even on short/dense DT sliders
+    /// between 60fps snapshots.
+    pub tracking_events: Vec<(f64, bool)>,
 }
 
 impl ObjView {
@@ -697,6 +702,11 @@ pub struct GameData {
     /// `OnPressed`/`OnReleased` at replay timestamps, matching lazer's
     /// `FrameStabilityContainer` sub-step dispatch).
     pub cursor_actions: Vec<CursorActionEvent>,
+    /// Exact raw replay cursor trajectory `(time, x, y)` sorted by time
+    /// (playfield coordinates, `OsuFramedReplayInputHandler` source).
+    /// Avoids 16.67ms (25ms under DT) snapshot downsampling on fast jumps,
+    /// curved sliders, and spinners at any output FPS or display refresh rate.
+    pub cursor_frames: Vec<(f64, f32, f32)>,
     pub player: String,
     /// When the score was set: raw Windows FILETIME ticks from the .osr
     /// header (None for autoplay previews).
@@ -833,6 +843,7 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     data.key_transitions = key_transitions;
     data.key_events = key_events;
     data.cursor_actions = build_cursor_actions(&rep.frames);
+    data.cursor_frames = build_cursor_frames(&rep.frames);
     data.breaks = breaks;
     data.timing_points = map.timing_points;
     data.kiai_points = map
@@ -924,6 +935,7 @@ pub fn load_autoplay_content(osu_text: &str, mods_bits: u32, hidden: bool, with_
     data.key_transitions = key_transitions;
     data.key_events = key_events;
     data.cursor_actions = build_cursor_actions(&frames);
+    data.cursor_frames = build_cursor_frames(&frames);
     data.breaks = breaks;
     data.timing_points = map.timing_points;
     data.kiai_points = map
@@ -1068,6 +1080,7 @@ pub fn build(
             body_judged: None,
             shake_times: Vec::new(),
             follow_events: Vec::new(),
+            tracking_events: Vec::new(),
         });
     }
 
@@ -1284,6 +1297,7 @@ pub fn build(
             continue;
         }
         let tr = engine.slider_tracking_events(obj.index);
+        obj.tracking_events = tr.to_vec();
         let mut tagged: Vec<(f64, u8, usize, FollowEventKind)> =
             Vec::with_capacity(tr.len() + obj.nested.len());
         let mut seq = 0usize;
@@ -1422,6 +1436,11 @@ pub fn build(
         key_events,
         key_transitions,
         cursor_actions: build_cursor_actions_from_snapshots(&engine.snapshots),
+        cursor_frames: engine
+            .snapshots
+            .iter()
+            .map(|s| (s.time, s.cursor.x, s.cursor.y))
+            .collect(),
         player: String::new(),
         played_at_ticks: None,
         final_score: engine.score.total_score(),
@@ -1639,9 +1658,64 @@ fn build_cursor_actions_from_snapshots(snaps: &[FrameSnap]) -> Vec<CursorActionE
     out
 }
 
+/// Exact time-ordered cursor trajectory `(time, x, y)` from raw replay frames
+/// (`OsuFramedReplayInputHandler` source). Consecutive frames sharing the exact
+/// same timestamp collapse to the latest position so exact-time lookups match
+/// replay playback.
+pub fn build_cursor_frames(frames: &[replay::ReplayFrame]) -> Vec<(f64, f32, f32)> {
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    order.sort_by(|&a, &b| frames[a].time.total_cmp(&frames[b].time));
+    let mut out: Vec<(f64, f32, f32)> = Vec::with_capacity(order.len());
+    for idx in order {
+        let f = &frames[idx];
+        if let Some(last) = out.last_mut()
+            && last.0 == f.time
+        {
+            last.1 = f.position.0;
+            last.2 = f.position.1;
+        } else {
+            out.push((f.time, f.position.0, f.position.1));
+        }
+    }
+    out
+}
+
+/// Interpolate raw replay cursor position at arbitrary beatmap time `t`
+/// (`OsuFramedReplayInputHandler.CollectReplayInputs`).
+pub fn cursor_at(game: &GameData, t: f64) -> osu_parse::vec2::Vec2 {
+    let frames = &game.cursor_frames;
+    let Some(&first) = frames.first() else {
+        return osu_parse::vec2::Vec2::new(256.0, 192.0);
+    };
+    if t <= first.0 {
+        return osu_parse::vec2::Vec2::new(first.1, first.2);
+    }
+    let last = frames[frames.len() - 1];
+    if t >= last.0 {
+        return osu_parse::vec2::Vec2::new(last.1, last.2);
+    }
+    let hi = frames.partition_point(|&(ft, _, _)| ft <= t);
+    if hi == 0 {
+        return osu_parse::vec2::Vec2::new(first.1, first.2);
+    }
+    if hi >= frames.len() {
+        return osu_parse::vec2::Vec2::new(last.1, last.2);
+    }
+    let a = frames[hi - 1];
+    let b = frames[hi];
+    let span = b.0 - a.0;
+    if span <= 0.0 || t <= a.0 {
+        return osu_parse::vec2::Vec2::new(a.1, a.2);
+    }
+    let f = ((t - a.0) / span).clamp(0.0, 1.0) as f32;
+    osu_parse::vec2::Vec2::new(a.1 + (b.1 - a.1) * f, a.2 + (b.2 - a.2) * f)
+}
+
 /// Synthesizes a snapshot at an arbitrary time: cursor linearly interpolated
-/// between the surrounding game frames, button/tracking state from the last
-/// frame at or before `t`.
+/// from raw replay frames (`cursor_frames`, falling back to `snapshots` when
+/// empty), spinner rotation/SPM linearly interpolated across surrounding
+/// snapshots, and remaining per-frame flags from the last snapshot at or
+/// before `t`.
 pub fn snapshot_at(game: &GameData, t: f64) -> FrameSnap {
     let snaps = &game.snapshots;
     assert!(!snaps.is_empty(), "no snapshots");
@@ -1660,13 +1734,27 @@ pub fn snapshot_at(game: &GameData, t: f64) -> FrameSnap {
     let idx = lo.saturating_sub(1);
 
     let mut snap = snaps[idx].clone();
+    let has_raw_cursor = !game.cursor_frames.is_empty();
     if let Some(next) = snaps.get(idx + 1) {
         let span = next.time - snap.time;
         if span > 0.0 && t > snap.time {
-            let f = ((t - snap.time) / span).clamp(0.0, 1.0);
-            snap.cursor.x = snap.cursor.x + (next.cursor.x - snap.cursor.x) * f as f32;
-            snap.cursor.y = snap.cursor.y + (next.cursor.y - snap.cursor.y) * f as f32;
+            let f = ((t - snap.time) / span).clamp(0.0, 1.0) as f32;
+            if !has_raw_cursor {
+                snap.cursor.x += (next.cursor.x - snap.cursor.x) * f;
+                snap.cursor.y += (next.cursor.y - snap.cursor.y) * f;
+            }
+            for sp in &mut snap.spinners {
+                if let Some(nsp) = next.spinners.iter().find(|n| n.object_index == sp.object_index) {
+                    sp.visual_rotation += (nsp.visual_rotation - sp.visual_rotation) * f;
+                    sp.display_rotation += (nsp.display_rotation - sp.display_rotation) * f;
+                    sp.total_rotation += (nsp.total_rotation - sp.total_rotation) * f;
+                    sp.spm += (nsp.spm - sp.spm) * f;
+                }
+            }
         }
+    }
+    if has_raw_cursor {
+        snap.cursor = cursor_at(game, t);
     }
     snap.time = t;
     snap
@@ -1967,6 +2055,7 @@ mod path_tests {
             body_judged: None,
             shake_times: Vec::new(),
             follow_events: Vec::new(),
+            tracking_events: Vec::new(),
         }
     }
 
@@ -2123,5 +2212,112 @@ mod path_tests {
 
         let capsules = view.body_segments(0.0, 1.0);
         assert!(capsules.len() <= 4, "capsules = {}", capsules.len());
+    }
+
+    #[test]
+    fn cursor_at_and_snapshot_at_preserve_subframe_cursor_and_interpolate_spinners() {
+        use osu_replay_judge::engine::SpinnerSnap;
+
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,1,0,0:0:0:0:
+";
+        let mut game = load_autoplay_content(map, 0, false, false).unwrap();
+        // Raw replay has a sub-frame peak at t=1012.5 between snapshots at 1000 and 1025,
+        // plus duplicate timestamps that collapse to the later sample.
+        let frames = vec![
+            osu_replay_judge::replay::ReplayFrame {
+                time: 1000.0,
+                position: (100.0, 100.0),
+                left: false,
+                right: false,
+                smoke: false,
+            },
+            osu_replay_judge::replay::ReplayFrame {
+                time: 1012.5,
+                position: (300.0, 150.0),
+                left: false,
+                right: false,
+                smoke: false,
+            },
+            osu_replay_judge::replay::ReplayFrame {
+                time: 1012.5,
+                position: (400.0, 220.0),
+                left: false,
+                right: false,
+                smoke: false,
+            },
+            osu_replay_judge::replay::ReplayFrame {
+                time: 1025.0,
+                position: (100.0, 100.0),
+                left: false,
+                right: false,
+                smoke: false,
+            },
+        ];
+        game.cursor_frames = build_cursor_frames(&frames);
+        assert_eq!(game.cursor_frames.len(), 3);
+        let c_peak = cursor_at(&game, 1012.5);
+        assert!((c_peak.x - 400.0).abs() < 1e-4 && (c_peak.y - 220.0).abs() < 1e-4);
+
+        game.snapshots = vec![
+            FrameSnap {
+                time: 1000.0,
+                cursor: osu_parse::vec2::Vec2::new(100.0, 100.0),
+                left: false,
+                right: false,
+                smoke: false,
+                sliders: vec![],
+                spinners: vec![SpinnerSnap {
+                    object_index: 0,
+                    visual_rotation: 100.0,
+                    display_rotation: 90.0,
+                    total_rotation: 200.0,
+                    spm: 240.0,
+                    tracking: true,
+                }],
+            },
+            FrameSnap {
+                time: 1025.0,
+                cursor: osu_parse::vec2::Vec2::new(100.0, 100.0),
+                left: false,
+                right: false,
+                smoke: false,
+                sliders: vec![],
+                spinners: vec![SpinnerSnap {
+                    object_index: 0,
+                    visual_rotation: 300.0,
+                    display_rotation: 290.0,
+                    total_rotation: 400.0,
+                    spm: 340.0,
+                    tracking: true,
+                }],
+            },
+        ];
+        // t = 1008.75 = 1000 + 0.35 * 25 -> spinner interpolated at 0.35, cursor comes from raw peak/edge.
+        let s = snapshot_at(&game, 1008.75);
+        // Raw cursor from 1000 (100,100) to 1012.5 (400,220) at f = 8.75 / 12.5 = 0.7 -> (310, 184).
+        assert!((s.cursor.x - 310.0).abs() < 1e-3 && (s.cursor.y - 184.0).abs() < 1e-3);
+        let sp = &s.spinners[0];
+        assert!((sp.visual_rotation - 170.0).abs() < 1e-3);
+        assert!((sp.display_rotation - 160.0).abs() < 1e-3);
+        assert!((sp.total_rotation - 270.0).abs() < 1e-3);
+        assert!((sp.spm - 275.0).abs() < 1e-3);
     }
 }
