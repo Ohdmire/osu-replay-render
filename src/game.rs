@@ -790,6 +790,8 @@ pub struct GameData {
     /// Merged Kiai time intervals `(start_ms, end_ms)` from `[TimingPoints]`
     /// (`effects & 1 != 0`), trailing open Kiai sections closed at `duration`.
     pub kiai_ranges: Vec<(f64, f64)>,
+    /// Beatmap `[General] PreviewTime` in ms (`None` when unset / `< 0`).
+    pub preview_time: Option<f64>,
 }
 
 impl GameData {
@@ -797,6 +799,23 @@ impl GameData {
     /// trailing active Kiai section at `end_time_ms` (e.g. full audio track duration).
     pub fn kiai_ranges_until(&self, end_time_ms: f64) -> Vec<(f64, f64)> {
         osu_parse::beatmap::extract_kiai_ranges(&self.kiai_points, end_time_ms)
+    }
+
+    /// osu!lazer `WorkingBeatmap.PrepareTrackForPreview` start/restart point in ms:
+    /// uses `[General] PreviewTime` when `0 <= t <= track_length_ms`, otherwise falls
+    /// back to `0.4 * track_length_ms`, then subtracts `MusicController.DELAY_BEFORE_FADE`
+    /// (`30ms`) clamped to `[0, track_length_ms]`.
+    pub fn preview_start_ms(&self, track_length_ms: f64) -> f64 {
+        let len = if track_length_ms.is_finite() && track_length_ms > 0.0 {
+            track_length_ms
+        } else {
+            0.0
+        };
+        let base = match self.preview_time {
+            Some(t) if t.is_finite() && t >= 0.0 && t <= len => t,
+            _ => 0.4 * len,
+        };
+        (base - 30.0).clamp(0.0, len)
     }
 }
 
@@ -871,6 +890,7 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     data.map_audio = map.general.audio_filename.clone();
     data.map_background = map.background.clone();
     data.letterbox_in_breaks = map.general.letterbox_in_breaks.unwrap_or(false);
+    data.preview_time = map.general.preview_time;
     data.sample_data = std::mem::take(&mut map.sample_data);
     if with_pp {
         if let Some(pp) = crate::pp::calculate(content.as_bytes(), rep.header.mods, classic, &engine) {
@@ -963,6 +983,7 @@ pub fn load_autoplay_content(osu_text: &str, mods_bits: u32, hidden: bool, with_
     data.map_audio = map.general.audio_filename.clone();
     data.map_background = map.background.clone();
     data.letterbox_in_breaks = map.general.letterbox_in_breaks.unwrap_or(false);
+    data.preview_time = map.general.preview_time;
     data.sample_data = std::mem::take(&mut map.sample_data);
     // HD 视觉(纯装饰:不改判定/PP;mod 位与宿主开关取或)
     data.hidden = hidden || mods.hidden;
@@ -1513,6 +1534,7 @@ pub fn build(
         timing_points: Vec::new(),
         kiai_points: Vec::new(),
         kiai_ranges: engine.kiai_ranges().to_vec(),
+        preview_time: None,
     })
 }
 
@@ -2335,5 +2357,45 @@ SliderTickRate:1
         assert!((sp.display_rotation - 160.0).abs() < 1e-3);
         assert!((sp.total_rotation - 270.0).abs() < 1e-3);
         assert!((sp.spm - 275.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn preview_start_ms_matches_lazer_prepare_track_for_preview() {
+        let base_map = "\
+osu file format v14
+
+[General]
+Mode: 0
+PreviewTime: 45000
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,1,0,0:0:0:0:
+";
+        let mut game = load_autoplay_content(base_map, 0, false, false).unwrap();
+        assert_eq!(game.preview_time, Some(45_000.0));
+        // Explicit valid PreviewTime within track length -> PreviewTime - 30ms.
+        assert!((game.preview_start_ms(180_000.0) - 44_970.0).abs() < 1e-6);
+        // Out-of-range PreviewTime (> track length) -> fallback 0.4 * len - 30ms.
+        assert!((game.preview_start_ms(30_000.0) - 11_970.0).abs() < 1e-6);
+        // Explicit PreviewTime near 0 -> clamped to 0.0.
+        game.preview_time = Some(10.0);
+        assert_eq!(game.preview_start_ms(100_000.0), 0.0);
+        // Unset PreviewTime -> 0.4 * len - 30ms.
+        game.preview_time = None;
+        assert!((game.preview_start_ms(100_000.0) - 39_970.0).abs() < 1e-6);
+        // Zero/negative track length -> 0.0.
+        assert_eq!(game.preview_start_ms(0.0), 0.0);
+        assert_eq!(game.preview_start_ms(-50.0), 0.0);
     }
 }
