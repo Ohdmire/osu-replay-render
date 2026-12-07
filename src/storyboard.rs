@@ -28,7 +28,8 @@ use crate::draw::{Atlas, Region};
 use osu_storyboard_render::osb::model::Layer;
 use osu_storyboard_render::osb::timeline::{CompiledStoryboard, FailState, TriggerEvent, TriggerKind};
 use osu_storyboard_render::render::renderer::{
-    build_draws_filtered, prefetch_textures as sb_prefetch_textures, Draw, GpuInstance,
+    build_draws_filtered, prefetch_textures as sb_prefetch_textures,
+    prefetch_textures_cancellable as sb_prefetch_textures_cancellable, Draw, GpuInstance,
     Renderer as SbRenderer,
 };
 use osu_storyboard_render::render::texture::Assets as SbAssets;
@@ -855,6 +856,16 @@ impl StoryboardLayer {
         sb_prefetch_textures(&mut self.sb, &mut self.assets, &self.compiled, deadline)
     }
 
+    /// [`Self::prefetch_textures`] 的可取消版本：每张贴图上传前检查 `cancelled()`，
+    /// 命中则立即中止返回已上传张数。
+    pub fn prefetch_textures_cancellable<F: FnMut() -> bool>(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+        cancelled: F,
+    ) -> usize {
+        sb_prefetch_textures_cancellable(&mut self.sb, &mut self.assets, &self.compiled, deadline, cancelled)
+    }
+
     pub fn video_enabled(&self) -> bool {
         self.video_enabled
     }
@@ -1084,16 +1095,31 @@ impl StoryboardLayer {
     /// 重试,交还泵的失败重试链。须在 `set_video_bins` 之后调用。
     #[cfg(not(target_os = "android"))]
     pub fn prewarm_video(&mut self, from_map_ms: f64, deadline: std::time::Instant) {
+        let _ = self.prewarm_video_cancellable(from_map_ms, deadline, || false);
+    }
+
+    /// [`Self::prewarm_video`] 的可取消版本：等待首帧期间每轮轮询检查
+    /// `cancelled()`，命中则立即丢弃并终止 `ffmpeg` 子进程，返回 `true`。
+    #[cfg(not(target_os = "android"))]
+    pub fn prewarm_video_cancellable<F: FnMut() -> bool>(
+        &mut self,
+        from_map_ms: f64,
+        deadline: std::time::Instant,
+        mut cancelled: F,
+    ) -> bool {
         if !self.video_enabled {
-            return;
+            return false;
+        }
+        if cancelled() {
+            return true;
         }
         let (info, ffmpeg) = {
-            let Some(v) = self.video.as_ref() else { return };
+            let Some(v) = self.video.as_ref() else { return false };
             if v.source.is_some() || v.finished || v.info.width == 0 {
-                return;
+                return false;
             }
             if from_map_ms + 1000.0 < v.info.start_ms as f64 {
-                return; // 与懒启动同一门槛:视频开始还早,不值得预热
+                return false; // 与懒启动同一门槛:视频开始还早,不值得预热
             }
             (v.info.clone(), self.ffmpeg_bin.clone())
         };
@@ -1103,10 +1129,14 @@ impl StoryboardLayer {
             Some(pipe) => v.source = Some(pipe),
             None => {
                 v.finished = true;
-                return;
+                return false;
             }
         }
         loop {
+            if cancelled() {
+                v.source = None;
+                return true;
+            }
             let (_, eof) = v.drain(f64::INFINITY, 1);
             if eof {
                 if v.retry_before_first_frame() {
@@ -1122,7 +1152,7 @@ impl StoryboardLayer {
                         self.sb.write_frame(VIDEO_KEY, w, h, frame);
                     }
                 }
-                return;
+                return false;
             }
             if v.frame_pts != f64::NEG_INFINITY {
                 break; // 首帧已到,写入纹理,起播即可见
@@ -1131,11 +1161,16 @@ impl StoryboardLayer {
                 break; // 冷启动过慢:管道保留,播放期继续等(不裁开头)
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
+            if cancelled() {
+                v.source = None;
+                return true;
+            }
         }
         if let Some(frame) = v.last_frame.as_ref() {
             let (w, h) = (v.info.width, v.info.height);
             self.sb.write_frame(VIDEO_KEY, w, h, frame);
         }
+        false
     }
 
     /// Android:邮箱帧由 render_ext 落纹理,这里只更新时间戳。
