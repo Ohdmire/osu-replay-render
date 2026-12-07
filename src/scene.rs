@@ -838,6 +838,53 @@ fn legacy_kiai_tint(accent: Colour) -> Colour {
     )
 }
 
+/// Argon / Argon Pro Kiai beat-synced flashing opacity (`KiaiFlash`):
+/// `EarlyActivationMilliseconds = 80`, `flash_opacity = 0.25`.
+/// At each beat with `KiaiMode == true`, fades in `0 -> 0.25` over `80ms OutQuint`
+/// during `[beat - 80, beat]`, then fades out `0.25 -> 0` over
+/// `max(80, beatLength - 80)ms OutSine`.
+pub(crate) fn argon_kiai_flash_alpha(
+    timing_points: &[osu_parse::beatmap::TimingPoint],
+    kiai_points: &[(f64, bool)],
+    t: f64,
+) -> f32 {
+    const EARLY_ACTIVATION: f64 = 80.0;
+    const FADE_LENGTH: f64 = 80.0;
+    const FLASH_OPACITY: f64 = 0.25;
+
+    if timing_points.is_empty() || kiai_points.is_empty() {
+        return 0.0;
+    }
+    let tp_idx = timing_points.partition_point(|p| p.time <= t);
+    let tp = if tp_idx == 0 { timing_points[0] } else { timing_points[tp_idx - 1] };
+    let mut beat_length = tp.beat_length;
+    if !beat_length.is_finite() || beat_length <= 0.0 {
+        return 0.0;
+    }
+    while beat_length < 50.0 {
+        beat_length *= 2.0;
+    }
+    let mut until_next = (tp.time - t) % beat_length;
+    if until_next <= 0.0 {
+        until_next += beat_length;
+    }
+    let next_beat = t + until_next;
+    let last_beat = next_beat - beat_length;
+    let is_kiai_at = |bt: f64| -> bool {
+        let kp_idx = kiai_points.partition_point(|&(kt, _)| kt <= bt);
+        kp_idx > 0 && kiai_points[kp_idx - 1].1
+    };
+
+    if until_next <= EARLY_ACTIVATION && is_kiai_at(next_beat) {
+        return value_at(t, next_beat - EARLY_ACTIVATION, next_beat, 0.0, FLASH_OPACITY, Easing::OutQuint) as f32;
+    }
+    if is_kiai_at(last_beat) {
+        let dur = (beat_length - FADE_LENGTH).max(FADE_LENGTH);
+        return value_at(t - last_beat, 0.0, dur, FLASH_OPACITY, 0.0, Easing::OutSine) as f32;
+    }
+    0.0
+}
+
 /// Break-time expansion predicate for `ModFlashlight`: mirrors `BreakTracker`
 /// (`t < gameplay_start`, `[start, end - 325)`, `HasCompleted`) + `ModFlashlight`'s
 /// `BREAK_FADE_DURATION` (325ms) delay on exiting break (on `FrameStabilityContainer`
@@ -1739,10 +1786,12 @@ impl SceneState {
         }
 
         // 4. Hit objects, reverse start-time order (earlier on top).
-        let kiai_alpha = if self.kiai_flash && self.legacy.is_some() {
+        let kiai_alpha = if !self.kiai_flash {
+            0.0
+        } else if self.legacy.is_some() {
             kiai_flash_alpha(&game.timing_points, &game.kiai_points, t)
         } else {
-            0.0
+            argon_kiai_flash_alpha(&game.timing_points, &game.kiai_points, t)
         };
         for idx in (0..game.objects.len()).rev() {
             match game.objects[idx].kind {
@@ -3878,7 +3927,7 @@ fn draw_circle_piece(
     if legacy_layers == LegacyCircleLayers::OverlayOnly {
         return;
     }
-    draw_circle_piece_argon(assets, list, m, obj, accent, alpha, dim, number, with_outer_fill, judged, hit, ht, t, dx)
+    draw_circle_piece_argon(assets, list, m, obj, accent, alpha, dim, number, with_outer_fill, judged, hit, ht, t, dx, kiai_alpha)
 }
 
 /// `LegacyMainCirclePiece`: tinted `hitcircle` sprite, `hitcircleoverlay`,
@@ -4077,6 +4126,7 @@ fn draw_circle_piece_argon(
     ht: f64,
     t: f64,
     dx: f32,
+    kiai_alpha: f32,
 ) {
     let centre = m.pf([obj.position[0] + dx, obj.position[1]]);
     let s = obj.scale * m.pf; // 128-space -> screen px
@@ -4165,6 +4215,25 @@ fn draw_circle_piece_argon(
     }
     if inner_fill_a > 0.003 {
         list.disc(centre, INNER_FILL_SIZE * 0.5 * s, dark_fill.opacity(inner_fill_a), dark_fill.opacity(inner_fill_a), Blend::Alpha);
+    }
+
+    // `ArgonMainCirclePiece.kiaiContainer`: Additive white KiaiFlash tinted by
+    // `accent`, sitting above fills and under `number`. On hit, resizes `128 -> 128*0.8`
+    // over 400ms OutElasticHalf and fades out over 150ms OutQuint.
+    if kiai_alpha > 0.003 {
+        let (kiai_size, kiai_fade) = if is_hit_now {
+            (
+                value_at(x, 0.0, 400.0, 128.0, 128.0 * 0.8, Easing::OutElasticHalf) as f32,
+                value_at(x, 0.0, 150.0, 1.0, 0.0, Easing::OutQuint) as f32,
+            )
+        } else {
+            (128.0, 1.0)
+        };
+        let ka = kiai_alpha * kiai_fade * alpha;
+        if ka > 0.003 {
+            let kcol = apply_dim(accent, dim).opacity(ka);
+            list.disc(centre, kiai_size * 0.5 * s, kcol, kcol, Blend::Additive);
+        }
     }
 
     // Number (lazer child order: under the flash, over the fills).
@@ -6632,6 +6701,18 @@ SliderTickRate:1
         let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
         let scene = SceneState::new(&game, 1280, 720);
         assert!(!scene.kiai_flash, "kiai_flash must be OFF by default");
+
+        // Argon Pro KiaiFlash: 80ms OutQuint early rise to 0.25 at beat, then OutSine fade-out.
+        let pre = argon_kiai_flash_alpha(&tps, &kiai, 1960.0);
+        let exp_pre = value_at(1960.0, 1920.0, 2000.0, 0.0, 0.25, Easing::OutQuint) as f32;
+        assert!((pre - exp_pre).abs() < 1e-5, "argon pre-beat flash mismatch: {pre} vs {exp_pre}");
+        let peak = argon_kiai_flash_alpha(&tps, &kiai, 2000.0);
+        assert!((peak - 0.25).abs() < 1e-5, "argon beat peak must be 0.25, got {peak}");
+        let mid_argon = argon_kiai_flash_alpha(&tps, &kiai, 2210.0);
+        let exp_mid_argon = value_at(210.0, 0.0, 420.0, 0.25, 0.0, Easing::OutSine) as f32;
+        assert!((mid_argon - exp_mid_argon).abs() < 1e-5);
+        assert_eq!(argon_kiai_flash_alpha(&tps, &kiai, 4100.0), 0.0, "after kiai ends must be 0");
+        assert_eq!(game.kiai_ranges_until(5000.0), vec![(0.0, 5000.0)]);
     }
 
     #[test]

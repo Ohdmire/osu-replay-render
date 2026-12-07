@@ -787,6 +787,17 @@ pub struct GameData {
     /// Kiai effect state transitions `(time, kiai_active)` extracted from
     /// `.osu` `[TimingPoints]` (sorted by time).
     pub kiai_points: Vec<(f64, bool)>,
+    /// Merged Kiai time intervals `(start_ms, end_ms)` from `[TimingPoints]`
+    /// (`effects & 1 != 0`), trailing open Kiai sections closed at `duration`.
+    pub kiai_ranges: Vec<(f64, f64)>,
+}
+
+impl GameData {
+    /// Returns merged Kiai time intervals `(start_ms, end_ms)` closing any
+    /// trailing active Kiai section at `end_time_ms` (e.g. full audio track duration).
+    pub fn kiai_ranges_until(&self, end_time_ms: f64) -> Vec<(f64, f64)> {
+        osu_parse::beatmap::extract_kiai_ranges(&self.kiai_points, end_time_ms)
+    }
 }
 
 /// 完整渲染:判定引擎的快照从「首物件时间 − 抢先量」才开始,谱面前奏
@@ -851,6 +862,8 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
         .iter()
         .map(|dp| (dp.time, (dp.effects & 1) != 0))
         .collect();
+    let kiai_end = data.objects.iter().map(|o| o.end_time).fold(0.0, f64::max);
+    data.kiai_ranges = data.kiai_ranges_until(kiai_end);
     data.player = rep.header.player_name.clone();
     data.played_at_ticks = Some(rep.header.timestamp);
     // Beatmap extras for the assembly stage (audio/background/hitsounds):
@@ -943,6 +956,8 @@ pub fn load_autoplay_content(osu_text: &str, mods_bits: u32, hidden: bool, with_
         .iter()
         .map(|dp| (dp.time, (dp.effects & 1) != 0))
         .collect();
+    let kiai_end = data.objects.iter().map(|o| o.end_time).fold(0.0, f64::max);
+    data.kiai_ranges = data.kiai_ranges_until(kiai_end);
     // lazer's autoplay attribution.
     data.player = "osu!".to_string();
     data.map_audio = map.general.audio_filename.clone();
@@ -1497,6 +1512,7 @@ pub fn build(
         flashlight: mods.flashlight,
         timing_points: Vec::new(),
         kiai_points: Vec::new(),
+        kiai_ranges: engine.kiai_ranges().to_vec(),
     })
 }
 
