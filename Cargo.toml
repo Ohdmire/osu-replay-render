@@ -5,9 +5,9 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-osu_replay_judge = { git = "https://github.com/Ohdmire/osu-replay-judge.git", branch = "master" }
-# Shared .osu/.osb/.osr parsing (same checkout the patched judge re-exports).
-osu-parse = { git = "https://github.com/Ohdmire/osu-parse.git" }
+osu_replay_judge = "0.3.5"
+# Shared .osu/.osb/.osr parsing (same version osu_replay_judge uses).
+osu-parse = "0.2.8"
 rosu-pp = { git = "https://github.com/Apeuriox/rosu-pp.git", branch = "pp-rework-202607" }
 # Beatmap storyboard layer (.osu Events + shared .osb) — same checkout as
 # the standalone renderer, library target only (no winit/zip on Android).
@@ -39,3 +39,7 @@ path = "src/main.rs"
 [dev-dependencies]
 # 独立预览窗口原型(Wayland/X11/Windows 原生 surface 直通,examples/player_window.rs)
 winit = "0.30"
+
+# osu-storyboard-render 远端尚未同步 crates.io 版 osu-parse 时，统一收敛到 crates.io 0.2.8
+[patch."https://github.com/Ohdmire/osu-parse.git"]
+osu-parse = "0.2.8"
