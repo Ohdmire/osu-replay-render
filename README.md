@@ -1,6 +1,6 @@
 # osu-replay-render
 
-用 wgpu 渲染 osu!standard 回放的 **lib + CLI** 二合一 crate：内置 **Argon Pro** 皮肤，支持加载自定义 Legacy 皮肤（`--skin <dir>`），判定与游戏状态来自 [osu-replay-judge](../osu-replay-judge)，PP 来自 `rosu-pp`。
+用 wgpu 渲染 osu!standard 回放的 **lib + CLI** 二合一 crate：内置 **Argon Pro** 皮肤，支持加载自定义 Legacy 皮肤（`--skin <dir>`），判定与游戏状态来自 [osu-replay-judge](https://github.com/Ohdmire/osu-replay-judge)，PP 来自 `rosu-pp`。
 
 支持两种使用方式：
 - **CLI 离线导出**：GPU 直出 NV12 管道喂给 `ffmpeg` 编码 MP4（或导出 PNG 序列）。
