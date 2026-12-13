@@ -1717,6 +1717,7 @@ pub enum Region {
     CounterPercent,
     CounterX,
     CursorTrail,
+    CursorSmoke,
     RepeatEdge,
     /// 1x107 white gaussian ramp: Gameplay/osu/spinner-glow, sampled by
     /// the Argon side-arc glow shader (sh_SpinnerGlow.fs).

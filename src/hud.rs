@@ -2420,6 +2420,7 @@ impl HudState {
         const SPACING: f32 = 1.2;
 
         // Stateless exact evaluation per key (`LegacyKeyCounter.cs:102-131`).
+        let counts = key_counts_at(game, t);
         let rows: [(bool, f32, u32, f32, f32); 3] =
             std::array::from_fn(|k| legacy_key_state_at(&game.key_transitions[k], t, rate));
 
@@ -2441,7 +2442,8 @@ impl HudState {
         let flow_tr = [tr[0], tr[1] + 7.35 * v];
 
         for k in 0..3 {
-            let (pressed, press_s, count, name_alpha, count_alpha) = rows[k];
+            let (pressed, press_s, _raw_count, name_alpha, count_alpha) = rows[k];
+            let count = counts[k];
             let row_top = flow_tr[1] + (k as f32) * (BOX + SPACING) * v;
             let centre = [flow_tr[0] - BOX * 0.5 * v, row_top + BOX * 0.5 * v];
 
