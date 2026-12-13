@@ -965,13 +965,14 @@ pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
 impl Renderer {
     pub fn new(width: u32, height: u32, atlas: &Atlas) -> Renderer {
         // 与 surface.rs 同理:尊重 WGPU_BACKEND(default() 会无视环境变量)
-        let mut descriptor = wgpu::InstanceDescriptor::default();
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
-        let instance = wgpu::Instance::new(&descriptor);
+        let instance = wgpu::Instance::new(descriptor);
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .expect("no suitable GPU adapter");
         Self::from_adapter(adapter, width, height, atlas)
@@ -992,13 +993,14 @@ impl Renderer {
     /// only reach 8192 (GLES-compat floor) keep the uniform downscale
     /// fallback inside `build_atlas`.
     pub fn probe_max_texture_dimension_2d() -> u32 {
-        let mut descriptor = wgpu::InstanceDescriptor::default();
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
-        let instance = wgpu::Instance::new(&descriptor);
+        let instance = wgpu::Instance::new(descriptor);
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .expect("no suitable GPU adapter");
         adapter.limits().max_texture_dimension_2d.min(16384)
@@ -1038,6 +1040,7 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1121,6 +1124,8 @@ impl Renderer {
             label: Some("renderer"),
             required_features: features,
             required_limits,
+            default_queue: wgpu::QueueDescriptor::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
@@ -1129,7 +1134,7 @@ impl Renderer {
         // 错误只随 panic 打到无处可看的 stderr。这里改为记录(宿主日志
         // 文件可见)并继续 —— 壁纸进程不因单次 GPU 错误死亡,错误细节
         // 供定位。
-        device.on_uncaptured_error(Box::new(|e| {
+        device.on_uncaptured_error(Arc::new(|e| {
             log::error!("wgpu 未捕获错误(不致命): {e}");
             eprintln!("wgpu uncaptured error: {e}");
         }));
@@ -1177,8 +1182,8 @@ impl Renderer {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pipeline layout"),
-            bind_group_layouts: &[&screen_layout, &atlas_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&screen_layout), Some(&atlas_layout)],
+            immediate_size: 0,
         });
 
         let vertex_layout = wgpu::VertexBufferLayout {
@@ -1202,7 +1207,7 @@ impl Renderer {
                     module: &module,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
-                    buffers: &[vertex_layout.clone()],
+                    buffers: &[Some(vertex_layout.clone())],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -1221,7 +1226,7 @@ impl Renderer {
                     mask: !0,
                     alpha_to_coverage_enabled: false,
                 },
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         };
@@ -1285,8 +1290,8 @@ impl Renderer {
         });
         let body_layer_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("body layer pipeline"),
-            bind_group_layouts: &[&screen_layout, &body_layer_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&screen_layout), Some(&body_layer_layout)],
+            immediate_size: 0,
         });
         let body_layer_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("body layer"),
@@ -1295,7 +1300,7 @@ impl Renderer {
                 module: &body_layer_module,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[vertex_layout.clone()],
+                buffers: &[Some(vertex_layout.clone())],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &body_layer_module,
@@ -1310,7 +1315,7 @@ impl Renderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let body_layer_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1320,7 +1325,7 @@ impl Renderer {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
 
@@ -1340,8 +1345,8 @@ impl Renderer {
 
         let prepass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("prepass layout"),
-            bind_group_layouts: &[&screen_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&screen_layout)],
+            immediate_size: 0,
         });
         let prepass_vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<PrepassVertex>() as u64, // 28
@@ -1360,7 +1365,7 @@ impl Renderer {
                 module: &module,
                 entry_point: Some("vs_body_pre"),
                 compilation_options: Default::default(),
-                buffers: &[prepass_vertex_layout.clone()],
+                buffers: &[Some(prepass_vertex_layout.clone())],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -1375,7 +1380,7 @@ impl Renderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
         let screen_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1414,6 +1419,7 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1438,7 +1444,7 @@ impl Renderer {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let atlas_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1460,6 +1466,7 @@ impl Renderer {
             format: wgpu::TextureFormat::Bgra8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target.create_view(&Default::default());
 
@@ -1580,6 +1587,7 @@ impl Renderer {
             label: Some("scene pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target_view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(clear_color),
@@ -1589,6 +1597,7 @@ impl Renderer {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_bind_group(0, &self.screen_bind, &[]);
         pass.set_bind_group(1, &self.atlas_bind, &[]);
@@ -1741,6 +1750,7 @@ impl Renderer {
             format: wgpu::TextureFormat::R16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("body distfield array"),
@@ -1752,6 +1762,7 @@ impl Renderer {
             mip_level_count: None,
             base_array_layer: 0,
             array_layer_count: Some(layers),
+            ..Default::default()
         });
         let layer_views = (0..layers)
             .map(|layer| {
@@ -1765,6 +1776,7 @@ impl Renderer {
                     mip_level_count: None,
                     base_array_layer: layer,
                     array_layer_count: Some(1),
+                    ..Default::default()
                 })
             })
             .collect();
@@ -1806,6 +1818,7 @@ impl Renderer {
                 label: Some("body prepass layer"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &cache.layer_views[index],
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -1820,6 +1833,7 @@ impl Renderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             if start < end {
                 pre.set_pipeline(&self.body_pre_pipeline);
@@ -1867,6 +1881,7 @@ impl Renderer {
             label: Some("scene one pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target_view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(clear_color),
@@ -1876,6 +1891,7 @@ impl Renderer {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         pass.set_bind_group(0, &self.screen_bind, &[]);
         pass.set_vertex_buffer(0, self.vbo.slice(..));
@@ -1975,7 +1991,7 @@ impl Renderer {
 
     /// Block until all submitted GPU work finishes (benchmark/diagnostic).
     pub fn wait_idle(&self) {
-        let _ = self.device.poll(wgpu::PollType::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     /// Hand every submitted frame straight to the writer thread. The writer
@@ -2039,7 +2055,10 @@ impl Renderer {
             },
             wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
         );
-        let idx = self.queue.submit(Some(encoder.finish()));
+        let idx = self
+            .queue
+            .submit(Some(encoder.finish()))
+            .expect("readback submission");
         if let Some(tx) = &self.readback_tx {
             let frame = ReadbackFrame {
                 buffer: Arc::clone(&self.readback_ring[slot]),
@@ -2068,8 +2087,11 @@ impl Renderer {
         let buffer = Arc::clone(&self.readback_ring[slot]);
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = self.device.poll(wgpu::PollType::WaitForSubmissionIndex(idx));
-        let data = slice.get_mapped_range();
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(idx),
+            timeout: None,
+        });
+        let data = slice.get_mapped_range().expect("map readback");
         out.clear();
         out.extend_from_slice(&data);
         drop(data);
@@ -2142,8 +2164,8 @@ impl Renderer {
         });
         let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("yuv layout"),
-            bind_group_layouts: &[&params_layout, &tex_layout, &out_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&params_layout), Some(&tex_layout), Some(&out_layout)],
+            immediate_size: 0,
         });
 
         let make_pipeline = |entry: &str| {
@@ -2273,7 +2295,10 @@ impl Renderer {
             drop(pass);
             encoder.copy_buffer_to_buffer(&y.out_buf, 0, &y.ring[slot], 0, y.padded_bytes as u64);
         }
-        let idx = self.queue.submit(Some(encoder.finish()));
+        let idx = self
+            .queue
+            .submit(Some(encoder.finish()))
+            .expect("readback submission");
         if let Some(tx) = &self.readback_tx {
             let y = self.yuv.as_ref().unwrap();
             let frame = ReadbackFrame {
@@ -2322,8 +2347,11 @@ impl Renderer {
         let buffer = Arc::clone(&y.ring[slot]);
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = self.device.poll(wgpu::PollType::WaitForSubmissionIndex(idx));
-        let data = slice.get_mapped_range();
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(idx),
+            timeout: None,
+        });
+        let data = slice.get_mapped_range().expect("map readback");
         if stride as usize == width as usize {
             out.copy_from_slice(&data[..out.len()]);
         } else {

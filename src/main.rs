@@ -1003,8 +1003,13 @@ fn write_readback_frame(
 ) -> std::io::Result<()> {
     let slice = frame.buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::PollType::WaitForSubmissionIndex(frame.submission.clone()));
-    let data = slice.get_mapped_range();
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: Some(frame.submission.clone()),
+        timeout: None,
+    });
+    let data = slice
+        .get_mapped_range()
+        .map_err(std::io::Error::other)?;
     let result = match frame.kind {
         ReadbackKind::Bgra => {
             let row_bytes = frame.width as usize * 4;
