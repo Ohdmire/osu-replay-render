@@ -595,6 +595,7 @@ const CONSUMED_TEXTURE_NAMES: &[&str] = &[
     "cursormiddle",
     "cursortrail",
     "cursor-ripple",
+    "cursor-smoke",
     "followpoint",
     "hit0",
     "hit50",

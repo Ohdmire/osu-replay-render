@@ -123,6 +123,7 @@ pub struct Fonts {
     pub regular: TtfFont,
 }
 const CURSOR_TRAIL_PNG: &[u8] = include_bytes!("../assets/cursor/cursortrail.png");
+const CURSOR_SMOKE_PNG: &[u8] = include_bytes!("../assets/cursor/cursor-smoke.png");
 
 /// Built-in lazer mod icons (`osu-resources` `Textures/Icons/Mods`,
 /// MIT-licensed). Index order matches `Region::ModIcon`.
@@ -367,6 +368,10 @@ pub fn build_atlas(
     {
         let (w, h, rgba) = decode_png_bytes(CURSOR_TRAIL_PNG).expect("embedded png");
         images.push((Region::CursorTrail, Image { width: w, height: h, rgba }));
+    }
+    {
+        let (w, h, rgba) = decode_png_bytes(CURSOR_SMOKE_PNG).expect("embedded png");
+        images.push((Region::CursorSmoke, Image { width: w, height: h, rgba }));
     }
     {
         let (w, h, rgba) = decode_png_bytes(REPEAT_EDGE_PNG).expect("embedded png");

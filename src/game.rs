@@ -649,6 +649,19 @@ pub struct CursorActionEvent {
     pub kind: CursorActionKind,
 }
 
+/// One continuous Smoke hold (`OsuAction.Smoke` press -> release) in raw
+/// playfield coordinates (`512x384`). Point subdivision runs per active skin
+/// in `Scene`, since `SmokeSegment.pointInterval` depends on the active
+/// `cursor-smoke` texture's `DisplayWidth`.
+#[derive(Clone, Debug)]
+pub struct SmokeStroke {
+    pub start_time: f64,
+    /// `None` if smoke remains held past the last replay frame (`double.MaxValue`).
+    pub end_time: Option<f64>,
+    /// Time-ordered playfield cursor samples `(time, x, y)` from press through release/end.
+    pub samples: Vec<(f64, f32, f32)>,
+}
+
 pub struct GameData {
     pub score_events: Vec<ScoreEvent>,
     /// Timed hits for the unstable-rate bar (UR-relevant events only).
@@ -709,6 +722,8 @@ pub struct GameData {
     /// Avoids 16.67ms (25ms under DT) snapshot downsampling on fast jumps,
     /// curved sliders, and spinners at any output FPS or display refresh rate.
     pub cursor_frames: Vec<(f64, f32, f32)>,
+    /// Continuous `OsuAction.Smoke` strokes extracted from raw replay frames.
+    pub smoke_strokes: Vec<SmokeStroke>,
     pub player: String,
     /// When the score was set: raw Windows FILETIME ticks from the .osr
     /// header (None for autoplay previews).
@@ -873,18 +888,26 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     let is_rx = mods.relax;
     let is_ap = mods.autopilot;
     let mut data = build(mods, classic, map.combo_colours, map.custom_colours.clone(), MapMeta::from_metadata(&map.metadata), &engine)?;
-    // Legacy RX / AP replays synthesize presses / cursor trajectories in
-    // `Engine::run`; overwriting from raw `&rep.frames` would wipe them out.
+    // Legacy RX / AP replays synthesize gameplay presses / cursor trajectories in
+    // `Engine::run`; overwriting Left/Right from raw `&rep.frames` would wipe RX out,
+    // while `OsuAction.Smoke` (`OsuInputManager.cs:30`) always comes from `&rep.frames`.
+    let (raw_key_transitions, _) = build_key_transitions(&rep.frames);
     if !is_rx {
-        let (key_transitions, key_events) = build_key_transitions(&rep.frames);
-        data.key_transitions = key_transitions;
-        data.key_events = key_events;
+        data.key_transitions = raw_key_transitions;
         data.cursor_actions = build_cursor_actions(&rep.frames);
+    } else {
+        data.key_transitions[2] = raw_key_transitions.into_iter().nth(2).unwrap_or_default();
     }
     if !is_ap {
         data.cursor_frames = build_cursor_frames(&rep.frames);
     }
+    data.smoke_strokes = if is_ap {
+        build_smoke_strokes(&rep.frames, Some(&data.cursor_frames))
+    } else {
+        build_smoke_strokes(&rep.frames, None)
+    };
     data.breaks = breaks;
+    recompute_key_events(&mut data);
     data.timing_points = map.timing_points;
     data.kiai_points = map
         .difficulty_points
@@ -974,12 +997,13 @@ pub fn load_autoplay_content(osu_text: &str, mods_bits: u32, hidden: bool, with_
     engine.run(&frames);
 
     let mut data = build(mods.clone(), classic, map.combo_colours, map.custom_colours.clone(), MapMeta::from_metadata(&map.metadata), &engine)?;
-    let (key_transitions, key_events) = build_key_transitions(&frames);
+    let (key_transitions, _) = build_key_transitions(&frames);
     data.key_transitions = key_transitions;
-    data.key_events = key_events;
     data.cursor_actions = build_cursor_actions(&frames);
     data.cursor_frames = build_cursor_frames(&frames);
+    data.smoke_strokes = build_smoke_strokes(&frames, None);
     data.breaks = breaks;
+    recompute_key_events(&mut data);
     data.timing_points = map.timing_points;
     data.kiai_points = map
         .difficulty_points
@@ -1393,8 +1417,8 @@ pub fn build(
 
     // Key overlay timeline fallback from visual snapshots when `build` is
     // invoked directly; `load_with_pp` / `load_autoplay_content` overwrite
-    // both from raw replay frames via `build_key_transitions`.
-    let (key_transitions, key_events) = build_key_transitions_from_snapshots(&engine.snapshots);
+    // from raw replay frames via `build_key_transitions`.
+    let (key_transitions, _snapshot_key_events) = build_key_transitions_from_snapshots(&engine.snapshots);
 
     let hd_first_object = objects
         .iter()
@@ -1464,7 +1488,7 @@ pub fn build(
         }
     }
 
-    Ok(GameData {
+    let mut data = GameData {
         score_events,
         ur_events,
         hit_windows,
@@ -1482,7 +1506,7 @@ pub fn build(
         health,
         spinner_ticks,
         spinner_max_ticks,
-        key_events,
+        key_events: Vec::new(),
         key_transitions,
         cursor_actions: build_cursor_actions_from_snapshots(&engine.snapshots),
         cursor_frames: engine
@@ -1490,6 +1514,7 @@ pub fn build(
             .iter()
             .map(|s| (s.time, s.cursor.x, s.cursor.y))
             .collect(),
+        smoke_strokes: Vec::new(),
         player: String::new(),
         played_at_ticks: None,
         final_score: engine.score.total_score(),
@@ -1548,7 +1573,9 @@ pub fn build(
         kiai_points: Vec::new(),
         kiai_ranges: engine.kiai_ranges().to_vec(),
         preview_time: None,
-    })
+    };
+    recompute_key_events(&mut data);
+    Ok(data)
 }
 
 /// Build the exact per-key press/release timeline (`[Left/Z, Right/X, Smoke/C]`)
@@ -1589,6 +1616,197 @@ pub fn build_key_transitions(
         }
     }
     (transitions, key_events)
+}
+
+fn sample_cursor_from_override(frames: &[(f64, f32, f32)], t: f64) -> Option<(f32, f32)> {
+    let first = *frames.first()?;
+    if t <= first.0 {
+        return Some((first.1, first.2));
+    }
+    let last = *frames.last()?;
+    if t >= last.0 {
+        return Some((last.1, last.2));
+    }
+    let hi = frames.partition_point(|&(ft, _, _)| ft <= t);
+    if hi == 0 {
+        return Some((first.1, first.2));
+    }
+    if hi >= frames.len() {
+        return Some((last.1, last.2));
+    }
+    let a = frames[hi - 1];
+    let b = frames[hi];
+    let span = b.0 - a.0;
+    if span <= 0.0 || t <= a.0 {
+        return Some((a.1, a.2));
+    }
+    let f = ((t - a.0) / span).clamp(0.0, 1.0) as f32;
+    Some((a.1 + (b.1 - a.1) * f, a.2 + (b.2 - a.2) * f))
+}
+
+/// Extract continuous `OsuAction.Smoke` holds (`press -> release`) from raw
+/// replay frames in playfield coordinates (`512x384`).
+///
+/// When `cursor_override` is `Some` (Autopilot replays where the cursor path is
+/// synthesized while Smoke still comes from raw replay frames), positions are
+/// sampled from `cursor_override` and intermediate override samples while Smoke
+/// is held are included so the smoke trail follows the cursor trajectory.
+pub fn build_smoke_strokes(
+    frames: &[replay::ReplayFrame],
+    cursor_override: Option<&[(f64, f32, f32)]>,
+) -> Vec<SmokeStroke> {
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    order.sort_by(|&a, &b| frames[a].time.total_cmp(&frames[b].time));
+
+    let mut out: Vec<SmokeStroke> = Vec::new();
+    let mut active: Option<SmokeStroke> = None;
+    let mut prev_smoke = false;
+    let mut prev_time = f64::NEG_INFINITY;
+    let mut override_idx = 0usize;
+
+    let advance_override_past = |idx: &mut usize, min_t: f64| {
+        if let Some(cf) = cursor_override {
+            while *idx < cf.len() && cf[*idx].0 <= min_t {
+                *idx += 1;
+            }
+        }
+    };
+
+    for idx in order {
+        let f = &frames[idx];
+        let pos = cursor_override
+            .and_then(|cf| sample_cursor_from_override(cf, f.time))
+            .unwrap_or(f.position);
+
+        if !prev_smoke && f.smoke {
+            advance_override_past(&mut override_idx, f.time);
+            active = Some(SmokeStroke {
+                start_time: f.time,
+                end_time: None,
+                samples: vec![(f.time, pos.0, pos.1)],
+            });
+        } else if prev_smoke && f.smoke {
+            if let Some(s) = active.as_mut() {
+                if let Some(cf) = cursor_override {
+                    advance_override_past(&mut override_idx, prev_time);
+                    while override_idx < cf.len() && cf[override_idx].0 < f.time {
+                        s.samples.push(cf[override_idx]);
+                        override_idx += 1;
+                    }
+                }
+                s.samples.push((f.time, pos.0, pos.1));
+            }
+        } else if prev_smoke && !f.smoke {
+            if let Some(mut s) = active.take() {
+                if let Some(cf) = cursor_override {
+                    advance_override_past(&mut override_idx, prev_time);
+                    while override_idx < cf.len() && cf[override_idx].0 < f.time {
+                        s.samples.push(cf[override_idx]);
+                        override_idx += 1;
+                    }
+                }
+                s.samples.push((f.time, pos.0, pos.1));
+                s.end_time = Some(f.time);
+                out.push(s);
+            }
+        }
+        prev_smoke = f.smoke;
+        prev_time = f.time;
+    }
+
+    if let Some(mut s) = active {
+        if let Some(cf) = cursor_override {
+            advance_override_past(&mut override_idx, prev_time);
+            while override_idx < cf.len() {
+                s.samples.push(cf[override_idx]);
+                override_idx += 1;
+            }
+        }
+        out.push(s);
+    }
+
+    out
+}
+
+/// osu!lazer `InputCountController.IsCounting` (`Player.cs:547` +
+/// `BreakTracker.cs` + `PeriodTracker.cs:54` + `DrawableOsuRuleset.cs:87`).
+///
+/// Key presses before gameplay starts, during effective breaks
+/// (`duration >= 650ms`, `[start, end - 325.0]`), or after map completion
+/// (`t > completed_at`) still animate the key counter and cursor ripples, but do
+/// NOT increment `ActivationCount`.
+pub fn is_key_counting_at(
+    breaks: &[(f64, f64)],
+    gameplay_start: f64,
+    completed_at: Option<f64>,
+    t: f64,
+) -> bool {
+    const MIN_BREAK: f64 = 650.0;
+    const BREAK_FADE: f64 = 325.0;
+    if t < gameplay_start {
+        return false;
+    }
+    if completed_at.is_some_and(|c| t > c) {
+        return false;
+    }
+    for &(start, end) in breaks {
+        if end - start >= MIN_BREAK && t >= start && t <= end - BREAK_FADE {
+            return false;
+        }
+    }
+    true
+}
+
+/// Build cumulative `key_events` from `key_transitions` respecting osu!lazer's
+/// `InputCountController.IsCounting` (`Player.cs:547`).
+pub fn build_key_events_with_breaks(
+    transitions: &[Vec<KeyTransition>; 3],
+    breaks: &[(f64, f64)],
+    gameplay_start: f64,
+    completed_at: Option<f64>,
+) -> Vec<KeyCountEvent> {
+    let mut presses: Vec<(f64, usize)> = Vec::new();
+    for (k, tr) in transitions.iter().enumerate() {
+        for ev in tr {
+            if ev.pressed && is_key_counting_at(breaks, gameplay_start, completed_at, ev.time) {
+                presses.push((ev.time, k));
+            }
+        }
+    }
+    presses.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut key_events: Vec<KeyCountEvent> = Vec::with_capacity(presses.len());
+    let mut counts = [0u32; 3];
+    for (time, k) in presses {
+        counts[k] += 1;
+        if let Some(last) = key_events.last_mut()
+            && last.time == time
+        {
+            last.counts = counts;
+        } else {
+            key_events.push(KeyCountEvent { time, counts });
+        }
+    }
+    key_events
+}
+
+fn recompute_key_events(data: &mut GameData) {
+    let gameplay_start = data
+        .objects
+        .first()
+        .map(|o| o.start_time - o.preempt.max(2000.0))
+        .unwrap_or(0.0);
+    let completed_at = (!data.objects.is_empty()
+        && data.objects.iter().all(|o| o.body_judged.is_some()))
+    .then(|| {
+        data.objects
+            .iter()
+            .filter_map(|o| o.body_judged.map(|(bt, _)| bt))
+            .reduce(f64::max)
+    })
+    .flatten();
+    data.key_events =
+        build_key_events_with_breaks(&data.key_transitions, &data.breaks, gameplay_start, completed_at);
 }
 
 /// Snapshot-derived fallback for [`build`] when raw replay frames are absent.
@@ -1820,13 +2038,15 @@ pub fn key_state_at(game: &GameData, t: f64) -> [bool; 3] {
     })
 }
 
-/// Cumulative key-tap counts at time `t` (lazer `ActivationCount`), from the
-/// exact replay-frame transition timeline.
+/// Cumulative key-tap counts at time `t` (lazer `ActivationCount`), from
+/// `key_events` (respecting `InputCountController.IsCounting`).
 pub fn key_counts_at(game: &GameData, t: f64) -> [u32; 3] {
-    std::array::from_fn(|k| {
-        let n = game.key_transitions[k].partition_point(|e| e.time <= t);
-        ((n + 1) / 2) as u32
-    })
+    let n = game.key_events.partition_point(|e| e.time <= t);
+    if n == 0 {
+        [0; 3]
+    } else {
+        game.key_events[n - 1].counts
+    }
 }
 
 /// Health at time `t` (judge `HealthProcessor` reconstruction: latest
@@ -2410,5 +2630,235 @@ SliderTickRate:1
         // Zero/negative track length -> 0.0.
         assert_eq!(game.preview_start_ms(0.0), 0.0);
         assert_eq!(game.preview_start_ms(-50.0), 0.0);
+    }
+
+    fn lzma1_encode_literals(input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        // LZMA1 header: lc=3, lp=0, pb=2 -> 0x5d; dict_size = 64KB; unpacked len = u64 LE.
+        out.push(0x5d);
+        out.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        out.extend_from_slice(&(input.len() as u64).to_le_bytes());
+
+        let mut low: u64 = 0;
+        let mut range: u32 = 0xFFFF_FFFF;
+        let mut cache: u8 = 0;
+        let mut cache_size: u64 = 1;
+
+        let shift_low = |out: &mut Vec<u8>, low: &mut u64, cache: &mut u8, cache_size: &mut u64| {
+            if (*low as u32) < 0xFF00_0000 || (*low >> 32) != 0 {
+                let mut temp = *cache;
+                loop {
+                    out.push(temp.wrapping_add((*low >> 32) as u8));
+                    temp = 0xFF;
+                    *cache_size -= 1;
+                    if *cache_size == 0 {
+                        break;
+                    }
+                }
+                *cache = ((*low >> 24) & 0xFF) as u8;
+                *cache_size = 1;
+            } else {
+                *cache_size += 1;
+            }
+            *low = ((*low as u32) << 8) as u64;
+        };
+
+        let mut encode_bit = |prob: &mut u16, bit: u8| {
+            let bound = (range >> 11) * (*prob as u32);
+            if bit == 0 {
+                range = bound;
+                *prob += (2048 - *prob) >> 5;
+            } else {
+                low += bound as u64;
+                range -= bound;
+                *prob -= *prob >> 5;
+            }
+            while range < (1 << 24) {
+                range <<= 8;
+                shift_low(&mut out, &mut low, &mut cache, &mut cache_size);
+            }
+        };
+
+        // state stays 0 for literal-only stream; pos_state = pos & 3.
+        let mut is_match = [1024u16; 4];
+        let mut lit_probs = vec![[1024u16; 256]; 8];
+        let mut prev_byte = 0u8;
+        for (pos, &b) in input.iter().enumerate() {
+            encode_bit(&mut is_match[pos & 3], 0);
+            let ctx = (prev_byte >> 5) as usize;
+            let mut symbol = 1usize;
+            for bit_idx in (0..8).rev() {
+                let bit = (b >> bit_idx) & 1;
+                encode_bit(&mut lit_probs[ctx][symbol], bit);
+                symbol = (symbol << 1) | (bit as usize);
+            }
+            prev_byte = b;
+        }
+        for _ in 0..5 {
+            shift_low(&mut out, &mut low, &mut cache, &mut cache_size);
+        }
+        out
+    }
+
+    fn build_synthetic_osr(mods: u32, frames_blob: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            b.push(0x0b);
+            let mut len = s.len();
+            loop {
+                let mut byte = (len & 0x7f) as u8;
+                len >>= 7;
+                if len != 0 {
+                    byte |= 0x80;
+                }
+                b.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            b.extend_from_slice(s.as_bytes());
+        };
+        buf.push(0u8); // osu!standard
+        buf.extend_from_slice(&20240101i32.to_le_bytes());
+        write_str(&mut buf, "deadbeef");
+        write_str(&mut buf, "SmokeTester");
+        write_str(&mut buf, "cafebabe");
+        for _ in 0..6 {
+            buf.extend_from_slice(&0u16.to_le_bytes()); // counts + misses
+        }
+        buf.extend_from_slice(&0i32.to_le_bytes()); // total_score
+        buf.extend_from_slice(&0u16.to_le_bytes()); // max_combo
+        buf.push(0u8); // perfect
+        buf.extend_from_slice(&mods.to_le_bytes());
+        buf.push(0x00); // empty hp_graph string
+        buf.extend_from_slice(&0u64.to_le_bytes()); // timestamp
+        let compressed = lzma1_encode_literals(frames_blob.as_bytes());
+        buf.extend_from_slice(&(compressed.len() as i32).to_le_bytes());
+        buf.extend_from_slice(&compressed);
+        buf.extend_from_slice(&0u64.to_le_bytes()); // online_id
+        buf
+    }
+
+    #[test]
+    fn osr_smoke_parsing_and_rx_smoke_preservation() {
+        // Frames:
+        // -4000ms (pre-lead-in smoke tap at 100,100), then released -3990ms (10ms tap < 16ms)
+        // +5000ms -> t=1010: smoke press at (200, 150) [bit 16]
+        // +10ms   -> t=1020: left + smoke held at (240, 150) [bit 17]
+        // +5ms    -> t=1025: right + smoke held at (260, 150) [bit 18]
+        // +5ms    -> t=1030: release all at (260, 150) [0]
+        let blob = "-4000|100|100|16,10|100|100|0,5000|200|150|16,10|240|150|17,5|260|150|18,5|260|150|0,";
+        let osr_nm = build_synthetic_osr(0, blob);
+        let rep = osu_parse::replay::decode(&osr_nm, 14).expect("decode synthetic osr");
+        assert_eq!(rep.frames.len(), 6);
+        assert!(rep.frames[0].smoke && !rep.frames[0].left && !rep.frames[0].right);
+        assert!(!rep.frames[1].smoke);
+        assert!(rep.frames[2].smoke);
+        assert!(rep.frames[3].left && rep.frames[3].smoke && !rep.frames[3].right);
+        assert!(!rep.frames[4].left && rep.frames[4].right && rep.frames[4].smoke);
+        assert!(!rep.frames[5].left && !rep.frames[5].right && !rep.frames[5].smoke);
+
+        // Relax mod (bit 7 = 128): Smoke must come from raw replay frames,
+        // preserving pre-lead-in and sub-16ms Smoke taps + SmokeStroke timeline.
+        let dir = std::env::temp_dir().join(format!("orr_rx_smoke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map_path = dir.join("map.osu");
+        let osr_path = dir.join("rep.osr");
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,2000,1,0,0:0:0:0:
+";
+        std::fs::write(&map_path, map).unwrap();
+        std::fs::write(&osr_path, build_synthetic_osr(128, blob)).unwrap();
+
+        let game = load_with_pp(
+            map_path.to_str().unwrap(),
+            osr_path.to_str().unwrap(),
+            false,
+        )
+        .expect("load_with_pp RX");
+        // key_transitions[2] keeps BOTH raw smoke strokes (-4000..-3990 and 1010..1030).
+        assert_eq!(game.key_transitions[2].len(), 4);
+        assert_eq!(game.key_transitions[2][0].time, -4000.0);
+        assert!(game.key_transitions[2][0].pressed);
+        assert_eq!(game.key_transitions[2][1].time, -3990.0);
+        assert!(!game.key_transitions[2][1].pressed);
+        // -4000ms is before gameplay_start (2000 - 2000 = 0), so count stays 0 until t=1010!
+        assert_eq!(key_counts_at(&game, -3995.0)[2], 0);
+        assert_eq!(key_counts_at(&game, 1009.0)[2], 0);
+        assert_eq!(key_counts_at(&game, 1010.0)[2], 1);
+        assert_eq!(game.smoke_strokes.len(), 2);
+        assert_eq!(game.smoke_strokes[1].start_time, 1010.0);
+        assert_eq!(game.smoke_strokes[1].end_time, Some(1030.0));
+        assert_eq!(game.smoke_strokes[1].samples.len(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_counter_respects_is_counting_windows() {
+        let breaks = [(5000.0, 8000.0), (12000.0, 12500.0)]; // 3000ms effective break, 500ms non-effect break
+        let gameplay_start = 1000.0;
+        let completed_at = Some(20000.0);
+
+        // Before gameplay_start: not counting.
+        assert!(!is_key_counting_at(&breaks, gameplay_start, completed_at, 999.0));
+        assert!(is_key_counting_at(&breaks, gameplay_start, completed_at, 1000.0));
+        // Effective break [5000, 8000 - 325 = 7675]: not counting inside, resumes at 7676.
+        assert!(is_key_counting_at(&breaks, gameplay_start, completed_at, 4999.0));
+        assert!(!is_key_counting_at(&breaks, gameplay_start, completed_at, 5000.0));
+        assert!(!is_key_counting_at(&breaks, gameplay_start, completed_at, 7675.0));
+        assert!(is_key_counting_at(&breaks, gameplay_start, completed_at, 7676.0));
+        // Short break (< 650ms): still counting.
+        assert!(is_key_counting_at(&breaks, gameplay_start, completed_at, 12200.0));
+        // Completion boundary: inclusive at completed_at, false afterwards.
+        assert!(is_key_counting_at(&breaks, gameplay_start, completed_at, 20000.0));
+        assert!(!is_key_counting_at(&breaks, gameplay_start, completed_at, 20001.0));
+
+        let kt = |t: f64, pressed: bool| KeyTransition {
+            time: t,
+            pressed,
+            position: [256.0, 192.0],
+        };
+        let transitions = [
+            vec![kt(500.0, true), kt(550.0, false), kt(1500.0, true), kt(1600.0, false)],
+            vec![kt(6000.0, true), kt(6100.0, false), kt(12200.0, true), kt(12300.0, false)],
+            vec![
+                kt(1500.0, true),
+                kt(1550.0, false),
+                kt(7000.0, true),
+                kt(7100.0, false),
+                kt(20000.0, true),
+                kt(20010.0, false),
+                kt(21000.0, true),
+                kt(21010.0, false),
+            ],
+        ];
+        let events = build_key_events_with_breaks(&transitions, &breaks, gameplay_start, completed_at);
+        // Simultaneous press at 1500ms (Left + Smoke) coalesces into one KeyCountEvent!
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].time, 1500.0);
+        assert_eq!(events[0].counts, [1, 0, 1]);
+        assert_eq!(events[1].time, 12200.0);
+        assert_eq!(events[1].counts, [1, 1, 1]);
+        assert_eq!(events[2].time, 20000.0);
+        assert_eq!(events[2].counts, [1, 1, 2]);
     }
 }

@@ -734,6 +734,228 @@ struct TrailPart {
     rotation: f32,
 }
 
+// ---------------------------------------------------------------------------
+// Smoke (`OsuPlayfield.SmokeContainer` + `SmokeSegment`).
+// ---------------------------------------------------------------------------
+
+const SMOKE_INITIAL_FADE_OUT_DURATION: f64 = 4000.0;
+const SMOKE_RE_FADE_IN_SPEED: f64 = 3.0;
+const SMOKE_RE_FADE_IN_DURATION: f64 = 50.0;
+const SMOKE_FINAL_FADE_OUT_SPEED: f64 = 2.0;
+const SMOKE_FINAL_FADE_OUT_DURATION: f64 = 8000.0;
+const SMOKE_INITIAL_ALPHA: f32 = 0.6;
+const SMOKE_RE_FADE_IN_ALPHA: f32 = 1.0;
+
+const SMOKE_SCALE_DURATION: f64 = 1200.0;
+const SMOKE_INITIAL_SCALE: f32 = 0.65;
+const SMOKE_FINAL_SCALE: f32 = 1.0;
+
+const SMOKE_ROTATION_DURATION: f64 = 500.0;
+const SMOKE_MAX_ROTATION: f32 = 0.25;
+
+const SMOKE_SIZE_FACTOR: f32 = 0.165;
+/// `assets/cursor/cursor-smoke.png` is 64x64 loaded through `TextureStore` with `ScaleAdjust = 2`.
+const DEFAULT_SMOKE_DISPLAY_SIZE: f32 = 32.0;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SmokePoint {
+    pub pos: [f32; 2],
+    pub time: f64,
+    pub angle: f32,
+    pub rotation_delta: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BuiltSmokeSegment {
+    pub start_time: f64,
+    pub end_time: f64,
+    pub lifetime_end: f64,
+    pub points: Vec<SmokePoint>,
+}
+
+struct SmokeCache {
+    source_ptr: usize,
+    source_len: usize,
+    region: crate::draw::Region,
+    width: f32,
+    height: f32,
+    segments: Vec<BuiltSmokeSegment>,
+}
+
+fn smoke_hash_f32(seg_idx: usize, point_idx: usize, salt: u64) -> f32 {
+    let mut x = (seg_idx as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((point_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_add(salt);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    ((x >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
+}
+
+/// Exact `SmokeSegment.FinishDrawing` `LifetimeEnd` formula (`SmokeSegment.cs:134-135`).
+pub(crate) fn smoke_lifetime_end(start_time: f64, end_time: f64) -> f64 {
+    if !end_time.is_finite() {
+        return f64::INFINITY;
+    }
+    let trunc = SMOKE_INITIAL_FADE_OUT_DURATION.min((end_time - start_time).max(0.0));
+    end_time
+        + SMOKE_FINAL_FADE_OUT_DURATION
+        + trunc / SMOKE_RE_FADE_IN_SPEED
+        + trunc / SMOKE_FINAL_FADE_OUT_SPEED
+}
+
+/// Exact `SmokeSegment.SmokeDrawNode.PointColour` alpha (`SmokeSegment.cs:223-228, 276-312`).
+/// Causal: before release (`t < seg_end`), `FinishDrawing` has not run yet so
+/// `SmokeEndTime` in lazer is `double.MaxValue`.
+pub(crate) fn smoke_point_alpha(seg_start: f64, seg_end: f64, point_time: f64, t: f64) -> f32 {
+    let effective_end = if seg_end.is_finite() && t >= seg_end {
+        seg_end
+    } else {
+        f64::INFINITY
+    };
+    let (first_after, initial_fade_out_time, re_fade_in_time, final_fade_out_time) =
+        if effective_end.is_finite() {
+            let trunc = SMOKE_INITIAL_FADE_OUT_DURATION.min((effective_end - seg_start).max(0.0));
+            let first_after = effective_end - trunc;
+            (
+                first_after,
+                t.min(effective_end),
+                t - trunc - first_after * (1.0 - 1.0 / SMOKE_RE_FADE_IN_SPEED),
+                t - trunc - first_after * (1.0 - 1.0 / SMOKE_FINAL_FADE_OUT_SPEED),
+            )
+        } else {
+            (f64::INFINITY, t, f64::NEG_INFINITY, f64::NEG_INFINITY)
+        };
+
+    let time_final = final_fade_out_time - point_time / SMOKE_FINAL_FADE_OUT_SPEED;
+    if time_final > 0.0 && point_time >= first_after {
+        let f = (time_final / SMOKE_FINAL_FADE_OUT_DURATION).clamp(0.0, 1.0) as f32;
+        return (1.0 - f.powi(5)) * SMOKE_RE_FADE_IN_ALPHA;
+    }
+
+    let mut alpha = 1.0_f32;
+    let time_init = initial_fade_out_time - point_time;
+    if time_init > 0.0 {
+        let f = (time_init / SMOKE_INITIAL_FADE_OUT_DURATION).clamp(0.0, 1.0) as f32;
+        alpha = (1.0 - f) * SMOKE_INITIAL_ALPHA;
+    }
+
+    if point_time > first_after {
+        let time_re = re_fade_in_time - point_time / SMOKE_RE_FADE_IN_SPEED;
+        if time_re > 0.0 {
+            let f = (time_re / SMOKE_RE_FADE_IN_DURATION).clamp(0.0, 1.0) as f32;
+            let f = 1.0 - (1.0 - f).powi(5);
+            alpha = f * (SMOKE_RE_FADE_IN_ALPHA - alpha) + alpha;
+        }
+    }
+
+    alpha
+}
+
+/// Exact `SmokeSegment.SmokeDrawNode.PointScale` (`SmokeSegment.cs:314-320`).
+pub(crate) fn smoke_point_scale(point_time: f64, t: f64) -> f32 {
+    let f = ((t - point_time) / SMOKE_SCALE_DURATION).clamp(0.0, 1.0) as f32;
+    let f = 1.0 - (1.0 - f).powi(5);
+    f * (SMOKE_FINAL_SCALE - SMOKE_INITIAL_SCALE) + SMOKE_INITIAL_SCALE
+}
+
+/// Exact `SmokeSegment.SmokeDrawNode.PointDirection` angle (`SmokeSegment.cs:322-332`).
+pub(crate) fn smoke_point_angle(base_angle: f32, rotation_delta: f32, point_time: f64, t: f64) -> f32 {
+    let f = ((t - point_time) / SMOKE_ROTATION_DURATION).clamp(0.0, 1.0) as f32;
+    let f = 1.0 - (1.0 - f).powi(5);
+    f * rotation_delta + base_angle
+}
+
+/// Subdivide `SmokeStroke` trajectories into skin-spaced `SmokeSegment`s
+/// (`SmokeSegment.cs:82-136`).
+pub(crate) fn build_smoke_segments(
+    strokes: &[crate::game::SmokeStroke],
+    width: f32,
+) -> Vec<BuiltSmokeSegment> {
+    let point_interval = (width * 7.0 / 8.0).max(1e-3);
+    let mut out = Vec::with_capacity(strokes.len());
+
+    for (seg_idx, stroke) in strokes.iter().enumerate() {
+        let end_time = stroke.end_time.unwrap_or(f64::INFINITY);
+        let lifetime_end = smoke_lifetime_end(stroke.start_time, end_time);
+        let mut points: Vec<SmokePoint> = Vec::new();
+        let mut total_distance = point_interval;
+        let mut last_pos: Option<[f32; 2]> = None;
+        let mut last_time = stroke.start_time;
+
+        for &(time, x, y) in &stroke.samples {
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
+            let prev = last_pos.unwrap_or([x, y]);
+            let dx = x - prev[0];
+            let dy = y - prev[1];
+            let delta = (dx * dx + dy * dy).sqrt();
+            total_distance += delta;
+            let count = (total_distance / point_interval).floor() as usize;
+
+            if count > 0 {
+                if delta > 1e-6 {
+                    let nx = dx / delta;
+                    let ny = dy / delta;
+                    let start_offset = point_interval - (total_distance - delta);
+                    total_distance %= point_interval;
+
+                    for i in 0..count {
+                        let d = start_offset + i as f32 * point_interval;
+                        let px = prev[0] + nx * d;
+                        let py = prev[1] + ny * d;
+                        let frac = (d / delta).clamp(0.0, 1.0) as f64;
+                        let raw_t = last_time + frac * (time - last_time);
+                        let pt_time = points
+                            .last()
+                            .map(|p| raw_t.max(p.time))
+                            .unwrap_or(raw_t);
+                        let pt_idx = points.len();
+                        let angle =
+                            smoke_hash_f32(seg_idx, pt_idx, 0x517C_C1B7_2722_0A95) * std::f32::consts::TAU;
+                        let rotation_delta = SMOKE_MAX_ROTATION
+                            * (smoke_hash_f32(seg_idx, pt_idx, 0x9E37_79B9_7F4A_7C15) * 2.0 - 1.0);
+                        points.push(SmokePoint {
+                            pos: [px, py],
+                            time: pt_time,
+                            angle,
+                            rotation_delta,
+                        });
+                    }
+                } else {
+                    total_distance %= point_interval;
+                    if points.last().is_none_or(|p| p.time <= time) {
+                        let pt_idx = points.len();
+                        let angle =
+                            smoke_hash_f32(seg_idx, pt_idx, 0x517C_C1B7_2722_0A95) * std::f32::consts::TAU;
+                        let rotation_delta = SMOKE_MAX_ROTATION
+                            * (smoke_hash_f32(seg_idx, pt_idx, 0x9E37_79B9_7F4A_7C15) * 2.0 - 1.0);
+                        points.push(SmokePoint {
+                            pos: [x, y],
+                            time,
+                            angle,
+                            rotation_delta,
+                        });
+                    }
+                }
+            }
+            last_pos = Some([x, y]);
+            last_time = time;
+        }
+
+        out.push(BuiltSmokeSegment {
+            start_time: stroke.start_time,
+            end_time,
+            lifetime_end,
+            points,
+        });
+    }
+
+    out
+}
+
 /// Exact `OsuCursorContainer` + `OsuCursor` + `SkinnableCursor`/`LegacyCursor`
 /// scale at beatmap time `t`.
 ///
@@ -1199,6 +1421,7 @@ struct LegacyCache {
     overlay_above_number: bool,
     cursor_rotate: bool,
     cursor_trail_rotate: bool,
+    cursor_smoke: Option<SkinTexture>,
     hitcircle_digits: Option<LegacyDigits>,
     score_digits: Option<LegacyDigits>,
 }
@@ -1317,6 +1540,7 @@ impl LegacyCache {
             cursor_centre: generic_bool("CursorCentre", true),
             cursortrail: ltex("cursortrail"),
             cursor_ripple: ltex("cursor-ripple"),
+            cursor_smoke: ltex("cursor-smoke"),
             disjoint_trail,
             followpoint: lanim("followpoint", true, true, "-"),
             judgement,
@@ -1535,6 +1759,8 @@ pub struct SceneState {
     /// Resolved legacy skin sprites (lazily built on the first frame a
     /// legacy skin is active).
     legacy: Option<LegacyCache>,
+    /// Pre-subdivided Smoke segments for the active `(GameData, cursor-smoke)` texture.
+    smoke_cache: Option<SmokeCache>,
     last_t: f64,
 }
 
@@ -1593,6 +1819,7 @@ impl SceneState {
             results_fadein_frames: 0,
             results_frame: 0,
             legacy: None,
+            smoke_cache: None,
             last_t: f64::NEG_INFINITY,
         }
     }
@@ -1604,6 +1831,7 @@ impl SceneState {
     /// against the new atlas. Judgement/animation state is untouched.
     pub fn invalidate_skin_cache(&mut self) {
         self.legacy = None;
+        self.smoke_cache = None;
         self.hud.invalidate_skin_cache();
     }
 
@@ -1793,6 +2021,9 @@ impl SceneState {
             }
             return;
         }
+
+        // 0.95 Smoke (`OsuPlayfield.cs:67` -> `SmokeContainer`, behind spinners/objects).
+        self.draw_smoke(game, assets, list, t);
 
         // 1. Spinners.
         for i in 0..game.objects.len() {
@@ -2136,6 +2367,89 @@ impl SceneState {
                     let col = Colour::WHITE.opacity(0.1 * fade);
                     list.ring(pos, radius, thickness, col, col, Blend::Additive);
                 }
+            }
+        }
+    }
+
+    fn draw_smoke(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, t: f64) {
+        if game.smoke_strokes.is_empty() {
+            return;
+        }
+
+        let (region, display_w, display_h) = match self.legacy.as_ref().and_then(|l| l.cursor_smoke) {
+            Some(tex) => (tex.region, tex.display_width(), tex.display_height()),
+            None => (
+                crate::draw::Region::CursorSmoke,
+                DEFAULT_SMOKE_DISPLAY_SIZE,
+                DEFAULT_SMOKE_DISPLAY_SIZE,
+            ),
+        };
+        let width = (display_w * SMOKE_SIZE_FACTOR).max(0.5);
+        let height = (display_h * SMOKE_SIZE_FACTOR).max(0.5);
+        let source_ptr = game.smoke_strokes.as_ptr() as usize;
+        let source_len = game.smoke_strokes.len();
+
+        let needs_rebuild = match self.smoke_cache.as_ref() {
+            Some(c) => {
+                c.source_ptr != source_ptr
+                    || c.source_len != source_len
+                    || c.region != region
+                    || (c.width - width).abs() > 1e-6
+                    || (c.height - height).abs() > 1e-6
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            self.smoke_cache = Some(SmokeCache {
+                source_ptr,
+                source_len,
+                region,
+                width,
+                height,
+                segments: build_smoke_segments(&game.smoke_strokes, width),
+            });
+        }
+
+        let Some(cache) = self.smoke_cache.as_ref() else {
+            return;
+        };
+        for seg in &cache.segments {
+            if t < seg.start_time || t >= seg.lifetime_end || seg.points.is_empty() {
+                continue;
+            }
+            let first_visible_point_time = if seg.end_time.is_finite() && t >= seg.end_time {
+                let trunc = SMOKE_INITIAL_FADE_OUT_DURATION
+                    .min((seg.end_time - seg.start_time).max(0.0));
+                seg.end_time - trunc
+            } else {
+                t - SMOKE_INITIAL_FADE_OUT_DURATION
+            };
+            let first_idx = seg.points.partition_point(|p| p.time < first_visible_point_time);
+            let end_idx = seg.points.partition_point(|p| p.time <= t);
+
+            for pt in &seg.points[first_idx..end_idx] {
+                let alpha = smoke_point_alpha(seg.start_time, seg.end_time, pt.time, t);
+                if alpha <= 0.001 {
+                    continue;
+                }
+                let scale = smoke_point_scale(pt.time, t);
+                if scale <= 0.0 {
+                    continue;
+                }
+                let angle = smoke_point_angle(pt.angle, pt.rotation_delta, pt.time, t);
+                let center = self.mapper.pf(pt.pos);
+                let w_px = 2.0 * cache.width * scale * self.mapper.pf;
+                let h_px = 2.0 * cache.height * scale * self.mapper.pf;
+                let rot_deg = (angle - std::f32::consts::FRAC_PI_2).to_degrees();
+                list.image(
+                    assets.atlas,
+                    cache.region,
+                    center,
+                    [w_px, h_px],
+                    rot_deg,
+                    Colour::WHITE.opacity(alpha),
+                    Blend::Additive,
+                );
             }
         }
     }
@@ -7372,6 +7686,166 @@ SliderTickRate:1
             "OverlayOnly must not emit Additive kiai flash"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn smoke_lifetime_and_animation_curves_match_lazer() {
+        // 1. LifetimeEnd formula (`SmokeSegment.FinishDrawing`).
+        assert_eq!(smoke_lifetime_end(1000.0, 1000.0), 9000.0); // 0ms hold -> end + 8000
+        let l_2s = smoke_lifetime_end(1000.0, 3000.0);
+        assert!((l_2s - (3000.0 + 8000.0 + 2000.0 / 3.0 + 1000.0)).abs() < 1e-6);
+        let l_6s = smoke_lifetime_end(1000.0, 7000.0); // trunc clamped to 4000
+        assert!((l_6s - (7000.0 + 8000.0 + 4000.0 / 3.0 + 2000.0)).abs() < 1e-6);
+        assert!(smoke_lifetime_end(1000.0, f64::INFINITY).is_infinite());
+
+        // 2. Causal PointColour while held (`t < seg_end`): FinishDrawing hasn't run yet!
+        //    Even when release happens at seg_end=1500, at t=1490 point_time=1050 must still
+        //    use initial fade-out (NOT premature re-fade-in or final fade-out).
+        let held_a = smoke_point_alpha(1000.0, 1500.0, 1050.0, 1490.0);
+        let expected_held_a = (1.0 - (440.0 / 4000.0)) as f32 * 0.6;
+        assert!(
+            (held_a - expected_held_a).abs() < 1e-5,
+            "held alpha {held_a} != {expected_held_a}"
+        );
+        // At exact birth time t == point_time, initial fade hasn't ticked (> 0), alpha == 1.0.
+        assert_eq!(smoke_point_alpha(1000.0, 3000.0, 1200.0, 1200.0), 1.0);
+        // After 4000ms held, a point reaches alpha 0 during initial fade-out.
+        assert_eq!(smoke_point_alpha(1000.0, 10000.0, 1000.0, 5000.0), 0.0);
+
+        // 3. Re-fade-in wave + final fade-out after release (short hold [1000, 3000], trunc=2000).
+        //    Point at t=2500 (x = 1500 after first_after=1000):
+        //    - Re-fade-in starts when dt = x/3 = 500 -> t = 3500; by t = 3550 (dt=550) it finishes (~1.0),
+        //      Wait: final fade-out starts when dt = x/2 = 750 -> t = 3750!
+        //    At t = 3525 (25ms into 50ms OutQuint re-fade-in, before final fade-out at 3750):
+        let re_a = smoke_point_alpha(1000.0, 3000.0, 2500.0, 3525.0);
+        let base_a = (1.0 - ((3000.0 - 2500.0) / 4000.0)) as f32 * 0.6;
+        let f_re = 1.0 - (1.0 - 0.5_f32).powi(5);
+        let exp_re = f_re * (1.0 - base_a) + base_a;
+        assert!((re_a - exp_re).abs() < 1e-5, "re-fade alpha {re_a} != {exp_re}");
+        // At t = 3750 + 4000 = 7750 (halfway through 8000ms InQuint final fade-out):
+        let fin_a = smoke_point_alpha(1000.0, 3000.0, 2500.0, 7750.0);
+        let exp_fin = 1.0 - 0.5_f32.powi(5);
+        assert!((fin_a - exp_fin).abs() < 1e-5, "final alpha {fin_a} != {exp_fin}");
+        // At t = 3750 + 8000 = 11750: faded to 0.
+        assert_eq!(smoke_point_alpha(1000.0, 3000.0, 2500.0, 11750.0), 0.0);
+
+        // 4. Scale (0.65 -> 1.0 over 1200ms OutQuint) & rotation (500ms OutQuint, |delta| <= 0.25).
+        assert!((smoke_point_scale(1000.0, 1000.0) - 0.65).abs() < 1e-6);
+        let s_mid = smoke_point_scale(1000.0, 1600.0);
+        let exp_s_mid = (1.0 - 0.5_f32.powi(5)) * 0.35 + 0.65;
+        assert!((s_mid - exp_s_mid).abs() < 1e-5);
+        assert!((smoke_point_scale(1000.0, 2200.0) - 1.0).abs() < 1e-6);
+        assert!((smoke_point_angle(1.0, 0.25, 1000.0, 1000.0) - 1.0).abs() < 1e-6);
+        assert!((smoke_point_angle(1.0, 0.25, 1000.0, 1500.0) - 1.25).abs() < 1e-6);
+
+        // 5. Point spacing (`point_interval = width * 7 / 8`): stationary press = 1 pt;
+        //    straight drag past 10 intervals at width=5.28 (interval=4.62) = 1 + 10 = 11 pts.
+        let width = DEFAULT_SMOKE_DISPLAY_SIZE * SMOKE_SIZE_FACTOR; // 32 * 0.165 = 5.28
+        let stroke = crate::game::SmokeStroke {
+            start_time: 1000.0,
+            end_time: Some(1500.0),
+            samples: vec![
+                (1000.0, 100.0, 100.0),
+                (1000.0, 100.0, 100.0),
+                (1500.0, 146.25, 100.0),
+            ],
+        };
+        let segs_a = build_smoke_segments(&[stroke.clone()], width);
+        let segs_b = build_smoke_segments(&[stroke], width);
+        assert_eq!(segs_a[0].points.len(), 11);
+        assert_eq!(segs_a[0].points[0].pos, [100.0, 100.0]);
+        assert!((segs_a[0].points[10].pos[0] - 146.2).abs() < 1e-3);
+        assert_eq!(segs_a[0].points[3].angle, segs_b[0].points[3].angle);
+    }
+
+    #[test]
+    fn smoke_renders_additive_behind_objects_and_lingers_after_release() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,2000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        // Smoke held 1000..=3000 -> LifetimeEnd = 3000 + 8000 + 2000/3 + 1000 = 12666.667ms.
+        game.smoke_strokes = vec![crate::game::SmokeStroke {
+            start_time: 1000.0,
+            end_time: Some(3000.0),
+            samples: vec![(1000.0, 200.0, 192.0), (3000.0, 300.0, 192.0)],
+        }];
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let rect = atlas.region_rect(crate::draw::Region::CursorSmoke);
+        let u0 = rect.x0 / atlas.width as f32;
+        let v0 = rect.y0 / atlas.height as f32;
+        let count_smoke_quads = |list: &DrawList| -> usize {
+            list.vertices
+                .chunks_exact(4)
+                .filter(|q| {
+                    (q[0].aux[0] - crate::draw::MODE_TEXTURED).abs() < 1e-4
+                        && (q[0].uv[0] - u0).abs() < 1e-5
+                        && (q[0].uv[1] - v0).abs() < 1e-5
+                })
+                .count()
+        };
+
+        let mut scene = SceneState::new(&game, 1280, 720);
+        scene.hud.visible = false;
+        let mk_snap = |t: f64| crate::game::FrameSnap {
+            time: t,
+            cursor: osu_parse::vec2::Vec2::new(256.0, 192.0),
+            left: false,
+            right: false,
+            smoke: false,
+            sliders: vec![],
+            spinners: vec![],
+        };
+
+        // Before press: 0 smoke quads.
+        let mut l_pre = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(900.0), &mut l_pre);
+        assert_eq!(count_smoke_quads(&l_pre), 0);
+
+        // During hold (t=2000, hit circle is also visible at start_time=2000):
+        // Smoke draws BEFORE hit objects (`OsuPlayfield.SmokeContainer` Z-order) and uses Additive blend!
+        let mut l_hold = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(2000.0), &mut l_hold);
+        assert!(count_smoke_quads(&l_hold) >= 10);
+        assert_eq!(l_hold.runs[0].0, Blend::Additive, "first gameplay run must be Additive Smoke behind objects");
+
+        // During linger window after release (t = 7000, 4s after release): still visible.
+        let mut l_linger = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(7000.0), &mut l_linger);
+        assert!(count_smoke_quads(&l_linger) >= 15);
+
+        // Past LifetimeEnd (t = 12700 > 12666.67): 0 smoke quads.
+        let mut l_done = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(12700.0), &mut l_done);
+        assert_eq!(count_smoke_quads(&l_done), 0);
     }
 }
 
