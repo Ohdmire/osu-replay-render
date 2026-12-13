@@ -11,8 +11,8 @@ osu-parse = "0.2.8"
 rosu-pp = { git = "https://github.com/Apeuriox/rosu-pp.git", branch = "pp-rework-202607" }
 # Beatmap storyboard layer (.osu Events + shared .osb) — same checkout as
 # the standalone renderer, library target only (no winit/zip on Android).
-osu-storyboard-render = { git = "https://github.com/Ohdmire/osu-storyboard-render.git", branch = "main", default-features = false }
-wgpu = "25"
+osu-storyboard-render = { git = "https://github.com/Ohdmire/osu-storyboard-render.git", branch = "upgrade-wgpu31", default-features = false }
+wgpu = "31.0.1"
 raw-window-handle = "0.6"
 pollster = "0.4"
 log = "0.4"

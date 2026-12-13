@@ -100,7 +100,10 @@ impl SurfaceRenderer {
     pub fn detach_surface(&mut self) {
         // Drain the last presented submit before releasing the swapchain.
         if let Some(index) = self.inflight.take() {
-            let _ = self.device.poll(wgpu::PollType::wait_for(index));
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            });
         }
         self.surface = None;
         self.surface_size = (0, 0);
@@ -119,7 +122,7 @@ impl SurfaceRenderer {
         self.detach_surface();
         let surface = unsafe {
             self.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: raw_display,
+                raw_display_handle: Some(raw_display),
                 raw_window_handle: raw_window,
             })
         }
@@ -159,13 +162,13 @@ impl SurfaceRenderer {
         // backends 尊重 WGPU_BACKEND 环境变量(default() 是 Backends::all(),
         // 会无视环境变量按内置顺序选 —— 宿主指定的 dx12 根本不生效,
         // 实际跑在 Vulkan + 第三方 hook 层上)。
-        let mut descriptor = wgpu::InstanceDescriptor::default();
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends =
             wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
-        let instance = wgpu::Instance::new(&descriptor);
+        let instance = wgpu::Instance::new(descriptor);
         let surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: raw_display,
+                raw_display_handle: Some(raw_display),
                 raw_window_handle: raw_window,
             })
         }
@@ -174,6 +177,7 @@ impl SurfaceRenderer {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .map_err(|e| format!("没有支持该窗口的 GPU 适配器({e})"))?;
 
@@ -197,7 +201,7 @@ impl SurfaceRenderer {
         // commonly the Srgb twin.
         let surface_format = if caps.formats.iter().any(|f| *f == wgpu::TextureFormat::Bgra8Unorm) {
             wgpu::TextureFormat::Bgra8Unorm
-        } else if let Some(f) = caps.formats.iter().find(|f| !f.is_srgb()) {
+        } else if let Some(f) = caps.formats.iter().find(|f| !f.has_srgb_suffix()) {
             *f
         } else {
             caps.formats.first().copied().unwrap_or(wgpu::TextureFormat::Bgra8Unorm)
@@ -250,8 +254,8 @@ impl SurfaceRenderer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blit layout"),
-            bind_group_layouts: &[&params_layout, &tex_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&params_layout), Some(&tex_layout)],
+            immediate_size: 0,
         });
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("blit pipeline"),
@@ -275,7 +279,7 @@ impl SurfaceRenderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -305,7 +309,7 @@ impl SurfaceRenderer {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let blit_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -339,7 +343,10 @@ impl SurfaceRenderer {
     /// atlas and the scene texture. Call before drawing the storyboard.
     pub fn begin_frame(&mut self) {
         if let Some(index) = self.inflight.take() {
-            let _ = self.device.poll(wgpu::PollType::wait_for(index));
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            });
         }
     }
 
@@ -365,6 +372,7 @@ impl SurfaceRenderer {
                 &wgpu::SurfaceConfiguration {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     format: self.surface_format,
+                    color_space: wgpu::SurfaceColorSpace::Auto,
                     width,
                     height,
                     present_mode: wgpu::PresentMode::Fifo,
@@ -389,16 +397,24 @@ impl SurfaceRenderer {
             return false;
         };
         let frame = match surface.get_current_texture() {
-            Ok(frame) => frame,
-            // 嵌入式宿主(OPP 的原生子窗口等)在 WebView 缩放/移动/跨屏
-            // 时会短暂使交换链失效:静默丢帧会让画面冻结而音频照播 ——
-            // 强制重配,下一 tick 恢复渲染。
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                drop(frame);
                 self.surface_size = (0, 0);
                 self.resize(w, h);
                 return false;
             }
-            Err(_) => return false,
+            // 嵌入式宿主(OPP 的原生子窗口等)在 WebView 缩放/移动/跨屏
+            // 时会短暂使交换链失效:静默丢帧会让画面冻结而音频照播 ——
+            // 强制重配,下一 tick 恢复渲染。
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface_size = (0, 0);
+                self.resize(w, h);
+                return false;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => return false,
         };
         let view = frame.texture.create_view(&Default::default());
         // Full-window preview at scene resolution: render the scene straight
@@ -415,6 +431,7 @@ impl SurfaceRenderer {
                 label: Some("blit pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: 1.0 }),
@@ -424,14 +441,15 @@ impl SurfaceRenderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&self.blit_pipeline);
             pass.set_bind_group(0, &self.params_bind, &[]);
             pass.set_bind_group(1, &self.blit_bind, &[]);
             pass.draw(0..6, 0..1);
         }
-        self.inflight = Some(self.queue.submit(Some(encoder.finish())));
-        frame.present();
+        self.inflight = self.queue.submit(Some(encoder.finish()));
+        self.queue.present(frame);
         true
     }
 }
