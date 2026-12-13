@@ -403,7 +403,7 @@ pub(crate) fn argon_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
         let lo = events.partition_point(|e| e.time <= tail_jt);
         events[lo..end].iter().any(|e| {
             e.time > tail_jt
-                && e.time < end_time
+                && e.time <= end_time
                 && matches!(e.kind, FollowEventKind::Press | FollowEventKind::Release)
         })
     };
@@ -562,7 +562,7 @@ pub(crate) fn legacy_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
         let lo = events.partition_point(|e| e.time <= tail_jt);
         events[lo..end]
             .iter()
-            .any(|e| e.time > tail_jt && e.time < end_time && e.kind == FollowEventKind::Press)
+            .any(|e| e.time > tail_jt && e.time <= end_time && e.kind == FollowEventKind::Press)
     };
 
     let floor = end.saturating_sub(MAX_BACK);
@@ -641,7 +641,9 @@ pub(crate) fn legacy_follow_circle_at(obj: &ObjView, t: f64) -> (f64, f64) {
         }
         match ev.kind {
             FollowEventKind::Press => {
-                let remaining = (obj.end_time - ev.time).max(0.0);
+                // `LegacyFollowCircle.OnSliderPress()` computes `remainingTime`
+                // against `Time.Current` (`raw_time`), not the clamped transform start.
+                let remaining = (obj.end_time - ev.raw_time).max(0.0);
                 scale_anim = Some((ev.time, ev.time + remaining.min(180.0), 1.0, 2.0, Easing::Out));
                 alpha_anim = Some((ev.time, ev.time + remaining.min(60.0), 0.0, 1.0, Easing::Linear));
             }
@@ -733,18 +735,19 @@ struct TrailPart {
 }
 
 /// Exact `OsuCursorContainer` + `OsuCursor` + `SkinnableCursor`/`LegacyCursor`
-/// scale at time `t`.
+/// scale at beatmap time `t`.
 ///
 /// Both `SkinnableCursor.Expand()` (`ScaleTo(1f).ScaleTo(1.2f, 400, OutElasticHalf)`)
-/// and `LegacyCursor.Expand()` (`ScaleTo(1f).ScaleTo(1.3f, 100, Out)`) snap to
-/// `1.0` at the exact replay press time before expanding, making every `Expand`
+/// and `LegacyCursor.Expand()` (`ScaleTo(1f).ScaleTo(1.3f, 100, Out)`) live under
+/// `FrameStabilityContainer` (beatmap clock, NOT real wall-clock) and snap to
+/// `1.0` at the exact press time before expanding, making every `Expand`
 /// event a memoryless renewal point: the scale at `t` depends on at most the
 /// last event `<= t` (and, if that event is a `Contract`, the immediately
 /// preceding `Expand`).
 pub(crate) fn cursor_expand_at(
     actions: &[crate::game::CursorActionEvent],
     t: f64,
-    rate: f64,
+    _rate: f64,
     has_legacy_cursor: bool,
     expand_enabled: bool,
 ) -> f64 {
@@ -755,11 +758,10 @@ pub(crate) fn cursor_expand_at(
     if idx == 0 {
         return 1.0;
     }
-    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
     let (pressed_scale, expand_dur, expand_ease, contract_dur, contract_ease) = if has_legacy_cursor {
-        (1.3, 100.0 * rate, Easing::Out, 100.0 * rate, Easing::Out)
+        (1.3, 100.0, Easing::Out, 100.0, Easing::Out)
     } else {
-        (1.2, 400.0 * rate, Easing::OutElasticHalf, 400.0 * rate, Easing::OutQuad)
+        (1.2, 400.0, Easing::OutElasticHalf, 400.0, Easing::OutQuad)
     };
     let last = actions[idx - 1];
     match last.kind {
@@ -787,22 +789,19 @@ pub(crate) fn cursor_expand_at(
     }
 }
 
-/// Intentional Legacy Kiai beat-synced flashing opacity (`LegacyKiaiFlashingDrawable`):
-/// triggers at each BPM beat whose effect point has `KiaiMode == true`, flashing
-/// additive white/tinted glow from 0.3 down to 0 over `max(80, beatLength - 80)`ms `OutSine`.
-pub(crate) fn kiai_flash_alpha(
+fn timing_beat_at(
     timing_points: &[osu_parse::beatmap::TimingPoint],
-    kiai_points: &[(f64, bool)],
     t: f64,
-) -> f32 {
-    if timing_points.is_empty() || kiai_points.is_empty() {
-        return 0.0;
+) -> Option<(usize, f64, f64, f64)> {
+    if timing_points.is_empty() {
+        return None;
     }
     let tp_idx = timing_points.partition_point(|p| p.time <= t);
-    let tp = if tp_idx == 0 { timing_points[0] } else { timing_points[tp_idx - 1] };
+    let active_idx = tp_idx.saturating_sub(1);
+    let tp = timing_points[active_idx];
     let mut beat_length = tp.beat_length;
     if !beat_length.is_finite() || beat_length <= 0.0 {
-        return 0.0;
+        return None;
     }
     // `BeatSyncedContainer.MinimumBeatLength` = 50ms: double until >= 50ms.
     while beat_length < 50.0 {
@@ -812,15 +811,61 @@ pub(crate) fn kiai_flash_alpha(
     if until_next <= 0.0 {
         until_next += beat_length;
     }
-    let since_last = beat_length - until_next;
-    let beat_time = t - since_last;
-    let kp_idx = kiai_points.partition_point(|&(kt, _)| kt <= beat_time);
-    let is_kiai = kp_idx > 0 && kiai_points[kp_idx - 1].1;
-    if !is_kiai {
+    let next_beat = t + until_next;
+    let last_beat = next_beat - beat_length;
+    Some((active_idx, beat_length, last_beat, next_beat))
+}
+
+fn is_kiai_at(kiai_points: &[(f64, bool)], bt: f64) -> bool {
+    let kp_idx = kiai_points.partition_point(|&(kt, _)| kt <= bt);
+    kp_idx > 0 && kiai_points[kp_idx - 1].1
+}
+
+/// Decaying `OutSine` tail of the active (or immediately preceding, across a
+/// non-Kiai timing-point transition) Kiai beat at time `t`.
+fn kiai_fade_tail(
+    timing_points: &[osu_parse::beatmap::TimingPoint],
+    kiai_points: &[(f64, bool)],
+    t: f64,
+    peak: f64,
+) -> f64 {
+    let Some((active_idx, beat_length, last_beat, _)) = timing_beat_at(timing_points, t) else {
+        return 0.0;
+    };
+    if is_kiai_at(kiai_points, last_beat) {
+        let dur = (beat_length - 80.0).max(80.0);
+        return value_at(t - last_beat, 0.0, dur, peak, 0.0, Easing::OutSine);
+    }
+    // If the active timing point has no Kiai beat here (e.g. Kiai just ended
+    // right before a new red timing point), preserve the previous beat's
+    // in-flight `FadeOut` instead of cutting abruptly to 0.
+    if active_idx > 0 {
+        let cur_start = timing_points[active_idx].time;
+        if let Some((_, prev_bl, prev_last, _)) =
+            timing_beat_at(&timing_points[..active_idx], cur_start - 1e-6)
+            && is_kiai_at(kiai_points, prev_last)
+        {
+            let dur = (prev_bl - 80.0).max(80.0);
+            if t >= prev_last && t - prev_last < dur {
+                return value_at(t - prev_last, 0.0, dur, peak, 0.0, Easing::OutSine);
+            }
+        }
+    }
+    0.0
+}
+
+/// Intentional Legacy Kiai beat-synced flashing opacity (`LegacyKiaiFlashingDrawable`):
+/// triggers at each BPM beat whose effect point has `KiaiMode == true`, flashing
+/// additive white/tinted glow from 0.3 down to 0 over `max(80, beatLength - 80)`ms `OutSine`.
+pub(crate) fn kiai_flash_alpha(
+    timing_points: &[osu_parse::beatmap::TimingPoint],
+    kiai_points: &[(f64, bool)],
+    t: f64,
+) -> f32 {
+    if kiai_points.is_empty() {
         return 0.0;
     }
-    let dur = (beat_length - 80.0).max(80.0);
-    value_at(since_last, 0.0, dur, 0.3, 0.0, Easing::OutSine) as f32
+    kiai_fade_tail(timing_points, kiai_points, t, 0.3) as f32
 }
 
 /// `LegacyMainCirclePiece`: Kiai glow colour lifts RGB by `max(25, 300 - r - g - b)`
@@ -840,49 +885,37 @@ fn legacy_kiai_tint(accent: Colour) -> Colour {
 
 /// Argon / Argon Pro Kiai beat-synced flashing opacity (`KiaiFlash`):
 /// `EarlyActivationMilliseconds = 80`, `flash_opacity = 0.25`.
-/// At each beat with `KiaiMode == true`, fades in `0 -> 0.25` over `80ms OutQuint`
-/// during `[beat - 80, beat]`, then fades out `0.25 -> 0` over
-/// `max(80, beatLength - 80)ms OutSine`.
+/// Lookups run at `t + 80` (`BeatSyncedContainer`) so new red timing points also
+/// ramp early over `[beat - 80, beat]`; high BPM (> 375 BPM, `beatLength < 160ms`)
+/// eases from the previous beat's remaining alpha instead of snapping down to `0`.
 pub(crate) fn argon_kiai_flash_alpha(
     timing_points: &[osu_parse::beatmap::TimingPoint],
     kiai_points: &[(f64, bool)],
     t: f64,
 ) -> f32 {
     const EARLY_ACTIVATION: f64 = 80.0;
-    const FADE_LENGTH: f64 = 80.0;
     const FLASH_OPACITY: f64 = 0.25;
 
     if timing_points.is_empty() || kiai_points.is_empty() {
         return 0.0;
     }
-    let tp_idx = timing_points.partition_point(|p| p.time <= t);
-    let tp = if tp_idx == 0 { timing_points[0] } else { timing_points[tp_idx - 1] };
-    let mut beat_length = tp.beat_length;
-    if !beat_length.is_finite() || beat_length <= 0.0 {
-        return 0.0;
+    if let Some((_, _, early_last_beat, _)) = timing_beat_at(timing_points, t + EARLY_ACTIVATION)
+        && early_last_beat > t
+        && early_last_beat - t <= EARLY_ACTIVATION
+        && is_kiai_at(kiai_points, early_last_beat)
+    {
+        let rise_start = early_last_beat - EARLY_ACTIVATION;
+        let start_a = kiai_fade_tail(timing_points, kiai_points, rise_start, FLASH_OPACITY);
+        return value_at(
+            t,
+            rise_start,
+            early_last_beat,
+            start_a,
+            FLASH_OPACITY,
+            Easing::OutQuint,
+        ) as f32;
     }
-    while beat_length < 50.0 {
-        beat_length *= 2.0;
-    }
-    let mut until_next = (tp.time - t) % beat_length;
-    if until_next <= 0.0 {
-        until_next += beat_length;
-    }
-    let next_beat = t + until_next;
-    let last_beat = next_beat - beat_length;
-    let is_kiai_at = |bt: f64| -> bool {
-        let kp_idx = kiai_points.partition_point(|&(kt, _)| kt <= bt);
-        kp_idx > 0 && kiai_points[kp_idx - 1].1
-    };
-
-    if until_next <= EARLY_ACTIVATION && is_kiai_at(next_beat) {
-        return value_at(t, next_beat - EARLY_ACTIVATION, next_beat, 0.0, FLASH_OPACITY, Easing::OutQuint) as f32;
-    }
-    if is_kiai_at(last_beat) {
-        let dur = (beat_length - FADE_LENGTH).max(FADE_LENGTH);
-        return value_at(t - last_beat, 0.0, dur, FLASH_OPACITY, 0.0, Easing::OutSine) as f32;
-    }
-    0.0
+    kiai_fade_tail(timing_points, kiai_points, t, FLASH_OPACITY) as f32
 }
 
 /// Break-time expansion predicate for `ModFlashlight`: mirrors `BreakTracker`
@@ -1773,9 +1806,7 @@ impl SceneState {
             draw_follow_points(self.legacy.as_ref(), game, &self.mapper, list, assets.atlas, t);
         }
 
-        // 3. Judgement explosions (under objects) - Argon Pro only (legacy
-        // skins have no per-hit particle rings; plain Argon is deliberately
-        // omitted per `OsuArgonSkinTransformer.cs`: `isPro` hides `Great`/`Perfect`).
+        // 3. Judgement explosions & below-object legacy judgements (`OsuPlayfield.judgementLayer`).
         if self.legacy.is_none() {
             for ev in &game.events {
                 if matches!(ev.result, osu_replay_judge::score::HitResult::Great | osu_replay_judge::score::HitResult::Perfect) {
@@ -1783,12 +1814,18 @@ impl SceneState {
                 }
                 draw_judgement_explosion(list, &self.mapper, ev, t);
             }
+        } else {
+            // `LegacyJudgementPieceNew`: particle explosion + main sprite sit BELOW hit objects;
+            // only `temporaryOldStyle` proxies above hit objects in Step 5.
+            for ev in &game.events {
+                draw_judgement_text(self.legacy.as_ref(), assets, list, &self.mapper, ev, t, JudgementPass::BelowObjects);
+            }
         }
 
         // 4. Hit objects, reverse start-time order (earlier on top).
         let kiai_alpha = if !self.kiai_flash {
             0.0
-        } else if self.legacy.is_some() {
+        } else if self.legacy.as_ref().is_some_and(|l| l.hitcircle.is_some()) {
             kiai_flash_alpha(&game.timing_points, &game.kiai_points, t)
         } else {
             argon_kiai_flash_alpha(&game.timing_points, &game.kiai_points, t)
@@ -1803,15 +1840,15 @@ impl SceneState {
             }
         }
 
-        // 5. Judgement text (legacy skins draw their own `hit300` etc.; built-in
-        // Argon Pro fallback omits `Great`/`Perfect` inside `draw_judgement_text`).
+        // 5. Judgement text & above-object temporary flash (`OsuPlayfield.judgementAboveHitObjectLayer`).
         for ev in &game.events {
-            draw_judgement_text(self.legacy.as_ref(), assets, list, &self.mapper, ev, t);
+            draw_judgement_text(self.legacy.as_ref(), assets, list, &self.mapper, ev, t, JudgementPass::AboveObjects);
         }
 
-        // 6. Approach circles.
+        // 6. Approach circles, reverse start-time order (earlier on top, matching hit circles).
         if std::env::var("NO_APPROACH").is_err() {
-            for obj in &game.objects {
+            for idx in (0..game.objects.len()).rev() {
+                let obj = &game.objects[idx];
                 // Spinners have no approach circle in lazer: neither
                 // `DrawableSpinner` nor any Argon spinner component defines
                 // one (only legacy skins draw `spinner-approachcircle`).
@@ -1930,7 +1967,7 @@ impl SceneState {
                 && lg.cursor_trail_rotate
                 && lg.cursor_rotate
             {
-                let rt = (time / rate).rem_euclid(LEGACY_CURSOR_REVOLUTION);
+                let rt = time.rem_euclid(LEGACY_CURSOR_REVOLUTION);
                 (rt / LEGACY_CURSOR_REVOLUTION * 360.0) as f32
             } else {
                 0.0
@@ -2489,11 +2526,10 @@ impl SceneState {
                 (start, start)
             };
             if t >= tail_appear {
-                let tail_judged = obj
+                let tail_node = obj
                     .nested
                     .iter()
-                    .find(|n| n.kind == NestedKind::Tail)
-                    .and_then(|n| n.judged);
+                    .find(|n| n.kind == NestedKind::Tail);
                 let mut tail_alpha =
                     value_at(t, tail_fade_start, tail_fade_start + tail_fade_time, 0.0, 1.0, Easing::Linear)
                         * slider_end_fade;
@@ -2502,19 +2538,22 @@ impl SceneState {
                     tail_alpha *= hd_fade_out(obj.preempt, obj.start_time, head_fade_in, t);
                 }
                 let mut tail_scale = 1.0f32;
-                if let Some((jt, r)) = tail_judged
-                    && t >= jt
+                if let Some(tn) = tail_node
+                    && let Some((jt, r)) = tn.judged
                 {
-                    if hit_result_ext::is_hit(r) {
-                        // `DrawableSliderTail` adds `FadeOut(60, Out)` when `!hit_animations`;
-                        // `LegacyMainCirclePiece` ALWAYS runs 240ms Linear fade + 1.4x Out scale.
-                        if !self.hit_animations {
-                            tail_alpha *= value_at(t, jt, jt + 60.0, 1.0, 0.0, Easing::Out);
+                    let tail_hit_t = tn.time.min(jt);
+                    if t >= tail_hit_t {
+                        if hit_result_ext::is_hit(r) {
+                            // `DrawableSliderTail` adds `FadeOut(60, Out)` when `!hit_animations`;
+                            // `LegacyMainCirclePiece` ALWAYS runs 240ms Linear fade + 1.4x Out scale.
+                            if !self.hit_animations {
+                                tail_alpha *= value_at(t, tail_hit_t, tail_hit_t + 60.0, 1.0, 0.0, Easing::Out);
+                            }
+                            tail_alpha *= value_at(t, tail_hit_t, tail_hit_t + 240.0, 1.0, 0.0, Easing::Linear);
+                            tail_scale = value_at(t, tail_hit_t, tail_hit_t + 240.0, 1.0, 1.4, Easing::Out) as f32;
+                        } else {
+                            tail_alpha *= value_at(t, tail_hit_t, tail_hit_t + 100.0, 1.0, 0.0, Easing::Linear);
                         }
-                        tail_alpha *= value_at(t, jt, jt + 240.0, 1.0, 0.0, Easing::Linear);
-                        tail_scale = value_at(t, jt, jt + 240.0, 1.0, 1.4, Easing::Out) as f32;
-                    } else {
-                        tail_alpha *= value_at(t, jt, jt + 100.0, 1.0, 0.0, Easing::Linear);
                     }
                 }
                 if tail_alpha > 0.003 {
@@ -3086,10 +3125,12 @@ impl SceneState {
             }
             None => base_fill_alpha,
         };
-        if complete && rotations > anim.whole_rotations {
-            anim.fill_pulse = Some((t, fill_alpha));
+        if complete {
+            if rotations > anim.whole_rotations {
+                anim.fill_pulse = Some((t, fill_alpha));
+            }
+            anim.whole_rotations = rotations.max(anim.whole_rotations);
         }
-        anim.whole_rotations = rotations.max(anim.whole_rotations);
 
         // Ring/side values: DampContinuously, half-time 40ms.
         let ring_target = if complete { 0.50f64 } else { 0.31 };
@@ -3248,7 +3289,7 @@ impl SceneState {
         // overwrite any in-flight `disc` scale and (on hit) `ticksContainer`
         // rotation, starting from their values AT `spinner_hit_time`
         // (`ArgonSpinnerDisc.cs:258-264`).
-        let ticks_container_rot = if judged && t >= jt {
+        let ticks_container_rot = if judged && t >= spinner_hit_time {
             let (_, disc_at_hit) = pre_judgement_scales(spinner_hit_time);
             if hit {
                 disc_scale = value_at(t, spinner_hit_time, spinner_hit_time + 320.0, disc_at_hit, 1.2, Easing::Out);
@@ -3845,7 +3886,7 @@ fn draw_legacy_unnumbered_circle(
         list.ring(centre, outer, thickness, col, col, Blend::Alpha);
     }
     if kiai_alpha > 0.003 && alpha > 0.003 {
-        let kiai_col = apply_dim(legacy_kiai_tint(accent), dim).opacity(alpha * kiai_alpha);
+        let kiai_col = apply_dim(accent.mul_linear(legacy_kiai_tint(accent)), dim).opacity(alpha * kiai_alpha);
         draw_legacy_sprite_clamped(
             list,
             assets.atlas,
@@ -4005,10 +4046,31 @@ fn draw_circle_piece_legacy(
         );
     };
 
+    let draw_kiai_flash = |list: &mut DrawList| {
+        if kiai_alpha > 0.003 && sprite_alpha > 0.003 {
+            let kiai_col =
+                apply_dim(accent.mul_linear(legacy_kiai_tint(accent)), dim).opacity(sprite_alpha * kiai_alpha);
+            draw_legacy_sprite_clamped(
+                list,
+                assets.atlas,
+                circle,
+                centre,
+                s * sprite_scale,
+                0.0,
+                kiai_col,
+                Blend::Additive,
+                256.0,
+            );
+        }
+    };
+
     if layers != LegacyCircleLayers::OverlayOnly {
         draw_sprite(list, circle, tint);
     }
     if layers == LegacyCircleLayers::BaseOnly {
+        // `LegacySliderHeadHitCircle`: `FlashingDrawable` proxy stays inside
+        // `headContainer` (below `LegacyReverseArrow` and `OverlayLayer`).
+        draw_kiai_flash(list);
         return;
     }
 
@@ -4094,19 +4156,8 @@ fn draw_circle_piece_legacy(
         draw_overlay(list);
         draw_number(list);
     }
-    if kiai_alpha > 0.003 && sprite_alpha > 0.003 {
-        let kiai_col = apply_dim(legacy_kiai_tint(accent), dim).opacity(sprite_alpha * kiai_alpha);
-        draw_legacy_sprite_clamped(
-            list,
-            assets.atlas,
-            circle,
-            centre,
-            s * sprite_scale,
-            0.0,
-            kiai_col,
-            Blend::Additive,
-            256.0,
-        );
+    if layers == LegacyCircleLayers::All {
+        draw_kiai_flash(list);
     }
 }
 
@@ -5195,11 +5246,11 @@ SliderTickRate: 1
         obj.start_time = 1000.0;
         obj.end_time = 2000.0;
         obj.follow_events = vec![
-            FollowEvent { time: 1000.0, kind: FollowEventKind::Press },
-            FollowEvent { time: 1400.0, kind: FollowEventKind::Tick },
-            FollowEvent { time: 1700.0, kind: FollowEventKind::Release },
-            FollowEvent { time: 1800.0, kind: FollowEventKind::Break },
-            FollowEvent { time: 2000.0, kind: FollowEventKind::End },
+            FollowEvent { time: 1000.0, raw_time: 1000.0, kind: FollowEventKind::Press },
+            FollowEvent { time: 1400.0, raw_time: 1400.0, kind: FollowEventKind::Tick },
+            FollowEvent { time: 1700.0, raw_time: 1700.0, kind: FollowEventKind::Release },
+            FollowEvent { time: 1800.0, raw_time: 1800.0, kind: FollowEventKind::Break },
+            FollowEvent { time: 2000.0, raw_time: 2000.0, kind: FollowEventKind::End },
         ];
 
         // Before press: idle (1.0, 0.0).
@@ -5232,9 +5283,9 @@ SliderTickRate: 1
         let mut aspire = test_slider(1);
         aspire.start_time = 0.0;
         aspire.end_time = 60_000.0;
-        aspire.follow_events.push(FollowEvent { time: 0.0, kind: FollowEventKind::Press });
+        aspire.follow_events.push(FollowEvent { time: 0.0, raw_time: 0.0, kind: FollowEventKind::Press });
         for k in 1..=5000 {
-            aspire.follow_events.push(FollowEvent { time: k as f64 * 10.0, kind: FollowEventKind::Tick });
+            aspire.follow_events.push(FollowEvent { time: k as f64 * 10.0, raw_time: k as f64 * 10.0, kind: FollowEventKind::Tick });
         }
         let t0 = std::time::Instant::now();
         for f in 0..1000 {
@@ -5417,9 +5468,9 @@ SliderTickRate:1
             judged: Some((1964.0, HitResult::SliderTailHit)),
         });
         obj.follow_events = vec![
-            FollowEvent { time: 1000.0, kind: FollowEventKind::Press },
-            FollowEvent { time: 1980.0, kind: FollowEventKind::Release },
-            FollowEvent { time: 2000.0, kind: FollowEventKind::End },
+            FollowEvent { time: 1000.0, raw_time: 1000.0, kind: FollowEventKind::Press },
+            FollowEvent { time: 1980.0, raw_time: 1980.0, kind: FollowEventKind::Release },
+            FollowEvent { time: 2000.0, raw_time: 2000.0, kind: FollowEventKind::End },
         ];
 
         // Argon: Release at 1980ms overwrites Scale+Alpha and cancels End@2000ms,
@@ -5449,11 +5500,11 @@ SliderTickRate:1
         obj.start_time = 0.0;
         obj.end_time = 2000.0;
         obj.follow_events = vec![
-            FollowEvent { time: 0.0, kind: FollowEventKind::Press },
-            FollowEvent { time: 400.0, kind: FollowEventKind::Release },
-            FollowEvent { time: 420.0, kind: FollowEventKind::Break },
-            FollowEvent { time: 450.0, kind: FollowEventKind::Tick },
-            FollowEvent { time: 900.0, kind: FollowEventKind::Tick },
+            FollowEvent { time: 0.0, raw_time: 0.0, kind: FollowEventKind::Press },
+            FollowEvent { time: 400.0, raw_time: 400.0, kind: FollowEventKind::Release },
+            FollowEvent { time: 420.0, raw_time: 420.0, kind: FollowEventKind::Break },
+            FollowEvent { time: 450.0, raw_time: 450.0, kind: FollowEventKind::Tick },
+            FollowEvent { time: 900.0, raw_time: 900.0, kind: FollowEventKind::Tick },
         ];
 
         let (_, aa) = argon_follow_circle_at(&obj, 950.0);
@@ -6085,7 +6136,7 @@ SliderTickRate:1
         // At t = 1900ms (x = 900ms): single-frame would be gone (fade_end = 850ms),
         // multi-frame is at alpha = (1100 - 900) / 600 = 1/3.
         let mut list = DrawList::new();
-        draw_judgement_text(Some(&lg), &assets, &mut list, &mapper, &ev, 1900.0);
+        draw_judgement_text(Some(&lg), &assets, &mut list, &mapper, &ev, 1900.0, JudgementPass::AboveObjects);
         assert_eq!(list.vertices.len(), 4, "multi-frame slidertickmiss must still be visible at x=900ms");
         let a = list.vertices[0].color[3];
         assert!((a - 1.0 / 3.0).abs() < 1e-3, "expected alpha 1/3 at x=900ms, got {a}");
@@ -6364,21 +6415,23 @@ SliderTickRate:1
     }
 
     #[test]
-    fn cursor_dt_real_clock_and_top_left_rotate_pivot() {
+    fn cursor_dt_beatmap_clock_and_top_left_rotate_pivot() {
         use crate::game::{CursorActionEvent, CursorActionKind};
 
         let actions = vec![CursorActionEvent { time: 1000.0, kind: CursorActionKind::Expand }];
-        // DT 1.5x: legacy 100ms real expand = 150ms map time.
-        let exp_75_dt = value_at(1075.0, 1000.0, 1150.0, 1.0, 1.3, Easing::Out);
-        assert!((cursor_expand_at(&actions, 1075.0, 1.5, true, true) - exp_75_dt).abs() < 1e-12);
-        assert!((cursor_expand_at(&actions, 1150.0, 1.5, true, true) - 1.3).abs() < 1e-12);
+        // `OsuCursorContainer` lives inside `FrameStabilityContainer` (beatmap clock,
+        // NOT real wall-clock): even at DT 1.5x, Legacy uses 100ms and Argon uses 400ms
+        // in beatmap time.
+        let exp_50_dt = value_at(1050.0, 1000.0, 1100.0, 1.0, 1.3, Easing::Out);
+        assert!((cursor_expand_at(&actions, 1050.0, 1.5, true, true) - exp_50_dt).abs() < 1e-12);
+        assert!((cursor_expand_at(&actions, 1100.0, 1.5, true, true) - 1.3).abs() < 1e-12);
 
-        // Argon 400ms real expand = 600ms map time under DT.
-        let exp_arg_dt = value_at(1300.0, 1000.0, 1600.0, 1.0, 1.2, Easing::OutElasticHalf);
-        assert!((cursor_expand_at(&actions, 1300.0, 1.5, false, true) - exp_arg_dt).abs() < 1e-12);
+        // Argon 400ms expand in beatmap time under DT.
+        let exp_arg_dt = value_at(1200.0, 1000.0, 1400.0, 1.0, 1.2, Easing::OutElasticHalf);
+        assert!((cursor_expand_at(&actions, 1200.0, 1.5, false, true) - exp_arg_dt).abs() < 1e-12);
 
         // CursorCentre: 0 + CursorRotate: 1 under DT (1.5x):
-        // At t = 3750ms, real time = 2500ms -> 90 deg rotation around top-left `pos`.
+        // Runs on beatmap clock (`FrameStableClock`), so t = 2500ms -> 90 deg rotation around top-left `pos`.
         let tmp = std::env::temp_dir().join(format!("cursor_topleft_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -6406,7 +6459,7 @@ SliderTickRate:1
         let mut list = DrawList::new();
         let pos = [500.0f32, 300.0f32];
         let virt = 1.0f32;
-        draw_cursor(Some(&lg), &assets, &mut list, pos, 1.0, 1.0, virt, 3750.0, 1.5);
+        draw_cursor(Some(&lg), &assets, &mut list, pos, 1.0, 1.0, virt, 2500.0, 1.5);
         assert_eq!(list.vertices.len(), 4);
         // Top-left of sprite stays pinned at `pos` when rotated +90 deg!
         let cx = (list.vertices[0].pos[0] + list.vertices[2].pos[0]) * 0.5;
@@ -6550,7 +6603,7 @@ SliderTickRate:1
             accuracy: 1.0,
         };
         let mut list = DrawList::new();
-        draw_judgement_text(None, &assets, &mut list, &m, &ev, 1400.0);
+        draw_judgement_text(None, &assets, &mut list, &m, &ev, 1400.0, JudgementPass::AboveObjects);
         assert!(!list.vertices.is_empty());
         let first_q = &list.vertices[0..4];
         // Rotated glyph quad corners no longer share identical Y on top edge.
@@ -6634,11 +6687,22 @@ SliderTickRate:1
             classic_score: 300,
             accuracy: 1.0,
         };
-        let mut list = DrawList::new();
-        draw_judgement_text(Some(&lg), &assets, &mut list, &m, &ev300, 1080.0);
-        // Should emit particle explosion + mainPiece + temporaryOldStyle.
-        assert!(list.runs.len() >= 2, "expected additive + alpha runs for LegacyJudgementPieceNew");
-        assert!(list.vertices.len() / 4 > 10, "expected particle quads");
+        let mut list_below = DrawList::new();
+        draw_judgement_text(Some(&lg), &assets, &mut list_below, &m, &ev300, 1080.0, JudgementPass::BelowObjects);
+        list_below.finish();
+        // BelowObjects emits particle explosion (additive) + mainPiece (alpha).
+        assert_eq!(list_below.runs.len(), 2, "expected additive + alpha runs below objects for LegacyJudgementPieceNew");
+        assert_eq!(list_below.runs[0].0, Blend::Additive);
+        assert_eq!(list_below.runs[1].0, Blend::Alpha);
+        assert!(list_below.vertices.len() / 4 > 10, "expected particle quads + mainPiece");
+
+        let mut list_above = DrawList::new();
+        draw_judgement_text(Some(&lg), &assets, &mut list_above, &m, &ev300, 1080.0, JudgementPass::AboveObjects);
+        list_above.finish();
+        // AboveObjects emits ONLY the temporaryOldStyle additive quad.
+        assert_eq!(list_above.vertices.len(), 4, "expected only temporaryOldStyle quad above objects");
+        assert_eq!(list_above.runs.len(), 1);
+        assert_eq!(list_above.runs[0].0, Blend::Additive);
 
         // v1.x sliderpoint30 on LargeTickHit
         let ev_tick = EventView {
@@ -6653,13 +6717,13 @@ SliderTickRate:1
             accuracy: 1.0,
         };
         let mut tlist = DrawList::new();
-        draw_judgement_text(Some(&lg), &assets, &mut tlist, &m, &ev_tick, 2050.0);
+        draw_judgement_text(Some(&lg), &assets, &mut tlist, &m, &ev_tick, 2050.0, JudgementPass::AboveObjects);
         assert_eq!(tlist.vertices.len(), 4, "v1.x sliderpoint30 should draw");
 
         // v2.0+ does NOT draw sliderpoint30
         lg.version = 2.0;
         let mut tlist2 = DrawList::new();
-        draw_judgement_text(Some(&lg), &assets, &mut tlist2, &m, &ev_tick, 2050.0);
+        draw_judgement_text(Some(&lg), &assets, &mut tlist2, &m, &ev_tick, 2050.0, JudgementPass::AboveObjects);
         assert!(tlist2.vertices.is_empty(), "v2.0+ must not draw sliderpoint30");
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -6713,6 +6777,49 @@ SliderTickRate:1
         assert!((mid_argon - exp_mid_argon).abs() < 1e-5);
         assert_eq!(argon_kiai_flash_alpha(&tps, &kiai, 4100.0), 0.0, "after kiai ends must be 0");
         assert_eq!(game.kiai_ranges_until(5000.0), vec![(0.0, 5000.0)]);
+    }
+
+    #[test]
+    fn kiai_flash_redline_early_activation_and_high_bpm_continuity() {
+        use osu_parse::beatmap::TimingPoint;
+
+        // 1. Kiai + new red timing point starting at 10000ms (preceded by 500ms BPM at 0ms):
+        //    `BeatSyncedContainer` looks up control points at `t + 80`, so Argon ramps over [9920, 10000].
+        let tps_red = vec![
+            TimingPoint { time: 0.0, beat_length: 500.0 },
+            TimingPoint { time: 10000.0, beat_length: 300.0 },
+        ];
+        let kiai_red = vec![(0.0, false), (10000.0, true)];
+        let early = argon_kiai_flash_alpha(&tps_red, &kiai_red, 9960.0);
+        let exp_early = value_at(9960.0, 9920.0, 10000.0, 0.0, 0.25, Easing::OutQuint) as f32;
+        assert!((early - exp_early).abs() < 1e-5, "redline early activation: {early} vs {exp_early}");
+        assert!((argon_kiai_flash_alpha(&tps_red, &kiai_red, 10000.0) - 0.25).abs() < 1e-5);
+
+        // 2. High-BPM Argon Kiai (beat_length = 120ms = 500 BPM):
+        //    FadeOut runs 80ms; at next beat's rise_start = 2040ms (40ms after beat 2000),
+        //    alpha starts from remaining fade (~0.0732 OutSine), NEVER dipping to 0.
+        let tps_fast = vec![TimingPoint { time: 2000.0, beat_length: 120.0 }];
+        let kiai_fast = vec![(2000.0, true)];
+        let start_a = value_at(40.0, 0.0, 80.0, 0.25, 0.0, Easing::OutSine);
+        assert!(start_a > 0.05);
+        let at_rise = argon_kiai_flash_alpha(&tps_fast, &kiai_fast, 2040.0);
+        assert!((at_rise - start_a as f32).abs() < 1e-5, "high-BPM discontinuity: {at_rise} vs {start_a}");
+        let mid_rise = argon_kiai_flash_alpha(&tps_fast, &kiai_fast, 2080.0);
+        let exp_mid_rise = value_at(2080.0, 2040.0, 2120.0, start_a, 0.25, Easing::OutQuint) as f32;
+        assert!((mid_rise - exp_mid_rise).abs() < 1e-5, "high-BPM ramp: {mid_rise} vs {exp_mid_rise}");
+
+        // 3. Non-Kiai red timing point dropped mid-fade preserves previous beat's decaying tail.
+        let tps_exit = vec![
+            TimingPoint { time: 0.0, beat_length: 500.0 },
+            TimingPoint { time: 4100.0, beat_length: 500.0 },
+        ];
+        let kiai_exit = vec![(0.0, true), (4001.0, false)];
+        let leg_tail = kiai_flash_alpha(&tps_exit, &kiai_exit, 4210.0);
+        let exp_leg_tail = value_at(210.0, 0.0, 420.0, 0.3, 0.0, Easing::OutSine) as f32;
+        assert!((leg_tail - exp_leg_tail).abs() < 1e-5, "legacy tail cut off: {leg_tail} vs {exp_leg_tail}");
+        let arg_tail = argon_kiai_flash_alpha(&tps_exit, &kiai_exit, 4210.0);
+        let exp_arg_tail = value_at(210.0, 0.0, 420.0, 0.25, 0.0, Easing::OutSine) as f32;
+        assert!((arg_tail - exp_arg_tail).abs() < 1e-5, "argon tail cut off: {arg_tail} vs {exp_arg_tail}");
     }
 
     #[test]
@@ -7083,6 +7190,188 @@ SliderTickRate:1
             fl_y > y_100 + 20.0 * scene.mapper.pf,
             "FL sub-stepping must pull Y toward intermediate 10012.5 corner: fl_y={fl_y}, y100={y_100}"
         );
+    }
+
+    #[test]
+    fn cursor_expand_interruption_recontinuation_and_overlap() {
+        use crate::game::{CursorActionEvent, CursorActionKind};
+
+        // Sequence:
+        // 1000: Expand
+        // 1050: Contract (interrupts Expand halfway through Legacy 100ms / early in Argon 400ms)
+        // 1090: Expand (interrupts Contract mid-fade-down, snaps to 1.0 -> full duration)
+        // 1130: Expand (overlapping K2 press while K1 held -> re-expands from 1.0)
+        // 1300: Contract (all keys released after holding)
+        let actions = vec![
+            CursorActionEvent { time: 1000.0, kind: CursorActionKind::Expand },
+            CursorActionEvent { time: 1050.0, kind: CursorActionKind::Contract },
+            CursorActionEvent { time: 1090.0, kind: CursorActionKind::Expand },
+            CursorActionEvent { time: 1130.0, kind: CursorActionKind::Expand },
+            CursorActionEvent { time: 1300.0, kind: CursorActionKind::Contract },
+        ];
+
+        for rate in [1.0, 1.5, 0.75] {
+            // --- Legacy cursor (`1.3`, `100ms Out` / `100ms Out`) ---
+            // Mid-expand interruption by Contract@1050: starts from value_at(1050, 1000, 1100, 1.0, 1.3, Out)
+            let s_at_1050 = value_at(1050.0, 1000.0, 1100.0, 1.0, 1.3, Easing::Out);
+            let exp_1075 = value_at(1075.0, 1050.0, 1150.0, s_at_1050, 1.0, Easing::Out);
+            assert!((cursor_expand_at(&actions, 1075.0, rate, true, true) - exp_1075).abs() < 1e-12);
+            // Mid-contract re-continuation by Expand@1090: snaps to 1.0 and eases to 1.3 over 100ms
+            assert!((cursor_expand_at(&actions, 1090.0, rate, true, true) - 1.0).abs() < 1e-12);
+            let exp_1110 = value_at(1110.0, 1090.0, 1190.0, 1.0, 1.3, Easing::Out);
+            assert!((cursor_expand_at(&actions, 1110.0, rate, true, true) - exp_1110).abs() < 1e-12);
+            // Overlapping K2 press@1130: resets cleanly to 1.0 -> 1.3 over [1130, 1230]
+            assert!((cursor_expand_at(&actions, 1130.0, rate, true, true) - 1.0).abs() < 1e-12);
+            assert!((cursor_expand_at(&actions, 1230.0, rate, true, true) - 1.3).abs() < 1e-12);
+            // Release after hold@1300 -> contracts 1.3 -> 1.0 over [1300, 1400]
+            let exp_1350 = value_at(1350.0, 1300.0, 1400.0, 1.3, 1.0, Easing::Out);
+            assert!((cursor_expand_at(&actions, 1350.0, rate, true, true) - exp_1350).abs() < 1e-12);
+            assert!((cursor_expand_at(&actions, 1400.0, rate, true, true) - 1.0).abs() < 1e-12);
+
+            // --- Argon/Default cursor (`1.2`, `400ms OutElasticHalf` / `400ms OutQuad`) ---
+            let a_at_1050 = value_at(1050.0, 1000.0, 1400.0, 1.0, 1.2, Easing::OutElasticHalf);
+            let a_exp_1075 = value_at(1075.0, 1050.0, 1450.0, a_at_1050, 1.0, Easing::OutQuad);
+            assert!((cursor_expand_at(&actions, 1075.0, rate, false, true) - a_exp_1075).abs() < 1e-12);
+            assert!((cursor_expand_at(&actions, 1130.0, rate, false, true) - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn follow_circle_timestamps_and_end_time_release_parity() {
+        use crate::game::{FollowEvent, FollowEventKind, NestedView};
+
+        // 1. Legacy early slider-head press: `remainingTime = end_time - raw_time`
+        // (start=1000, end=1120 -> duration=120ms, raw_time=960 -> remaining=160ms,
+        // NOT 120ms; alpha completes in min(60, 160)=60ms and scale runs min(180, 160)=160ms).
+        let mut short_obj = test_slider(1);
+        short_obj.start_time = 1000.0;
+        short_obj.end_time = 1120.0;
+        short_obj.follow_events = vec![
+            FollowEvent { time: 1000.0, raw_time: 960.0, kind: FollowEventKind::Press },
+        ];
+        let (ls_mid, la_mid) = legacy_follow_circle_at(&short_obj, 1080.0);
+        let expected_ls = value_at(1080.0, 1000.0, 1160.0, 1.0, 2.0, Easing::Out);
+        assert!((ls_mid - expected_ls).abs() < 1e-9, "got {ls_mid} expected {expected_ls}");
+        assert!((la_mid - 1.0).abs() < 1e-9);
+
+        // 2. Release at EXACT `end_time` after early tail hit (`1964 < 2000`) cancels `End` in Argon.
+        let mut edge_obj = test_slider(1);
+        edge_obj.start_time = 1000.0;
+        edge_obj.end_time = 2000.0;
+        edge_obj.nested.push(NestedView {
+            kind: NestedKind::Tail,
+            time: 1964.0,
+            position: [200.0, 192.0],
+            span_index: 0,
+            path_progress: 1.0,
+            judged: Some((1964.0, HitResult::SliderTailHit)),
+        });
+        edge_obj.follow_events = vec![
+            FollowEvent { time: 1000.0, raw_time: 1000.0, kind: FollowEventKind::Press },
+            FollowEvent { time: 2000.0, raw_time: 2000.0, kind: FollowEventKind::Release },
+            FollowEvent { time: 2000.0, raw_time: 2000.0, kind: FollowEventKind::End },
+        ];
+        let (as_2050, aa_2050) = argon_follow_circle_at(&edge_obj, 2050.0);
+        let expected_as = value_at(2050.0, 2000.0, 2150.0, FOLLOW_AREA as f64, FOLLOW_AREA as f64 * 1.2, Easing::OutQuint);
+        let expected_aa = value_at(2050.0, 2000.0, 2150.0, 1.0, 0.0, Easing::OutQuint);
+        assert!((as_2050 - expected_as).abs() < 1e-6);
+        assert!((aa_2050 - expected_aa).abs() < 1e-6);
+    }
+
+    #[test]
+    fn legacy_overlap_judgement_layering_and_kiai_tint_parity() {
+        let tmp = std::env::temp_dir().join(format!("legacy_kiai_tint_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("skin.ini"), "[General]\nVersion: 2.5\n").unwrap();
+        for name in ["hitcircle.png", "hitcircleoverlay.png"] {
+            let file = std::fs::File::create(tmp.join(name)).unwrap();
+            let mut enc = png::Encoder::new(file, 32, 32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![255u8; 32 * 32 * 4]).unwrap();
+            w.finish().unwrap();
+        }
+        let mut skin = crate::skin::load_skin(Some(&tmp)).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let lg = LegacyCache::new(&skin, &[]);
+        let m = Mapper::new(1280, 720);
+        let mut obj = test_slider(1);
+        obj.kind = ObjKind::Circle;
+        obj.scale = 1.0;
+
+        let accent = Colour::rgb(0.2, 0.6, 0.9);
+        let expected_tint = accent.mul_linear(legacy_kiai_tint(accent));
+        let mut list = DrawList::new();
+        draw_circle_piece(
+            Some(&lg),
+            &assets,
+            &mut list,
+            &m,
+            &obj,
+            accent,
+            1.0,
+            1.0,
+            1,
+            true,
+            false,
+            false,
+            0.0,
+            1000.0,
+            true,
+            0.0,
+            LegacyCircleLayers::BaseOnly,
+            0.3,
+        );
+        list.finish();
+        // Repeat-slider BaseOnly must include BOTH the base circle (Alpha) AND
+        // the kiai flash (Additive, tinted by accent * legacy_kiai_tint(accent))
+        // so that OverlayOnly stays above ReverseArrow and OverlayLayer.
+        assert_eq!(list.runs.len(), 2);
+        assert_eq!(list.runs[1].0, Blend::Additive);
+        let c = list.vertices[4].color;
+        assert!((c[0] - expected_tint.r).abs() < 1e-4, "r={} expected {}", c[0], expected_tint.r);
+        assert!((c[1] - expected_tint.g).abs() < 1e-4, "g={} expected {}", c[1], expected_tint.g);
+        assert!((c[2] - expected_tint.b).abs() < 1e-4, "b={} expected {}", c[2], expected_tint.b);
+
+        // OverlayOnly must NOT emit a duplicate kiai flash above overlay/reverse arrow.
+        let mut ov_list = DrawList::new();
+        draw_circle_piece(
+            Some(&lg),
+            &assets,
+            &mut ov_list,
+            &m,
+            &obj,
+            accent,
+            1.0,
+            1.0,
+            1,
+            true,
+            false,
+            false,
+            0.0,
+            1000.0,
+            true,
+            0.0,
+            LegacyCircleLayers::OverlayOnly,
+            0.3,
+        );
+        ov_list.finish();
+        assert!(
+            ov_list.runs.iter().all(|r| r.0 == Blend::Alpha),
+            "OverlayOnly must not emit Additive kiai flash"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 
@@ -7492,6 +7781,12 @@ fn draw_judgement_explosion(list: &mut DrawList, m: &Mapper, ev: &EventView, t: 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JudgementPass {
+    BelowObjects,
+    AboveObjects,
+}
+
 fn draw_judgement_text(
     legacy: Option<&LegacyCache>,
     assets: &Assets,
@@ -7499,6 +7794,7 @@ fn draw_judgement_text(
     m: &Mapper,
     ev: &EventView,
     t: f64,
+    pass: JudgementPass,
 ) {
     let x = t - ev.time;
     if x < 0.0 {
@@ -7510,7 +7806,8 @@ fn draw_judgement_text(
     // rising sprite for hits and suppress Argon's `TickMiss` dot fallback when no
     // `slidertickmiss` / `sliderendmiss` override was provided.
     if ev.display == JudgementDisplay::TickHit {
-        if let Some(lg) = legacy
+        if pass == JudgementPass::AboveObjects
+            && let Some(lg) = legacy
             && lg.version < 2.0
         {
             let tex = match ev.result {
@@ -7547,8 +7844,9 @@ fn draw_judgement_text(
 
     // Legacy judgement bursts (`LegacyJudgementPieceNew` / `LegacyJudgementPieceOld`):
     // when the skin supplies `particle50`/`100`/`300` for that hit result, switch to
-    // `LegacyJudgementPieceNew` (particle explosion + 0.9->1.05 main piece + additive
-    // `temporaryOldStyle`). Otherwise `LegacyJudgementPieceOld`.
+    // `LegacyJudgementPieceNew`: particle explosion + 0.9->1.05 main piece stay
+    // BELOW hit objects (`OsuPlayfield.judgementLayer`), while only `temporaryOldStyle`
+    // proxies ABOVE hit objects (`judgementAboveHitObjectLayer`).
     let legacy_anim = legacy.and_then(|lg| match ev.result {
         HitResult::LargeTickMiss => lg.judgement_tick_miss.as_ref().map(|a| (lg, a, None)),
         HitResult::IgnoreMiss => lg.judgement_end_miss.as_ref().map(|a| (lg, a, None)),
@@ -7584,45 +7882,48 @@ fn draw_judgement_text(
             let centre = m.pf(ev.position);
             let unit = m.pf * ev.scale;
 
-            // Layer 1: `ParticleExplosion(particleTexture, 150, 1600)` started at -100ms.
-            let pt = x + 100.0;
-            let expl_a = value_at(pt, 0.0, 1600.0, 1.0, 0.0, Easing::Linear) * comp_a;
-            if expl_a > 0.003 {
-                let mut rng = ev.time.to_bits()
-                    ^ ((ev.position[0].to_bits() as u64) << 32)
-                    ^ (ev.position[1].to_bits() as u64)
-                    | 1;
-                let next_unit = |rng: &mut u64| -> f64 {
-                    *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    ((*rng >> 33) as f64) / (u64::from(u32::MAX >> 1) as f64)
-                };
-                let pw = particle.display_width() * unit;
-                let ph = particle.display_height() * unit;
-                for _ in 0..150 {
-                    let distance = next_unit(&mut rng) as f32 * 0.5;
-                    let duration = 1600.0 / 3.0 + next_unit(&mut rng) * (1600.0 * 2.0 / 3.0);
-                    let direction = next_unit(&mut rng) as f32 * std::f32::consts::TAU;
-                    let prog = (pt / duration).clamp(0.0, 1.0) as f32;
-                    let pa = (1.0 - prog) * expl_a as f32;
-                    if pa > 0.003 {
-                        let d = distance * prog * 140.0 * unit;
-                        let pos = [centre[0] + direction.sin() * d, centre[1] + direction.cos() * d];
-                        list.image(assets.atlas, particle.region, pos, [pw, ph], 0.0, Colour::WHITE.opacity(pa), Blend::Additive);
+            if pass == JudgementPass::BelowObjects {
+                // Layer 1: `ParticleExplosion(particleTexture, 150, 1600)` started at -100ms.
+                let pt = x + 100.0;
+                let expl_a = value_at(pt, 0.0, 1600.0, 1.0, 0.0, Easing::Linear) * comp_a;
+                if expl_a > 0.003 {
+                    let mut rng = ev.time.to_bits()
+                        ^ ((ev.position[0].to_bits() as u64) << 32)
+                        ^ (ev.position[1].to_bits() as u64)
+                        | 1;
+                    let next_unit = |rng: &mut u64| -> f64 {
+                        *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        ((*rng >> 33) as f64) / (u64::from(u32::MAX >> 1) as f64)
+                    };
+                    let pw = particle.display_width() * unit;
+                    let ph = particle.display_height() * unit;
+                    for _ in 0..150 {
+                        let distance = next_unit(&mut rng) as f32 * 0.5;
+                        let duration = 1600.0 / 3.0 + next_unit(&mut rng) * (1600.0 * 2.0 / 3.0);
+                        let direction = next_unit(&mut rng) as f32 * std::f32::consts::TAU;
+                        let prog = (pt / duration).clamp(0.0, 1.0) as f32;
+                        let pa = (1.0 - prog) * expl_a as f32;
+                        if pa > 0.003 {
+                            let d = distance * prog * 140.0 * unit;
+                            let pos = [centre[0] + direction.sin() * d, centre[1] + direction.cos() * d];
+                            list.image(assets.atlas, particle.region, pos, [pw, ph], 0.0, Colour::WHITE.opacity(pa), Blend::Additive);
+                        }
                     }
                 }
+
+                // Layer 2: `mainPiece` (0.9 -> 1.05 linear if single-frame).
+                let main_scale = if multi_frame {
+                    1.0
+                } else {
+                    value_at(x, 0.0, fade_end, 0.9, 1.05, Easing::Linear)
+                };
+                let mw = frame.display_width() * unit * main_scale as f32;
+                let mh = frame.display_height() * unit * main_scale as f32;
+                list.image(assets.atlas, frame.region, centre, [mw, mh], 0.0, Colour::WHITE.opacity(comp_a as f32), Blend::Alpha);
+                return;
             }
 
-            // Layer 2: `mainPiece` (0.9 -> 1.05 linear if single-frame).
-            let main_scale = if multi_frame {
-                1.0
-            } else {
-                value_at(x, 0.0, fade_end, 0.9, 1.05, Easing::Linear)
-            };
-            let mw = frame.display_width() * unit * main_scale as f32;
-            let mh = frame.display_height() * unit * main_scale as f32;
-            list.image(assets.atlas, frame.region, centre, [mw, mh], 0.0, Colour::WHITE.opacity(comp_a as f32), Blend::Alpha);
-
-            // Layer 3: `temporaryOldStyle` (additive, forceTransforms: true, finalScale = 1.05).
+            // Layer 3 (`AboveObjects` pass): `temporaryOldStyle` (additive, forceTransforms: true, finalScale = 1.05).
             if x <= 340.0 {
                 let temp_env = if x < 40.0 {
                     value_at(x, -16.0, 40.0, 0.0, 0.5, Easing::Out)
@@ -7647,6 +7948,10 @@ fn draw_judgement_text(
                     list.image(assets.atlas, frame.region, centre, [tw, th], 0.0, Colour::WHITE.opacity(temp_a as f32), Blend::Additive);
                 }
             }
+            return;
+        }
+
+        if pass == JudgementPass::BelowObjects {
             return;
         }
 
@@ -7712,6 +8017,11 @@ fn draw_judgement_text(
         let w = frame.display_width() * unit * scale as f32;
         let h = frame.display_height() * unit * scale as f32;
         list.image(assets.atlas, frame.region, pos, [w, h], rotation, Colour::WHITE.opacity(alpha as f32), Blend::Alpha);
+        return;
+    }
+
+    // Argon Pro fallback / misses only render in `AboveObjects` pass.
+    if pass == JudgementPass::BelowObjects {
         return;
     }
 
@@ -7837,9 +8147,24 @@ fn draw_approach_circle(
     } else {
         (obj.fade_in * 2.0).min(obj.preempt)
     };
+    let slider_end_fade = if obj.kind == ObjKind::Slider {
+        // `DrawableSliderHead` is a child of `DrawableSlider`, so its proxied
+        // approach circle inherits `DrawableSlider.Alpha` (`FadeOut(240)` at `end_time`).
+        let slider_hit_time = obj
+            .body_judged
+            .map_or(obj.end_time, |(bt, _)| obj.end_time.min(bt));
+        if t >= slider_hit_time {
+            value_at(t, slider_hit_time, slider_hit_time + 240.0, 1.0, 0.0, Easing::Linear)
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
     let alpha = value_at(t, appear, appear + fade_in_dur, 0.0, 0.9, Easing::Linear)
         * value_at(t, obj.start_time, obj.start_time + 50.0, 1.0, 0.0, Easing::Linear)
-        * miss_fade;
+        * miss_fade
+        * slider_end_fade;
     if alpha <= 0.003 {
         return;
     }
@@ -7924,8 +8249,8 @@ fn draw_cursor(
     rate: f64,
 ) {
     // `LegacyCursor`: the `cursor` sprite (the only expanding layer) with
-    // `cursormiddle` on top; press pops to 1.3x (100ms Out),
-    // `CursorRotate` spins the sprite a revolution per 10s (real wall clock).
+    // `cursormiddle` on top; press pops to 1.3x (100ms Out in beatmap time),
+    // `CursorRotate` spins the sprite a revolution per 10s (beatmap clock).
     // Sizing per `NonPlayfieldSprite`: the texture's `ScaleAdjust` gains the 1.6
     // stable factor, which CANCELS the playfield's own 1.6 scale - the
     // net on-screen size is the texture's display size in WINDOW units
@@ -7936,9 +8261,9 @@ fn draw_cursor(
     if let Some(lg) = legacy
         && let Some(cursor) = lg.cursor
     {
-        let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+        let _ = rate;
         let rotation = if lg.cursor_rotate {
-            let rt = (t / rate).rem_euclid(LEGACY_CURSOR_REVOLUTION);
+            let rt = t.rem_euclid(LEGACY_CURSOR_REVOLUTION);
             (rt / LEGACY_CURSOR_REVOLUTION * 360.0) as f32
         } else {
             0.0

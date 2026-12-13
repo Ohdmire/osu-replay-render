@@ -60,6 +60,8 @@ pub enum FollowEventKind {
 #[derive(Clone, Copy, Debug)]
 pub struct FollowEvent {
     pub time: f64,
+    /// Unclamped transition time (`Time.Current` when `OnSliderPress` fires before `StartTime`).
+    pub raw_time: f64,
     pub kind: FollowEventKind,
 }
 
@@ -868,12 +870,20 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     let mut engine = Engine::new(processed, &mods);
     engine.run(&rep.frames);
 
+    let is_rx = mods.relax;
+    let is_ap = mods.autopilot;
     let mut data = build(mods, classic, map.combo_colours, map.custom_colours.clone(), MapMeta::from_metadata(&map.metadata), &engine)?;
-    let (key_transitions, key_events) = build_key_transitions(&rep.frames);
-    data.key_transitions = key_transitions;
-    data.key_events = key_events;
-    data.cursor_actions = build_cursor_actions(&rep.frames);
-    data.cursor_frames = build_cursor_frames(&rep.frames);
+    // Legacy RX / AP replays synthesize presses / cursor trajectories in
+    // `Engine::run`; overwriting from raw `&rep.frames` would wipe them out.
+    if !is_rx {
+        let (key_transitions, key_events) = build_key_transitions(&rep.frames);
+        data.key_transitions = key_transitions;
+        data.key_events = key_events;
+        data.cursor_actions = build_cursor_actions(&rep.frames);
+    }
+    if !is_ap {
+        data.cursor_frames = build_cursor_frames(&rep.frames);
+    }
     data.breaks = breaks;
     data.timing_points = map.timing_points;
     data.kiai_points = map
@@ -1334,42 +1344,45 @@ pub fn build(
         }
         let tr = engine.slider_tracking_events(obj.index);
         obj.tracking_events = tr.to_vec();
-        let mut tagged: Vec<(f64, u8, usize, FollowEventKind)> =
+        let mut tagged: Vec<(f64, f64, u8, usize, FollowEventKind)> =
             Vec::with_capacity(tr.len() + obj.nested.len());
         let mut seq = 0usize;
         for &(tr_t, tracking) in tr {
             let kind = if tracking { FollowEventKind::Press } else { FollowEventKind::Release };
-            tagged.push((tr_t.max(obj.start_time), 0, seq, kind));
+            tagged.push((tr_t.max(obj.start_time), tr_t, 0, seq, kind));
             seq += 1;
         }
         for n in &obj.nested {
             let Some((jt, r)) = n.judged else { continue };
             let is_hit = osu_replay_judge::score::hit_result_ext::is_hit(r);
+            // Nested `SliderTick` / `SliderRepeat` / `SliderTailCircle` all use
+            // `HitWindows.Empty`, so `HitStateUpdateTime == min(rawTime, n.time)`.
+            let hit_t = n.time.min(jt);
             match n.kind {
                 NestedKind::Tick | NestedKind::Repeat => {
                     if is_hit {
-                        tagged.push((jt, 1, seq, FollowEventKind::Tick));
+                        tagged.push((hit_t, hit_t, 1, seq, FollowEventKind::Tick));
                     } else {
-                        tagged.push((jt, 2, seq, FollowEventKind::Break));
+                        tagged.push((hit_t, hit_t, 2, seq, FollowEventKind::Break));
                     }
                     seq += 1;
                 }
                 NestedKind::Tail => {
                     if is_hit {
-                        let end_t = obj.body_judged.map(|(bt, _)| bt).unwrap_or(obj.end_time);
-                        tagged.push((end_t, 3, seq, FollowEventKind::End));
+                        // `DrawableSlider.HitStateUpdateTime` is `obj.end_time` (`HitWindows.Empty`).
+                        tagged.push((obj.end_time, obj.end_time, 3, seq, FollowEventKind::End));
                     } else {
-                        tagged.push((jt, 2, seq, FollowEventKind::Break));
+                        tagged.push((hit_t, hit_t, 2, seq, FollowEventKind::Break));
                     }
                     seq += 1;
                 }
                 NestedKind::Head => {}
             }
         }
-        tagged.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        tagged.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
         obj.follow_events = tagged
             .into_iter()
-            .map(|(time, _, _, kind)| FollowEvent { time, kind })
+            .map(|(time, raw_time, _, _, kind)| FollowEvent { time, raw_time, kind })
             .collect();
     }
 
