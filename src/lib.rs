@@ -32,7 +32,6 @@ pub use raw_window_handle;
 /// 超分模式(视频帧 / BG):FSR 1 或 Anime4K。
 pub use osu_storyboard_render::render::upscale::UpscaleMode;
 pub use game::{bpm_at, judgement_counts_at};
-pub use hud::SongProgressStyle;
 
 use draw::{Atlas, Image, Region, TtfFont};
 use skin::SkinTexture;
@@ -374,6 +373,11 @@ pub fn build_atlas(
     {
         let (w, h, rgba) = decode_png_bytes(CURSOR_SMOKE_PNG).expect("embedded png");
         images.push((Region::CursorSmoke, Image { width: w, height: h, rgba }));
+    }
+    {
+        let (break_glow, break_blur) = draw::break_arrow_images();
+        images.push((Region::BreakArrowGlow, break_glow));
+        images.push((Region::BreakArrowBlur, break_blur));
     }
     {
         let (w, h, rgba) = decode_png_bytes(REPEAT_EDGE_PNG).expect("embedded png");

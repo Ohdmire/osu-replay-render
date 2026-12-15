@@ -1556,6 +1556,124 @@ pub fn counter_digit_images(font_bytes: &[u8]) -> Vec<Image> {
     ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '%', 'x'].iter().map(|&c| render(c)).collect()
 }
 
+fn dist_seg(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 > 1e-6 {
+        (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p[0] - (a[0] + abx * t)).hypot(p[1] - (a[1] + aby * t))
+}
+
+fn gaussian_blur_2d(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    let radius = (sigma * 3.0).ceil() as usize;
+    let mut kernel = vec![0.0f32; radius * 2 + 1];
+    let denom = 2.0 * sigma * sigma;
+    let mut sum = 0.0f32;
+    for (i, slot) in kernel.iter_mut().enumerate() {
+        let d = i as f32 - radius as f32;
+        let v = (-d * d / denom).exp();
+        *slot = v;
+        sum += v;
+    }
+    for v in &mut kernel {
+        *v /= sum;
+    }
+
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for (k, &kw) in kernel.iter().enumerate() {
+                let sx = x as isize + k as isize - radius as isize;
+                if sx >= 0 && sx < w as isize {
+                    acc += src[row + sx as usize] * kw;
+                }
+            }
+            tmp[row + x] = acc;
+        }
+    }
+
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for (k, &kw) in kernel.iter().enumerate() {
+                let sy = y as isize + k as isize - radius as isize;
+                if sy >= 0 && sy < h as isize {
+                    acc += tmp[sy as usize * w + x] * kw;
+                }
+            }
+            out[y * w + x] = acc.clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+/// Pre-rasterizes osu!lazer `BreakArrows` (`GlowIcon` + `BlurredIcon`) as crisp
+/// FontAwesome chevron SDFs with true separable 2D Gaussian blur halos (#DDFFFF).
+pub fn break_arrow_images() -> (Image, Image) {
+    let chevron_sdf = |w: usize, h_px: usize, icon_size: f32| -> Vec<f32> {
+        let cx = w as f32 * 0.5;
+        let cy = h_px as f32 * 0.5;
+        let h = icon_size * (429.4 / 512.0);
+        let axial = h * 0.3025;
+        let half_h = h * 0.5;
+        let r_stroke = icon_size * (48.0 / 512.0);
+        let tip = [cx + axial, cy];
+        let top_end = [cx - axial, cy - half_h];
+        let bot_end = [cx - axial, cy + half_h];
+        let mut mask = vec![0.0f32; w * h_px];
+        for y in 0..h_px {
+            for x in 0..w {
+                let p = [x as f32 + 0.5, y as f32 + 0.5];
+                let d = dist_seg(p, top_end, tip).min(dist_seg(p, tip, bot_end)) - r_stroke;
+                mask[y * w + x] = (0.5 - d).clamp(0.0, 1.0);
+            }
+        }
+        mask
+    };
+
+    // 1. `GlowIcon`: 120x120, icon 60px, sigma 10, crisp white over #DDFFFF blur.
+    let gw = 120usize;
+    let gh = 120usize;
+    let sharp_glow = chevron_sdf(gw, gh, 60.0);
+    let blur_glow = gaussian_blur_2d(&sharp_glow, gw, gh, 10.0);
+    let mut glow_rgba = Vec::with_capacity(gw * gh * 4);
+    for (&sharp, &blur) in sharp_glow.iter().zip(&blur_glow) {
+        let out_a = (sharp + blur * (1.0 - sharp)).clamp(0.0, 1.0);
+        let r = if out_a > 1e-5 {
+            ((sharp + (221.0 / 255.0) * blur * (1.0 - sharp)) / out_a).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        glow_rgba.extend_from_slice(&[
+            (r * 255.0).round() as u8,
+            255,
+            255,
+            (out_a * 255.0).round() as u8,
+        ]);
+    }
+    let glow_img = Image { width: gw as u32, height: gh as u32, rgba: glow_rgba };
+
+    // 2. `BlurredIcon`: 128x128 at 0.5x scale (icon 65, sigma 10 => 130, sigma 20 at 256x256).
+    let bw = 128usize;
+    let bh = 128usize;
+    let sharp_blur = chevron_sdf(bw, bh, 65.0);
+    let blur_only = gaussian_blur_2d(&sharp_blur, bw, bh, 10.0);
+    let mut blur_rgba = Vec::with_capacity(bw * bh * 4);
+    for &blur in &blur_only {
+        blur_rgba.extend_from_slice(&[221, 255, 255, (blur.clamp(0.0, 1.0) * 255.0).round() as u8]);
+    }
+    let blur_img = Image { width: bw as u32, height: bh as u32, rgba: blur_rgba };
+
+    (glow_img, blur_img)
+}
+
 /// Draws a string with a TTF font, centred at `center`.
 /// Measures a string with the same glyph classes `draw_ttf_text` rasterises
 /// at: `(advance width, ink top, ink bottom)` in scaled pixels. The ink
@@ -1718,6 +1836,8 @@ pub enum Region {
     CounterX,
     CursorTrail,
     CursorSmoke,
+    BreakArrowGlow,
+    BreakArrowBlur,
     RepeatEdge,
     /// 1x107 white gaussian ramp: Gameplay/osu/spinner-glow, sampled by
     /// the Argon side-arc glow shader (sh_SpinnerGlow.fs).
