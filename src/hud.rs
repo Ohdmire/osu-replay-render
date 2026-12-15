@@ -707,6 +707,19 @@ pub(crate) fn format_song_time(ms: f64) -> String {
     }
 }
 
+/// Sliderbreak (`SB`) counter row override in `ArgonJudgementCounterDisplay`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SbCounterMode {
+    /// Show the `SB` row automatically for stable/classic replays (`game.classic == true`),
+    /// and hide it for lazer/autoplay replays (default).
+    #[default]
+    Auto,
+    /// Force the `SB` row on regardless of replay type.
+    On,
+    /// Force the `SB` row off even for stable/classic replays.
+    Off,
+}
+
 pub struct HudState {
     /// Whether the whole gameplay HUD (score/acc/combo/health/UR bar/key
     /// overlay/PP counter) renders. Default on; `--no-hud` turns it off.
@@ -721,9 +734,10 @@ pub struct HudState {
     /// Live Argon Pro judgement counters (`ArgonJudgementCounterDisplay`:
     /// GREAT / OK / MEH / MISS vertically stacked on the centre-left). Default on.
     pub judgement_counter: bool,
-    /// Optional 5th `SB` (sliderbreak) row inside `ArgonJudgementCounterDisplay`
-    /// for classic/stable replays (`game.classic == true`). Default off.
-    pub slider_break_counter: bool,
+    /// Optional 5th `SB` (sliderbreak) row inside `ArgonJudgementCounterDisplay`.
+    /// Default [`SbCounterMode::Auto`]: auto-enabled for stable/classic replays
+    /// (`game.classic == true`) and hidden for lazer/autoplay replays.
+    pub slider_break_counter: SbCounterMode,
     /// Live PP counter (`ArgonPerformancePointsCounter`: int, 250ms roll).
     pp: Rolling,
     /// Whether the live PP counter renders (directly below BPM / Accuracy;
@@ -822,7 +836,7 @@ impl HudState {
             bpm: Rolling::new(),
             bpm_seeded: false,
             judgement_counter: true,
-            slider_break_counter: false,
+            slider_break_counter: SbCounterMode::Auto,
             song_progress: true,
             song_progress_display: 0.0,
             song_progress_last_rt: f64::NEG_INFINITY,
@@ -2448,7 +2462,11 @@ impl HudState {
         const SPACING: f32 = 16.0 * SCALE;
 
         let counts = game.judgement_counts_at(t);
-        let show_sb = self.slider_break_counter && game.classic;
+        let show_sb = match self.slider_break_counter {
+            SbCounterMode::Auto => game.classic,
+            SbCounterMode::On => true,
+            SbCounterMode::Off => false,
+        };
         let mut rows = vec![
             ("GREAT", counts[0], Colour::from_hex(0x66CCFF)),
             ("OK", counts[1], Colour::from_hex(0x88B300)),
@@ -2929,8 +2947,9 @@ impl HudState {
 #[cfg(test)]
 mod tests {
     use super::{
-        ArgonHealthState, LegacyCombo, ARGON_MAIN_BAR_COLOUR, ARGON_MAIN_BAR_GLOW_COLOUR,
-        ARGON_MISS_BAR_END, ARGON_MISS_GLOW_END, ARGON_MISS_GLOW_START,
+        ArgonHealthState, LegacyCombo, SbCounterMode, ARGON_MAIN_BAR_COLOUR,
+        ARGON_MAIN_BAR_GLOW_COLOUR, ARGON_MISS_BAR_END, ARGON_MISS_GLOW_END,
+        ARGON_MISS_GLOW_START,
     };
 
     #[test]
@@ -3604,62 +3623,66 @@ SliderTickRate:1
             .collect();
         assert!(extra.len() >= 12, "expected labels + digits for 4 rows");
 
-        let has_colour = |hex: u32| -> bool {
+        let has_colour = |hex: u32, quads: &[&[crate::draw::Vertex]]| -> bool {
             let target = crate::draw::Colour::from_hex(hex);
-            extra.iter().any(|q| {
+            quads.iter().any(|q| {
                 let c = q[0].color;
                 (c[0] - target.r).abs() < 0.01
                     && (c[1] - target.g).abs() < 0.01
                     && (c[2] - target.b).abs() < 0.01
             })
         };
-        assert!(has_colour(0x66CCFF), "GREAT label colour missing");
-        assert!(has_colour(0x88B300), "OK label colour missing");
-        assert!(has_colour(0xFFCC22), "MEH label colour missing");
-        assert!(has_colour(0xED1121), "MISS label colour missing");
+        assert!(has_colour(0x66CCFF, &extra), "GREAT label colour missing");
+        assert!(has_colour(0x88B300, &extra), "OK label colour missing");
+        assert!(has_colour(0xFFCC22, &extra), "MEH label colour missing");
+        assert!(has_colour(0xED1121, &extra), "MISS label colour missing");
 
         let has_wireframe = extra.iter().any(|q| (q[0].color[3] - 0.25).abs() < 0.02);
         assert!(!has_wireframe, "leading 0.25 wireframe placeholder should be removed");
-        assert!(!has_colour(0xED7787), "SB row should stay hidden by default");
+        assert!(!has_colour(0xED7787, &extra), "SB row should stay hidden by default on non-classic replays");
 
-        // Non-classic still hides SB even when slider_break_counter == true.
-        hud_on.slider_break_counter = true;
-        let mut list_lazer_sb = DrawList::new();
-        hud_on.draw(&game, &assets, &mut list_lazer_sb, &mapper, 2600.0);
-        let extra_lazer: Vec<&[crate::draw::Vertex]> = list_lazer_sb
+        // `SbCounterMode::On` forces SB visible even on non-classic replays.
+        hud_on.slider_break_counter = SbCounterMode::On;
+        let mut list_lazer_on = DrawList::new();
+        hud_on.draw(&game, &assets, &mut list_lazer_on, &mapper, 2600.0);
+        let extra_lazer_on: Vec<&[crate::draw::Vertex]> = list_lazer_on
             .vertices
             .chunks_exact(4)
             .filter(|q| in_centre_left(q))
             .collect();
-        let target_sb = crate::draw::Colour::from_hex(0xED7787);
         assert!(
-            !extra_lazer.iter().any(|q| {
-                let c = q[0].color;
-                (c[0] - target_sb.r).abs() < 0.01
-                    && (c[1] - target_sb.g).abs() < 0.01
-                    && (c[2] - target_sb.b).abs() < 0.01
-            }),
-            "SB row must stay hidden for non-classic games"
+            has_colour(0xED7787, &extra_lazer_on),
+            "SB row (#ED7787) should render when forced On"
         );
 
-        // Classic mode with slider_break_counter == true draws the 5th SB row (#ED7787).
+        // `SbCounterMode::Auto` on classic/stable replay draws the 5th SB row (#ED7787).
         game.classic = true;
+        hud_on.slider_break_counter = SbCounterMode::Auto;
         assert_eq!(game.slider_breaks_at(2600.0), 2);
-        let mut list_classic_sb = DrawList::new();
-        hud_on.draw(&game, &assets, &mut list_classic_sb, &mapper, 2600.0);
-        let extra_classic: Vec<&[crate::draw::Vertex]> = list_classic_sb
+        let mut list_classic_auto = DrawList::new();
+        hud_on.draw(&game, &assets, &mut list_classic_auto, &mapper, 2600.0);
+        let extra_classic_auto: Vec<&[crate::draw::Vertex]> = list_classic_auto
             .vertices
             .chunks_exact(4)
             .filter(|q| in_centre_left(q))
             .collect();
         assert!(
-            extra_classic.iter().any(|q| {
-                let c = q[0].color;
-                (c[0] - target_sb.r).abs() < 0.01
-                    && (c[1] - target_sb.g).abs() < 0.01
-                    && (c[2] - target_sb.b).abs() < 0.01
-            }),
-            "SB row (#ED7787) missing when classic && slider_break_counter"
+            has_colour(0xED7787, &extra_classic_auto),
+            "SB row (#ED7787) missing when classic && SbCounterMode::Auto"
+        );
+
+        // `SbCounterMode::Off` hides SB even on classic/stable replays.
+        hud_on.slider_break_counter = SbCounterMode::Off;
+        let mut list_classic_off = DrawList::new();
+        hud_on.draw(&game, &assets, &mut list_classic_off, &mapper, 2600.0);
+        let extra_classic_off: Vec<&[crate::draw::Vertex]> = list_classic_off
+            .vertices
+            .chunks_exact(4)
+            .filter(|q| in_centre_left(q))
+            .collect();
+        assert!(
+            !has_colour(0xED7787, &extra_classic_off),
+            "SB row should stay hidden when SbCounterMode::Off even on classic replays"
         );
     }
 }

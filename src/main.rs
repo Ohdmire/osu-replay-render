@@ -167,8 +167,10 @@ struct Options {
     bpm: bool,
     /// Whether the Argon Pro live judgement counters render. Default on; `--judgement-counter off` / `--no-judgement-counter` hides it.
     judgement_counter: bool,
-    /// Optional `SB` (sliderbreak) row inside judgement counters for classic/stable replays. Default off; `--sb-counter` enables it.
-    sb_counter: bool,
+    /// `SB` (sliderbreak) row inside judgement counters (`auto | on | off`).
+    /// Default `auto`: auto-enabled for stable/classic replays and hidden
+    /// for lazer/autoplay replays.
+    sb_counter: osu_replay_render::SbCounterMode,
     /// Whether the Argon Pro bottom song progress bar renders. Default on.
     song_progress: bool,
     /// Optional BGM muxed into the output (`--audio [file]`; without a
@@ -312,7 +314,7 @@ struct ConfigJson {
     bpm: Option<bool>,
     judgement_counter: Option<bool>,
     #[serde(alias = "slider_break_counter")]
-    sb_counter: Option<bool>,
+    sb_counter: Option<serde_json::Value>,
     song_progress: Option<bool>,
     audio: Option<String>,
     bg: Option<bool>,
@@ -452,7 +454,19 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
     if let Some(v) = c.pp { opts.pp = v; }
     if let Some(v) = c.bpm { opts.bpm = v; }
     if let Some(v) = c.judgement_counter { opts.judgement_counter = v; }
-    if let Some(v) = c.sb_counter { opts.sb_counter = v; }
+    if let Some(v) = c.sb_counter {
+        opts.sb_counter = match v {
+            serde_json::Value::Bool(true) => osu_replay_render::SbCounterMode::On,
+            serde_json::Value::Bool(false) => osu_replay_render::SbCounterMode::Off,
+            serde_json::Value::String(s) => match s.as_str() {
+                "on" => osu_replay_render::SbCounterMode::On,
+                "off" => osu_replay_render::SbCounterMode::Off,
+                "auto" => osu_replay_render::SbCounterMode::Auto,
+                other => return Err(format!("config sb_counter must be auto, on or off (got {})", other)),
+            },
+            other => return Err(format!("config sb_counter must be auto, on, off or bool (got {})", other)),
+        };
+    }
     if let Some(v) = c.song_progress { opts.song_progress = v; }
     if c.audio.is_some() { opts.audio = c.audio; }
     if let Some(v) = c.bg { opts.bg = v; }
@@ -591,7 +605,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         pp: true,
         bpm: true,
         judgement_counter: true,
-        sb_counter: false,
+        sb_counter: osu_replay_render::SbCounterMode::Auto,
         song_progress: true,
         audio: None,
         bg: true,
@@ -788,10 +802,22 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
                 opts.judgement_counter = false;
             }
             "--sb-counter" | "--slider-break-counter" => {
-                opts.sb_counter = parse_on_off(&args, &mut i, "sb-counter")?;
+                opts.sb_counter = match args.get(i + 1) {
+                    Some(v) if !v.starts_with("--") => {
+                        let v = v.clone();
+                        i += 1;
+                        match v.as_str() {
+                            "on" | "true" | "1" => osu_replay_render::SbCounterMode::On,
+                            "off" | "false" | "0" => osu_replay_render::SbCounterMode::Off,
+                            "auto" => osu_replay_render::SbCounterMode::Auto,
+                            other => return Err(format!("--sb-counter must be auto, on or off (got {})", other)),
+                        }
+                    }
+                    _ => osu_replay_render::SbCounterMode::On,
+                };
             }
             "--no-sb-counter" | "--no-slider-break-counter" => {
-                opts.sb_counter = false;
+                opts.sb_counter = osu_replay_render::SbCounterMode::Off;
             }
             "--song-progress" => {
                 opts.song_progress = parse_on_off(&args, &mut i, "song-progress")?;
