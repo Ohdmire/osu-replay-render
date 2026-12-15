@@ -179,6 +179,127 @@ pub fn break_lighten_at_rate(
     0.3 * if cur.1 { eased } else { 1.0 - eased }
 }
 
+// ---------------------------------------------------------------------------
+// Break overlay (`BreakOverlay` + `RemainingTimeCounter` + `BreakInfo` +
+// `BreakArrows`).
+// ---------------------------------------------------------------------------
+
+const BREAK_MIN_DURATION: f64 = 650.0;
+const BREAK_FADE_DURATION: f64 = 325.0;
+const BREAK_BAR_MAX_WIDTH_FRAC: f32 = 0.3;
+const BREAK_VERTICAL_MARGIN: f32 = 15.0;
+const BREAK_GLOW_ICON_SIZE: f32 = 60.0;
+const BREAK_GLOW_FINAL_X: f32 = 0.22;
+const BREAK_GLOW_OFFSCREEN_X: f32 = 0.6;
+const BREAK_BLUR_ICON_SIZE: f32 = 130.0;
+const BREAK_BLUR_FINAL_X: f32 = 0.38;
+const BREAK_BLUR_OFFSCREEN_X: f32 = 0.7;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BreakOverlayState {
+    pub fade_alpha: f32,
+    pub countdown_secs: i32,
+    pub counter_x: f32,
+    pub info_x: f32,
+    pub adjust_box_frac: f32,
+    pub bar_target: f64,
+    pub glow_arrow_x: f32,
+    pub blur_arrow_x: f32,
+}
+
+/// Evaluate `BreakOverlay` transforms & counter at beatmap clock `t`
+/// (`BreakOverlay.cs:130-174`, `RemainingTimeCounter.cs:27`, `BreakArrows.cs:90-106`).
+pub(crate) fn break_overlay_state_at(breaks: &[(f64, f64)], t: f64) -> Option<BreakOverlayState> {
+    let &(start, end) = breaks
+        .iter()
+        .find(|&&(s, e)| e - s >= BREAK_MIN_DURATION && t >= s && t <= e)?;
+    let period_end = end - BREAK_FADE_DURATION;
+    let period_dur = period_end - start;
+
+    let fade_alpha = if t < period_end {
+        value_at(t, start, start + BREAK_FADE_DURATION, 0.0, 1.0, Easing::Linear) as f32
+    } else {
+        value_at(t, period_end, end, 1.0, 0.0, Easing::Linear) as f32
+    };
+    let counter_x =
+        value_at(t, start, start + BREAK_FADE_DURATION, -50.0, 0.0, Easing::OutQuint) as f32;
+    let info_x =
+        value_at(t, start, start + BREAK_FADE_DURATION, 50.0, 0.0, Easing::OutQuint) as f32;
+    let adjust_box_frac = if t >= period_end {
+        0.0
+    } else {
+        value_at(
+            t,
+            start,
+            start + BREAK_FADE_DURATION,
+            0.0,
+            BREAK_BAR_MAX_WIDTH_FRAC as f64,
+            Easing::OutQuint,
+        ) as f32
+    };
+    let bar_target = if t <= period_end && period_dur > 0.0 {
+        ((period_end - t - BREAK_FADE_DURATION) / period_dur).max(0.0)
+    } else {
+        0.0
+    };
+    let countdown_secs = ((end - t).clamp(0.0, end - start) / 1000.0).ceil() as i32;
+    let glow_arrow_x = if t < period_end {
+        value_at(
+            t,
+            start,
+            start + BREAK_FADE_DURATION,
+            BREAK_GLOW_OFFSCREEN_X as f64,
+            BREAK_GLOW_FINAL_X as f64,
+            Easing::OutQuint,
+        ) as f32
+    } else {
+        value_at(
+            t,
+            period_end,
+            end,
+            BREAK_GLOW_FINAL_X as f64,
+            BREAK_GLOW_OFFSCREEN_X as f64,
+            Easing::OutQuint,
+        ) as f32
+    };
+    let blur_arrow_x = if t < period_end {
+        value_at(
+            t,
+            start,
+            start + BREAK_FADE_DURATION,
+            BREAK_BLUR_OFFSCREEN_X as f64,
+            BREAK_BLUR_FINAL_X as f64,
+            Easing::OutQuint,
+        ) as f32
+    } else {
+        value_at(
+            t,
+            period_end,
+            end,
+            BREAK_BLUR_FINAL_X as f64,
+            BREAK_BLUR_OFFSCREEN_X as f64,
+            Easing::OutQuint,
+        ) as f32
+    };
+
+    Some(BreakOverlayState {
+        fade_alpha,
+        countdown_secs,
+        counter_x,
+        info_x,
+        adjust_box_frac,
+        bar_target,
+        glow_arrow_x,
+        blur_arrow_x,
+    })
+}
+
+/// `FormatUtils.FormatAccuracy` (`Accuracy.FloorToDecimalDigits(4)` -> `0.00%`).
+pub(crate) fn format_break_accuracy(accuracy: f64) -> String {
+    let pct = (accuracy.clamp(0.0, 1.0) * 10000.0).floor() / 100.0;
+    format!("{pct:.2}%")
+}
+
 /// `getFadeOutParameters` default (circle) case: linear fade to zero over
 /// `preempt * 0.3`, starting `fade_in` after the lifetime start — the object
 /// is fully invisible for the last 30% of its preempt. `fade_in` is the
@@ -1741,6 +1862,10 @@ pub struct SceneState {
     /// `[General] LetterboxInBreaks`。休息段在故事板之上、物件之下盖
     /// 上下各 12.5% 的黑边（`LetterboxOverlay`）。
     pub letterbox_in_breaks: bool,
+    /// `BreakOverlay`（休息段倒计时、进度条、Current Progress 与双侧箭头）。
+    pub break_overlay: bool,
+    break_bar_width: f64,
+    break_bar_initialized: bool,
     /// 只渲染背景 + storyboard(音频/判定照常):跳过 note/滑条/转盘/
     /// 跟随�?判定动画/光标等全�?gameplay 元素(壁纸"纯画�?模式)�?
     pub gameplay_hidden: bool,
@@ -1813,6 +1938,9 @@ impl SceneState {
             hit_animations: true,
             break_lighten: true,
             letterbox_in_breaks: game.letterbox_in_breaks,
+            break_overlay: true,
+            break_bar_width: 0.0,
+            break_bar_initialized: false,
             results_at: None,
             results_style: crate::results::ResultsStyle::Lazer,
             results_fade_frames: 0,
@@ -1866,6 +1994,8 @@ impl SceneState {
         self.trail.clear();
         self.cursor_expand = 1.0;
         self.fl_initialized = false;
+        self.break_bar_width = 0.0;
+        self.break_bar_initialized = false;
     }
 
     pub fn build_frame(
@@ -2123,6 +2253,12 @@ impl SceneState {
         // 屏幕上会和结算页互相打架,进结算即消失。
         if !is_results {
             self.hud.draw(game, assets, list, &self.mapper, t);
+            let break_dt = if self.last_t.is_finite() {
+                (t - self.last_t).abs()
+            } else {
+                0.0
+            };
+            self.draw_break_overlay(game, assets, list, t, break_dt);
         }
 
         if self.show_cursor {
@@ -2367,6 +2503,181 @@ impl SceneState {
                     let col = Colour::WHITE.opacity(0.1 * fade);
                     list.ring(pos, radius, thickness, col, col, Blend::Additive);
                 }
+            }
+        }
+    }
+
+    fn draw_break_overlay(
+        &mut self,
+        game: &GameData,
+        assets: &Assets,
+        list: &mut DrawList,
+        t: f64,
+        dt: f64,
+    ) {
+        let state = break_overlay_state_at(&game.breaks, t);
+        let bar_target = state.map(|s| s.bar_target).unwrap_or(0.0);
+        if !self.break_bar_initialized {
+            self.break_bar_width = bar_target;
+            self.break_bar_initialized = true;
+        } else {
+            self.break_bar_width = damp_half(self.break_bar_width, bar_target, 40.0, dt.abs());
+        }
+
+        if !self.break_overlay || !self.hud.visible {
+            return;
+        }
+        let Some(st) = state else { return };
+        if st.fade_alpha <= 0.001 {
+            return;
+        }
+
+        let m = &self.mapper;
+        let v = m.virt;
+        let cx = m.screen_w * 0.5;
+        let cy = m.screen_h * 0.5;
+        let alpha = st.fade_alpha;
+
+        // 1. Center shadow backdrop (`BreakOverlay.cs:58-71`).
+        list.edge_shadow_rrect(
+            [cx, cy],
+            [40.0 * v, 2.0 * v],
+            2.0 * v,
+            260.0 * v,
+            0.0,
+            Colour::rgb(0.2, 0.2, 0.2).opacity(0.8 * alpha),
+        );
+
+        // 2. Center remaining time pill (`BreakOverlay.cs:82-97, 137-138`).
+        let bar_w = st.adjust_box_frac * m.screen_w * (self.break_bar_width as f32).clamp(0.0, 1.0);
+        let bar_h = (8.0 * v).min(bar_w);
+        if bar_w > 0.5 {
+            let col = Colour::WHITE.opacity(alpha);
+            if bar_w <= bar_h {
+                list.disc([cx, cy], bar_w * 0.5, col, col, Blend::Alpha);
+            } else {
+                let r = bar_h * 0.5;
+                list.capsule([cx - bar_w * 0.5 + r, cy], [cx + bar_w * 0.5 - r, cy], r, col, Blend::Alpha);
+            }
+        }
+
+        // 3. Countdown seconds (`RemainingTimeCounter`: `OsuFont.Numeric` size 33).
+        let count_text = st.countdown_secs.to_string();
+        let count_size = 33.0 * v;
+        let (_cw, ctop, cbot) = crate::draw::ttf_measure(assets.venera, &count_text, count_size, 0.0);
+        let count_cy = cy - BREAK_VERTICAL_MARGIN * v - (cbot - ctop) * 0.5;
+        draw_ttf_text(
+            list,
+            assets.atlas,
+            assets.venera,
+            false,
+            &count_text,
+            [cx + st.counter_x * v, count_cy],
+            count_size,
+            Colour::WHITE.opacity(alpha),
+            0.0,
+            Blend::Alpha,
+        );
+
+        // 4. `BreakInfo` (`CURRENT PROGRESS`, `Accuracy`, `Grade`).
+        let mut accuracy = 1.0f64;
+        for ev in &game.score_events {
+            if ev.time > t {
+                break;
+            }
+            accuracy = ev.accuracy;
+        }
+        let misses = game
+            .events
+            .iter()
+            .filter(|e| e.time <= t && e.result == HitResult::Miss)
+            .count() as i64;
+        let rank = crate::results::Rank::from_score(accuracy, misses, game.hidden || game.flashlight);
+
+        let info_cx = cx + st.info_x * v;
+        let mut cur_y = cy + BREAK_VERTICAL_MARGIN * v;
+
+        let title_size = 15.0 * v;
+        let (_tw, ttop, tbot) =
+            crate::draw::ttf_measure(assets.bold, "CURRENT PROGRESS", title_size, 0.0);
+        let title_h = (tbot - ttop).max(title_size * 0.75);
+        draw_ttf_text(
+            list,
+            assets.atlas,
+            assets.bold,
+            true,
+            "CURRENT PROGRESS",
+            [info_cx, cur_y + title_h * 0.5],
+            title_size,
+            Colour::WHITE.opacity(alpha),
+            0.0,
+            Blend::Alpha,
+        );
+        cur_y += title_h + 5.0 * v;
+
+        let row_size = 17.0 * v;
+        let row_margin = 2.0 * v;
+        let yellow = Colour::from_hex(0xFFCC22).opacity(alpha);
+        let yellow_light = Colour::from_hex(0xFFDD55).opacity(alpha);
+        let rows = [
+            ("Accuracy", format_break_accuracy(accuracy)),
+            ("Grade", rank.description().to_string()),
+        ];
+        for (label, val) in &rows {
+            let (lw, ltop, lbot) = crate::draw::ttf_measure(assets.regular, label, row_size, 0.0);
+            let (vw, vtop, vbot) = crate::draw::ttf_measure(assets.bold, val, row_size, 0.0);
+            let row_h = (lbot - ltop).max(vbot - vtop).max(row_size);
+            let row_cy = cur_y + row_h * 0.5;
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.regular,
+                false,
+                label,
+                [info_cx - row_margin - lw * 0.5, row_cy],
+                row_size,
+                yellow,
+                0.0,
+                Blend::Alpha,
+            );
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.bold,
+                true,
+                val,
+                [info_cx + row_margin + vw * 0.5, row_cy],
+                row_size,
+                yellow_light,
+                0.0,
+                Blend::Alpha,
+            );
+            cur_y += row_h + 2.0 * v;
+        }
+
+        // 5. `BreakArrows` (`GlowIcon` inner + `BlurredIcon` outer, `BlueLighter = #DDFFFF`).
+        let glow_col = Colour::from_hex(0xDDFFFF);
+        let g_size = BREAK_GLOW_ICON_SIZE * v;
+        let g_thick = g_size * (48.0 / 512.0);
+        let g_left_x = cx - st.glow_arrow_x * m.screen_w - g_size * 0.5;
+        let g_right_x = cx + st.glow_arrow_x * m.screen_w + g_size * 0.5;
+        for (px, rot) in [(g_left_x, 0.0f32), (g_right_x, 180.0f32)] {
+            for (extra_t, ga) in [(18.0 * v, 0.08f32), (10.0 * v, 0.16), (4.0 * v, 0.28)] {
+                let c = glow_col.opacity(ga * alpha);
+                draw_chevron(list, [px, cy], rot, g_size, g_thick + extra_t, c, c, Blend::Additive);
+            }
+            let wc = Colour::WHITE.opacity(alpha);
+            draw_chevron(list, [px, cy], rot, g_size, g_thick, wc, wc, Blend::Alpha);
+        }
+
+        let b_size = BREAK_BLUR_ICON_SIZE * v;
+        let b_thick = b_size * (48.0 / 512.0);
+        let b_left_x = cx - st.blur_arrow_x * m.screen_w - b_size * 0.5;
+        let b_right_x = cx + st.blur_arrow_x * m.screen_w + b_size * 0.5;
+        for (px, rot) in [(b_left_x, 0.0f32), (b_right_x, 180.0f32)] {
+            for (extra_t, ga) in [(42.0 * v, 0.04f32), (28.0 * v, 0.08), (16.0 * v, 0.14), (6.0 * v, 0.22)] {
+                let c = glow_col.opacity(ga * 0.7 * alpha);
+                draw_chevron(list, [px, cy], rot, b_size, b_thick + extra_t, c, c, Blend::Additive);
             }
         }
     }
@@ -7846,6 +8157,165 @@ SliderTickRate:1
         let mut l_done = DrawList::new();
         scene.build_frame(&game, &assets, &mk_snap(12700.0), &mut l_done);
         assert_eq!(count_smoke_quads(&l_done), 0);
+    }
+
+    #[test]
+    fn break_overlay_timing_curves_and_countdown() {
+        // Short break (< 650ms): no overlay.
+        assert!(break_overlay_state_at(&[(1000.0, 1649.0)], 1300.0).is_none());
+
+        // Boundary break (exact 650ms): fades in [1000..1325), fades out [1325..1650].
+        let b650 = break_overlay_state_at(&[(1000.0, 1650.0)], 1162.5).expect("650ms break has effect");
+        assert!((b650.fade_alpha - 0.5).abs() < 1e-5);
+        assert_eq!(b650.bar_target, 0.0);
+
+        // 3500ms break [10000, 13500]: period = [10000, 13175], period_dur = 3175.
+        let breaks = [(10000.0, 13500.0)];
+        let s0 = break_overlay_state_at(&breaks, 10000.0).unwrap();
+        assert_eq!(s0.fade_alpha, 0.0);
+        assert_eq!(s0.countdown_secs, 4); // ceil(3.5) = 4
+        assert!((s0.counter_x - (-50.0)).abs() < 1e-4);
+        assert!((s0.info_x - 50.0).abs() < 1e-4);
+        assert_eq!(s0.adjust_box_frac, 0.0);
+        assert!((s0.bar_target - (3175.0 - 325.0) / 3175.0).abs() < 1e-6);
+        assert!((s0.glow_arrow_x - 0.6).abs() < 1e-5);
+        assert!((s0.blur_arrow_x - 0.7).abs() < 1e-5);
+
+        // Fade-in midpoint (t = 10162.5): alpha 0.5, OutQuint ease.
+        let s_in = break_overlay_state_at(&breaks, 10162.5).unwrap();
+        assert!((s_in.fade_alpha - 0.5).abs() < 1e-5);
+        let q5 = Easing::OutQuint.apply(0.5) as f32;
+        assert!((s_in.counter_x - (-50.0 * (1.0 - q5))).abs() < 1e-3);
+        assert!((s_in.info_x - (50.0 * (1.0 - q5))).abs() < 1e-3);
+        assert!((s_in.adjust_box_frac - 0.3 * q5).abs() < 1e-5);
+        assert!((s_in.glow_arrow_x - (0.6 + (0.22 - 0.6) * q5)).abs() < 1e-5);
+        assert!((s_in.blur_arrow_x - (0.7 + (0.38 - 0.7) * q5)).abs() < 1e-5);
+
+        // Full fade-in reached at t = 10325; countdown transitions 4 -> 3 -> 2 -> 1 -> 0.
+        let s_full = break_overlay_state_at(&breaks, 10325.0).unwrap();
+        assert!((s_full.fade_alpha - 1.0).abs() < 1e-5);
+        assert!((s_full.counter_x).abs() < 1e-5);
+        assert!((s_full.info_x).abs() < 1e-5);
+        assert!((s_full.adjust_box_frac - 0.3).abs() < 1e-5);
+        assert!((s_full.glow_arrow_x - 0.22).abs() < 1e-5);
+        assert!((s_full.blur_arrow_x - 0.38).abs() < 1e-5);
+
+        assert_eq!(break_overlay_state_at(&breaks, 10500.0).unwrap().countdown_secs, 3);
+        assert_eq!(break_overlay_state_at(&breaks, 11500.0).unwrap().countdown_secs, 2);
+        assert_eq!(break_overlay_state_at(&breaks, 12500.0).unwrap().countdown_secs, 1);
+        assert_eq!(break_overlay_state_at(&breaks, 13500.0).unwrap().countdown_secs, 0);
+
+        // Bar reaches 0 target at period_end - 325 = 12850, and adjust_box_frac snaps to 0 at period_end = 13175.
+        assert_eq!(break_overlay_state_at(&breaks, 12850.0).unwrap().bar_target, 0.0);
+        let s_out = break_overlay_state_at(&breaks, 13337.5).unwrap();
+        assert!((s_out.fade_alpha - 0.5).abs() < 1e-5);
+        assert_eq!(s_out.adjust_box_frac, 0.0);
+        assert!((s_out.glow_arrow_x - (0.22 + (0.6 - 0.22) * q5)).abs() < 1e-5);
+        assert!((s_out.blur_arrow_x - (0.38 + (0.7 - 0.38) * q5)).abs() < 1e-5);
+
+        assert_eq!(format_break_accuracy(0.899999), "89.99%");
+        assert_eq!(format_break_accuracy(1.0), "100.00%");
+    }
+
+    #[test]
+    fn break_overlay_renders_above_hud_and_below_cursor_with_damped_bar() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[Events]
+2,5000,9000
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,4000,1,0,0:0:0:0:
+300,200,10000,1,0,0:0:0:0:
+";
+        let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        // Verify Venera-500 carries countdown digits '0'..='9'.
+        for d in ["0", "1", "2", "3", "4", "9"] {
+            assert!(
+                crate::draw::ttf_measure(&fonts.venera, d, 33.0, 0.0).0 > 0.0,
+                "venera must have glyph width for {d}"
+            );
+        }
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mut scene = SceneState::new(&game, 1280, 720);
+        let mk_snap = |t: f64| crate::game::FrameSnap {
+            time: t,
+            cursor: osu_parse::vec2::Vec2::new(256.0, 192.0),
+            left: false,
+            right: false,
+            smoke: false,
+            sliders: vec![],
+            spinners: vec![],
+        };
+        let shadow_idx = |list: &DrawList| -> Option<usize> {
+            list.vertices
+                .chunks_exact(4)
+                .position(|q| (q[0].aux[0] - crate::draw::MODE_RRECT_SHADOW).abs() < 1e-4)
+        };
+
+        // Outside break (t = 4000): no break shadow backdrop.
+        let mut l_pre = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(4000.0), &mut l_pre);
+        assert!(shadow_idx(&l_pre).is_none());
+
+        // Enter break [5000, 9000] step-by-step: verify damped bar & layering (above HUD, below cursor).
+        let mut l_b0 = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(5000.0), &mut l_b0);
+        assert!(shadow_idx(&l_b0).is_none(), "t=5000 has fade_alpha=0 so shadow not emitted");
+
+        let mut l_mid = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(5325.0), &mut l_mid);
+        let sh_pos = shadow_idx(&l_mid).expect("break shadow backdrop must emit during break");
+        assert!(scene.break_bar_width > 0.5 && scene.break_bar_width < 1.0);
+        // Cursor is the very last group in DrawList (`list.vertices.len() / 4`), so break shadow is strictly before cursor.
+        assert!(sh_pos < l_mid.vertices.len() / 4 - 4);
+
+        let w_early = scene.break_bar_width;
+        let mut l_late = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(8000.0), &mut l_late);
+        assert!(
+            scene.break_bar_width < w_early,
+            "bar must shrink over break: {} < {}",
+            scene.break_bar_width,
+            w_early
+        );
+
+        // HUD hidden disables BreakOverlay cleanly.
+        scene.hud.visible = false;
+        let mut l_no_hud = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(7000.0), &mut l_no_hud);
+        assert!(shadow_idx(&l_no_hud).is_none());
+
+        // After break (t = 9050): BreakOverlay gone.
+        scene.hud.visible = true;
+        let mut l_post = DrawList::new();
+        scene.build_frame(&game, &assets, &mk_snap(9050.0), &mut l_post);
+        assert!(shadow_idx(&l_post).is_none());
     }
 }
 

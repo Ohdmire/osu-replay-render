@@ -834,6 +834,28 @@ impl GameData {
         };
         (base - 30.0).clamp(0.0, len)
     }
+
+    /// Uninherited beatmap BPM at beatmap time `t` (`ControlPointInfo.TimingPointAt`).
+    /// Falls back to the first timing point before its start time; `0.0` if none exist.
+    pub fn base_bpm_at(&self, t: f64) -> f64 {
+        let Some(first) = self.timing_points.first() else {
+            return 0.0;
+        };
+        let idx = self.timing_points.partition_point(|p| p.time <= t);
+        let tp = if idx == 0 { first } else { &self.timing_points[idx - 1] };
+        if tp.beat_length.is_finite() && tp.beat_length > 0.0 {
+            60_000.0 / tp.beat_length
+        } else {
+            0.0
+        }
+    }
+
+    /// Effective gameplay BPM at beatmap time `t` (`base_bpm_at(t) * rate`),
+    /// matching osu!lazer `BPMCounter` (`TimingPointAt(t).BPM * GetTrueGameplayRate()`).
+    pub fn bpm_at(&self, t: f64) -> f64 {
+        let rate = if self.rate.is_finite() && self.rate > 0.0 { self.rate } else { 1.0 };
+        self.base_bpm_at(t) * rate
+    }
 }
 
 /// 完整渲染:判定引擎的快照从「首物件时间 − 抢先量」才开始,谱面前奏
@@ -2055,6 +2077,11 @@ pub fn health_at(game: &GameData, t: f64) -> f64 {
     osu_replay_judge::health::health_at(&game.health, t)
 }
 
+/// Effective gameplay BPM at beatmap time `t` (with DT/HT rate applied).
+pub fn bpm_at(game: &GameData, t: f64) -> f64 {
+    game.bpm_at(t)
+}
+
 /// Re-map object colours through a loaded skin's combo colours
 /// (`SkinComboColourLookup`). Default (`force == false`, lazer's
 /// "Beatmap skins" player setting on): the beatmap's `[Colours]` win —
@@ -2860,5 +2887,55 @@ SliderTickRate:1
         assert_eq!(events[1].counts, [1, 1, 1]);
         assert_eq!(events[2].time, 20000.0);
         assert_eq!(events[2].counts, [1, 1, 2]);
+    }
+
+    #[test]
+    fn bpm_at_handles_redlines_pre_first_point_and_rate_mods() {
+        use osu_replay_judge::mods::legacy_bits;
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+1000,500,4,1,0,100,1,0
+5000,250,4,1,0,100,1,0
+
+[HitObjects]
+256,192,2000,1,0,0:0:0:0:
+";
+        let mut nm = load_autoplay_content(map, 0, false, false).unwrap();
+        // Before first timing point: falls back to first (120 BPM).
+        assert!((nm.base_bpm_at(0.0) - 120.0).abs() < 1e-6);
+        assert!((nm.bpm_at(0.0) - 120.0).abs() < 1e-6);
+        assert!((bpm_at(&nm, 1000.0) - 120.0).abs() < 1e-6);
+        assert!((nm.bpm_at(4999.0) - 120.0).abs() < 1e-6);
+        // After second redline (250 ms/beat = 240 BPM).
+        assert!((nm.base_bpm_at(5000.0) - 240.0).abs() < 1e-6);
+        assert!((bpm_at(&nm, 8000.0) - 240.0).abs() < 1e-6);
+
+        // DT (rate 1.5) and HT (rate 0.75) scale effective BPM.
+        let dt = load_autoplay_content(map, legacy_bits::DOUBLETIME, false, false).unwrap();
+        assert!((dt.base_bpm_at(1000.0) - 120.0).abs() < 1e-6);
+        assert!((dt.bpm_at(1000.0) - 180.0).abs() < 1e-6);
+        assert!((bpm_at(&dt, 5000.0) - 360.0).abs() < 1e-6);
+
+        let ht = load_autoplay_content(map, legacy_bits::HALFTIME, false, false).unwrap();
+        assert!((ht.bpm_at(1000.0) - 90.0).abs() < 1e-6);
+        assert!((ht.bpm_at(5000.0) - 180.0).abs() < 1e-6);
+
+        // Empty timing_points returns 0.0 cleanly.
+        nm.timing_points.clear();
+        assert_eq!(nm.base_bpm_at(2000.0), 0.0);
+        assert_eq!(nm.bpm_at(2000.0), 0.0);
     }
 }

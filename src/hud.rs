@@ -645,6 +645,159 @@ pub(crate) fn legacy_key_state_at(transitions: &[KeyTransition], t: f64, rate: f
     (pressed, scale as f32, count, name_alpha, count_alpha)
 }
 
+/// Visual style for the Argon Pro bottom song progress bar (`ArgonSongProgress`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SongProgressStyle {
+    /// Default: Argon Pro progress bar + smooth difficulty/density mountain area graph
+    /// above the bar (uses `rosu-pp` strain curves when present, falls back to hit-object
+    /// density), coloured with osu!'s star-difficulty spectrum.
+    #[default]
+    DifficultyGraph,
+    /// Minimalist 10px Argon pill segmented into a difficulty/density colour heatmap.
+    DensityHeatmap,
+    /// 1:1 osu!lazer `ArgonSongProgress`: Gray(0.2)@0.3 track, Gray(0.9) fill, and
+    /// 200-bucket 5-tier additive `ArgonSongProgressGraph` inside the bar.
+    ArgonClassic,
+}
+
+const SONG_PROGRESS_BUCKETS: usize = 200;
+
+pub(crate) struct SongProgressCache {
+    objects_ptr: usize,
+    objects_len: usize,
+    strain_len: usize,
+    pub(crate) first_hit: f64,
+    pub(crate) last_hit: f64,
+    pub(crate) classic_tiers: [u8; SONG_PROGRESS_BUCKETS],
+    pub(crate) intensity: [f32; SONG_PROGRESS_BUCKETS],
+    pub(crate) colours: [Colour; SONG_PROGRESS_BUCKETS],
+    #[allow(dead_code)]
+    pub(crate) uses_strain: bool,
+}
+
+fn sample_strain_curve(pts: &[(f64, f64)], t: f64) -> f64 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    if t < pts[0].0 || t > pts[pts.len() - 1].0 {
+        return 0.0;
+    }
+    let idx = pts.partition_point(|p| p.0 <= t);
+    if idx == 0 {
+        return pts[0].1;
+    }
+    if idx >= pts.len() {
+        return pts[pts.len() - 1].1;
+    }
+    let a = pts[idx - 1];
+    let b = pts[idx];
+    let span = b.0 - a.0;
+    if span <= 0.0 {
+        return b.1;
+    }
+    let f = ((t - a.0) / span).clamp(0.0, 1.0);
+    a.1 + (b.1 - a.1) * f
+}
+
+pub(crate) fn build_song_progress_cache(game: &GameData) -> SongProgressCache {
+    let first_hit = game.objects.first().map(|o| o.start_time).unwrap_or(0.0);
+    let last_hit = game
+        .objects
+        .iter()
+        .map(|o| o.end_time)
+        .fold(first_hit, f64::max);
+    let span = (last_hit - first_hit).max(1.0);
+
+    // Classic density tiers (`ArgonSongProgressGraph.cs:30-55` + `SegmentedGraph.cs:96-119`).
+    let mut raw_density = [0u32; SONG_PROGRESS_BUCKETS];
+    let interval = (last_hit - first_hit + 1.0) / SONG_PROGRESS_BUCKETS as f64;
+    for o in &game.objects {
+        let start_i = (((o.start_time - first_hit) / interval) as isize)
+            .clamp(0, (SONG_PROGRESS_BUCKETS - 1) as isize) as usize;
+        let end_i = (((o.end_time.max(o.start_time) - first_hit) / interval) as isize)
+            .clamp(start_i as isize, (SONG_PROGRESS_BUCKETS - 1) as isize) as usize;
+        for slot in &mut raw_density[start_i..=end_i] {
+            *slot += 1;
+        }
+    }
+    let max_d = raw_density.iter().copied().max().unwrap_or(0).max(1) as f32;
+    let mut classic_tiers = [0u8; SONG_PROGRESS_BUCKETS];
+    for (i, &d) in raw_density.iter().enumerate() {
+        classic_tiers[i] = ((d as f32 / max_d) * 5.0).floor().min(5.0) as u8;
+    }
+
+    // Difficulty (rosu-pp strains) vs fallback hit-object density curve.
+    let uses_strain = game.strain_aim_pts.len() > 1 || game.strain_speed_pts.len() > 1;
+    let mut raw = [0.0f32; SONG_PROGRESS_BUCKETS];
+    if uses_strain {
+        for (i, slot) in raw.iter_mut().enumerate() {
+            let t_i = first_hit + ((i as f64 + 0.5) / SONG_PROGRESS_BUCKETS as f64) * span;
+            let aim = sample_strain_curve(&game.strain_aim_pts, t_i);
+            let spd = sample_strain_curve(&game.strain_speed_pts, t_i);
+            let rd = sample_strain_curve(&game.strain_reading_pts, t_i);
+            *slot = (aim + spd + 0.35 * rd).max(0.0) as f32;
+        }
+    } else {
+        for (i, &d) in raw_density.iter().enumerate() {
+            raw[i] = d as f32;
+        }
+    }
+
+    // Single 3-tap [0.25, 0.5, 0.25] smoothing pass for a continuous mountain silhouette.
+    let mut smoothed = [0.0f32; SONG_PROGRESS_BUCKETS];
+    for i in 0..SONG_PROGRESS_BUCKETS {
+        let prev = if i > 0 { raw[i - 1] } else { 0.0 };
+        let cur = raw[i];
+        let next = if i + 1 < SONG_PROGRESS_BUCKETS { raw[i + 1] } else { 0.0 };
+        smoothed[i] = 0.25 * prev + 0.5 * cur + 0.25 * next;
+    }
+    let max_v = smoothed.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+    let peak_stars = if uses_strain && game.stars.is_finite() && game.stars > 0.0 {
+        (game.stars as f32 * 1.15).clamp(2.0, 12.0)
+    } else {
+        6.8
+    };
+
+    let mut intensity = [0.0f32; SONG_PROGRESS_BUCKETS];
+    let mut colours = [Colour::WHITE; SONG_PROGRESS_BUCKETS];
+    for i in 0..SONG_PROGRESS_BUCKETS {
+        let norm = (smoothed[i] / max_v).clamp(0.0, 1.0);
+        intensity[i] = norm.powf(0.85);
+        let local_stars = (0.8 + norm * (peak_stars - 0.8)) as f64;
+        let mut col = crate::results::star_colour(local_stars);
+        let t_i = first_hit + ((i as f64 + 0.5) / SONG_PROGRESS_BUCKETS as f64) * span;
+        if game.kiai_ranges.iter().any(|&(ks, ke)| t_i >= ks && t_i <= ke) {
+            col = col.lighten(0.12);
+        }
+        colours[i] = col;
+    }
+
+    SongProgressCache {
+        objects_ptr: game.objects.as_ptr() as usize,
+        objects_len: game.objects.len(),
+        strain_len: game.strain_aim_pts.len() + game.strain_speed_pts.len(),
+        first_hit,
+        last_hit,
+        classic_tiers,
+        intensity,
+        colours,
+        uses_strain,
+    }
+}
+
+/// `SongProgressInfo.formatTime` (`-?M:SS`).
+pub(crate) fn format_song_time(ms: f64) -> String {
+    let neg = ms < 0.0;
+    let total_secs = (ms.abs() / 1000.0).floor() as u64;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if neg {
+        format!("-{mins}:{secs:02}")
+    } else {
+        format!("{mins}:{secs:02}")
+    }
+}
+
 pub struct HudState {
     /// Whether the whole gameplay HUD (score/acc/combo/health/UR bar/key
     /// overlay/PP counter) renders. Default on; `--no-hud` turns it off.
@@ -656,6 +809,20 @@ pub struct HudState {
     /// Whether the live PP counter renders (lazer's legacy-skin HUD ships
     /// no PP counter; the renderer shows it for every skin by default).
     pub pp_display: bool,
+    /// Live BPM counter (`TimingPointAt(t).BPM * rate`): int, 250ms roll,
+    /// rendered directly below PP (or Accuracy when PP is hidden). Default on.
+    pub bpm_display: bool,
+    bpm: Rolling,
+    bpm_seeded: bool,
+    /// Argon Pro bottom song progress bar (`ArgonSongProgress`). Default on
+    /// when not using the legacy top-right song progress pie.
+    pub song_progress: bool,
+    /// Visual style of the Argon Pro bottom song progress bar.
+    pub song_progress_style: SongProgressStyle,
+    song_progress_display: f64,
+    song_progress_last_rt: f64,
+    song_progress_cache: Option<SongProgressCache>,
+    ur_bar_y: f32,
     /// Displayed combo digits (`RollingCounter<int>`: 250ms OutQuad roll).
     combo_roll: Rolling,
     combo_scale_anim: Option<(f64, f64, f64, f64, Easing)>,
@@ -737,6 +904,15 @@ impl HudState {
             acc: Rolling::with_initial(100.0),
             pp: Rolling::new(),
             pp_display: true,
+            bpm_display: true,
+            bpm: Rolling::new(),
+            bpm_seeded: false,
+            song_progress: true,
+            song_progress_style: SongProgressStyle::DifficultyGraph,
+            song_progress_display: 0.0,
+            song_progress_last_rt: f64::NEG_INFINITY,
+            song_progress_cache: None,
+            ur_bar_y: 736.0,
             combo_roll: Rolling::new(),
             combo_scale_anim: None,
             combo_scale_now: 1.0,
@@ -948,6 +1124,67 @@ impl HudState {
             );
         }
 
+        // --- BPM counter (top-right column, right below PP / Accuracy) ---------
+        if self.bpm_display && !game.timing_points.is_empty() {
+            let v = m.virt;
+            let live_bpm = game.bpm_at(t).round();
+            if !self.bpm_seeded
+                || (self.song_progress_last_rt.is_finite()
+                    && (rt < self.song_progress_last_rt - 100.0
+                        || rt - self.song_progress_last_rt > 500.0))
+            {
+                self.bpm = Rolling::with_initial(live_bpm);
+                self.bpm_seeded = true;
+            } else {
+                self.bpm.set(live_bpm, rt);
+                self.bpm.update(rt);
+            }
+
+            let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * 0.8 * v };
+            let pp_offset = if self.pp_display && !game.pp_events.is_empty() {
+                10.0 + COUNTER_BOX * 0.8
+            } else {
+                0.0
+            };
+            let (right, top) = if legacy_acc {
+                (
+                    m.screen_w - 17.0 * v,
+                    m.virt([0.0, self.l_score_h + 9.0 + self.l_acc_h + 10.0 + pp_offset])[1],
+                )
+            } else {
+                (
+                    m.screen_w - 20.0 * v,
+                    m.virt([0.0, 20.0 + COUNTER_BOX + 10.0 + pp_offset])[1],
+                )
+            };
+            let text = format!("{}", self.bpm.display.round().max(0.0) as i64);
+            cd.draw_right(
+                list,
+                &text,
+                right,
+                top + cd.k() * TEX_BOX * 0.5,
+                1.0,
+                Colour::WHITE,
+                Blend::Alpha,
+            );
+
+            let label_size = 12.0 * v;
+            let (lw, _ltop, _lbottom) = ttf_measure(assets.bold, "BPM", label_size, 0.0);
+            let label_right = right - cd.run_width(&text, 1.0) - 2.5 * v;
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.bold,
+                true,
+                "BPM",
+                [label_right - lw * 0.5, top + 4.0 * v],
+                label_size,
+                Colour::from_hex(0x99DDFF),
+                0.0,
+                Blend::Alpha,
+            );
+        }
+
         // --- Combo counter (bottom-left, scale 1.3) --------------------------------
         // ArgonComboCounter: newScale = clamp(current * (increase ? 1.1 :
         // 0.8), 0.6, 1.4), then ScaleTo(1, 500/2000, OutQuint). `current` is
@@ -1139,6 +1376,8 @@ impl HudState {
                     list.quad_gradient(&pts, [colour; 4], Blend::Alpha);
                 }
             }
+        } else if self.song_progress && !game.objects.is_empty() {
+            self.draw_argon_song_progress(game, assets, list, m, t, rt);
         }
         // --- Mods (`HUDOverlay.ModDisplay`, top-right, under the counters) --
         // Replay playback keeps the row up (`replayLoaded` fades it in and
@@ -1157,6 +1396,11 @@ impl HudState {
 
         // --- Unstable rate bar (skin style, bottom centre) ------------------------
         if self.ur_bar {
+            self.ur_bar_y = if !legacy_acc && self.song_progress && !game.objects.is_empty() {
+                716.0
+            } else {
+                736.0
+            };
             self.draw_ur_bar(game, assets, list, m, t, rate);
         }
 
@@ -1173,6 +1417,276 @@ impl HudState {
                 self.draw_key_overlay(game, assets, list, m, t, rate);
             }
         }
+        self.song_progress_last_rt = rt;
+    }
+
+    fn draw_argon_song_progress(
+        &mut self,
+        game: &GameData,
+        assets: &Assets,
+        list: &mut DrawList,
+        m: &Mapper,
+        t: f64,
+        rt: f64,
+    ) {
+        let obj_ptr = game.objects.as_ptr() as usize;
+        let obj_len = game.objects.len();
+        let strain_len = game.strain_aim_pts.len() + game.strain_speed_pts.len();
+        let needs_rebuild = match self.song_progress_cache.as_ref() {
+            Some(c) => {
+                c.objects_ptr != obj_ptr || c.objects_len != obj_len || c.strain_len != strain_len
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            self.song_progress_cache = Some(build_song_progress_cache(game));
+        }
+
+        let (first_hit, last_hit, classic_tiers, intensity, colours) = {
+            let c = self.song_progress_cache.as_ref().unwrap();
+            (c.first_hit, c.last_hit, c.classic_tiers, c.intensity, c.colours)
+        };
+
+        let raw_progress = if t < first_hit || last_hit <= first_hit {
+            0.0
+        } else {
+            ((t - first_hit) / (last_hit - first_hit)).clamp(0.0, 1.0)
+        };
+        let dt_rt = if self.song_progress_last_rt.is_finite() {
+            rt - self.song_progress_last_rt
+        } else {
+            f64::INFINITY
+        };
+        if dt_rt < 0.0 || dt_rt > 250.0 {
+            self.song_progress_display = raw_progress;
+        } else {
+            let alpha = (dt_rt / 40.0).clamp(0.0, 1.0);
+            self.song_progress_display += (raw_progress - self.song_progress_display) * alpha;
+        }
+
+        let v = m.virt;
+        let bar_w = m.screen_w * 0.9;
+        let x0 = (m.screen_w - bar_w) * 0.5;
+        let x1 = x0 + bar_w;
+        let y_bottom = m.screen_h - 10.0 * v;
+        let p = (self.song_progress_display as f32).clamp(0.0, 1.0);
+        let x_play = x0 + bar_w * p;
+
+        let song_len = (last_hit - first_hit).max(0.0);
+        let elapsed_ms = (t - first_hit).min(song_len);
+        let remaining_ms = (last_hit - t).clamp(0.0, song_len);
+        let elapsed_str = format_song_time(elapsed_ms);
+        let remaining_str = format_song_time(remaining_ms);
+
+        let label_bottom_y = match self.song_progress_style {
+            SongProgressStyle::DifficultyGraph => {
+                let bar_h = 8.0 * v;
+                let y_bar_top = y_bottom - bar_h;
+                let y_bar_mid = y_bottom - bar_h * 0.5;
+                let r = bar_h * 0.5;
+
+                // Track pill.
+                list.capsule(
+                    [x0 + r, y_bar_mid],
+                    [x1 - r, y_bar_mid],
+                    r,
+                    Colour::rgb(0.15, 0.15, 0.18).opacity(0.45),
+                    Blend::Alpha,
+                );
+
+                // Played pill fill tinted by current section difficulty colour.
+                let fill_w = bar_w * p;
+                if fill_w > 0.5 {
+                    let cur_col = colours[((p * 199.0).round() as usize).min(199)];
+                    let fill_col = Colour::lerp(cur_col, Colour::WHITE, 0.35);
+                    if fill_w <= bar_h {
+                        list.disc(
+                            [x0 + fill_w * 0.5, y_bar_mid],
+                            fill_w * 0.5,
+                            fill_col,
+                            fill_col,
+                            Blend::Alpha,
+                        );
+                    } else {
+                        list.capsule(
+                            [x0 + r, y_bar_mid],
+                            [x0 + fill_w - r, y_bar_mid],
+                            r,
+                            fill_col,
+                            Blend::Alpha,
+                        );
+                    }
+                }
+
+                // Mountain difficulty/density area graph right above the bar.
+                let y_base = y_bar_top - 1.5 * v;
+                let graph_h = 18.0 * v;
+                let step = bar_w / (SONG_PROGRESS_BUCKETS - 1) as f32;
+                for i in 0..(SONG_PROGRESS_BUCKETS - 1) {
+                    let xa = x0 + i as f32 * step;
+                    let xb = x0 + (i + 1) as f32 * step;
+                    let ya = y_base - intensity[i] * graph_h;
+                    let yb = y_base - intensity[i + 1] * graph_h;
+                    let played = (xa + xb) * 0.5 <= x_play;
+                    let ca = colours[i];
+                    let cb = colours[i + 1];
+                    let (top_a, bot_a) = if played { (0.85, 0.25) } else { (0.26, 0.06) };
+                    list.quad_gradient(
+                        &[[xa, ya], [xb, yb], [xb, y_base], [xa, y_base]],
+                        [
+                            ca.opacity(top_a),
+                            cb.opacity(top_a),
+                            cb.opacity(bot_a),
+                            ca.opacity(bot_a),
+                        ],
+                        Blend::Alpha,
+                    );
+                    let rc_a = if played { ca.lighten(0.25).opacity(0.95) } else { ca.opacity(0.38) };
+                    let rc_b = if played { cb.lighten(0.25).opacity(0.95) } else { cb.opacity(0.38) };
+                    list.capsule_gradient([xa, ya], [xb, yb], 0.75 * v, rc_a, rc_b, Blend::Alpha);
+                }
+
+                // Playhead marker.
+                list.glow([x_play, y_bar_mid], 8.0 * v, Colour::WHITE.opacity(0.45));
+                list.disc([x_play, y_bar_mid], 4.5 * v, Colour::WHITE, Colour::WHITE, Blend::Alpha);
+
+                y_base - graph_h - 3.0 * v
+            }
+            SongProgressStyle::DensityHeatmap => {
+                let bar_h = 10.0 * v;
+                let y_bar_top = y_bottom - bar_h;
+                let y_bar_mid = y_bottom - bar_h * 0.5;
+                let r = bar_h * 0.5;
+                list.capsule(
+                    [x0 + r, y_bar_mid],
+                    [x1 - r, y_bar_mid],
+                    r,
+                    Colour::rgb(0.12, 0.12, 0.14).opacity(0.45),
+                    Blend::Alpha,
+                );
+                let inner_x0 = x0 + 1.5 * v;
+                let inner_w = (bar_w - 3.0 * v).max(1.0);
+                let inner_r = (bar_h - 3.0 * v) * 0.5;
+                let seg_w = inner_w / SONG_PROGRESS_BUCKETS as f32;
+                for (i, &col) in colours.iter().enumerate() {
+                    let sx0 = inner_x0 + i as f32 * seg_w;
+                    let sx1 = sx0 + seg_w + 0.35;
+                    let mid = (sx0 + sx1) * 0.5;
+                    let edge_dx = if mid < inner_x0 + inner_r {
+                        (inner_x0 + inner_r) - mid
+                    } else if mid > inner_x0 + inner_w - inner_r {
+                        mid - (inner_x0 + inner_w - inner_r)
+                    } else {
+                        0.0
+                    };
+                    let half_h = (inner_r * inner_r - edge_dx * edge_dx).max(0.0).sqrt();
+                    if half_h <= 0.25 {
+                        continue;
+                    }
+                    let c = col.opacity(if mid <= x_play { 0.95 } else { 0.24 });
+                    list.quad_gradient(
+                        &[
+                            [sx0, y_bar_mid - half_h],
+                            [sx1, y_bar_mid - half_h],
+                            [sx1, y_bar_mid + half_h],
+                            [sx0, y_bar_mid + half_h],
+                        ],
+                        [c; 4],
+                        Blend::Alpha,
+                    );
+                }
+                list.glow([x_play, y_bar_mid], 8.5 * v, Colour::WHITE.opacity(0.45));
+                list.disc([x_play, y_bar_mid], 5.0 * v, Colour::WHITE, Colour::WHITE, Blend::Alpha);
+
+                y_bar_top - 4.0 * v
+            }
+            SongProgressStyle::ArgonClassic => {
+                let bar_h = 10.0 * v;
+                let y_bar_top = y_bottom - bar_h;
+                let y_bar_mid = y_bottom - bar_h * 0.5;
+                let r = 5.0 * v;
+                list.capsule(
+                    [x0 + r, y_bar_mid],
+                    [x1 - r, y_bar_mid],
+                    r,
+                    Colour::rgb(0.2, 0.2, 0.2).opacity(0.3),
+                    Blend::Alpha,
+                );
+                let fill_w = bar_w * p;
+                let fill_col = Colour::rgb(0.9, 0.9, 0.9);
+                if fill_w > 0.5 {
+                    if fill_w <= bar_h {
+                        list.disc(
+                            [x0 + fill_w * 0.5, y_bar_mid],
+                            fill_w * 0.5,
+                            fill_col,
+                            fill_col,
+                            Blend::Alpha,
+                        );
+                    } else {
+                        list.capsule(
+                            [x0 + r, y_bar_mid],
+                            [x0 + fill_w - r, y_bar_mid],
+                            r,
+                            fill_col,
+                            Blend::Alpha,
+                        );
+                    }
+                }
+                let seg_w = bar_w / SONG_PROGRESS_BUCKETS as f32;
+                let graph_col = Colour::rgb(0.2, 0.2, 0.2).opacity(0.1);
+                for (i, &tier) in classic_tiers.iter().enumerate() {
+                    if tier == 0 {
+                        continue;
+                    }
+                    let sx0 = x0 + i as f32 * seg_w;
+                    let sx1 = sx0 + seg_w;
+                    let h = (tier as f32 / 5.0) * bar_h;
+                    list.quad_gradient(
+                        &[
+                            [sx0, y_bottom - h],
+                            [sx1, y_bottom - h],
+                            [sx1, y_bottom],
+                            [sx0, y_bottom],
+                        ],
+                        [graph_col; 4],
+                        Blend::Additive,
+                    );
+                }
+
+                y_bar_top - 4.0 * v
+            }
+        };
+
+        let time_size = 13.0 * v;
+        let time_col = Colour::WHITE.opacity(0.92);
+        let (lw, ltop, lbot) = ttf_measure(assets.bold, &elapsed_str, time_size, 0.0);
+        let label_cy = label_bottom_y - (lbot - ltop).max(time_size * 0.7) * 0.5;
+        draw_ttf_text(
+            list,
+            assets.atlas,
+            assets.bold,
+            true,
+            &elapsed_str,
+            [x0 + lw * 0.5, label_cy],
+            time_size,
+            time_col,
+            0.0,
+            Blend::Alpha,
+        );
+        let (rw, _, _) = ttf_measure(assets.bold, &remaining_str, time_size, 0.0);
+        draw_ttf_text(
+            list,
+            assets.atlas,
+            assets.bold,
+            true,
+            &remaining_str,
+            [x1 - rw * 0.5, label_cy],
+            time_size,
+            time_col,
+            0.0,
+            Blend::Alpha,
+        );
     }
 
     /// `ArgonKeyCounterDisplay` port: a horizontal row of key counters at
@@ -1337,8 +1851,9 @@ impl HudState {
         // Virtual-space layout (lazer HUD units: strip 14, spine 2, chevron
         // 8, centre marker 8, tick thickness 4, half width spans the meh
         // window). `BarHitErrorMeter` anchors BottomCentre: x tracks the
-        // canvas centre (ratio-independent), y is 736 local units.
-        let centre = [m.screen_w * 0.5, 736.0 * m.virt];
+        // canvas centre (ratio-independent), y is `self.ur_bar_y` local units
+        // (736 default, shifted to 716 when Argon bottom song progress is on).
+        let centre = [m.screen_w * 0.5, self.ur_bar_y * m.virt];
         let cy = centre[1];
         let half_w = 230.0 * m.virt;
         let px = |ms: f64, scale: f32| -> f32 { (ms / meh).clamp(-1.0, 1.0) as f32 * half_w * scale };
@@ -2091,6 +2606,9 @@ impl HudState {
             20.0 + COUNTER_BOX
         };
         if self.pp_display && !game.pp_events.is_empty() {
+            bottom += 10.0 + COUNTER_BOX * 0.8;
+        }
+        if self.bpm_display && !game.timing_points.is_empty() {
             bottom += 10.0 + COUNTER_BOX * 0.8;
         }
         bottom
@@ -2849,5 +3367,140 @@ SliderTickRate:1
         assert_eq!(super::format_argon_accuracy(89.9999), ("89".into(), ".99".into()));
         assert_eq!(super::format_argon_accuracy(99.1), ("99".into(), ".10".into()));
         assert_eq!(super::format_argon_accuracy(100.0), ("100".into(), ".00".into()));
+    }
+
+    #[test]
+    fn argon_song_progress_cache_strain_vs_density_fallback_and_time_format() {
+        use super::{build_song_progress_cache, format_song_time};
+
+        assert_eq!(format_song_time(-2500.0), "-0:02");
+        assert_eq!(format_song_time(0.0), "0:00");
+        assert_eq!(format_song_time(65_900.0), "1:05");
+
+        // Density cluster near the end (8000..=10000) vs sparse start (1000).
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,1,0,0:0:0:0:
+200,200,8000,1,0,0:0:0:0:
+250,200,8030,1,0,0:0:0:0:
+300,200,8060,1,0,0:0:0:0:
+350,200,8090,1,0,0:0:0:0:
+400,200,10000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        // Without strains (`with_pp: false`): falls back cleanly to hit-object density.
+        assert!(game.strain_aim_pts.is_empty());
+        let c_density = build_song_progress_cache(&game);
+        assert!(!c_density.uses_strain);
+        let peak_tier = c_density.classic_tiers.iter().copied().max().unwrap_or(0);
+        assert_eq!(peak_tier, 5);
+        assert!(c_density.intensity[150..180].iter().copied().fold(0.0f32, f32::max) > 0.8);
+
+        // With strains present: uses rosu-pp strain curves and peaks at the strain spike.
+        game.stars = 5.5;
+        game.strain_aim_pts = vec![(1000.0, 0.5), (5000.0, 4.0), (10000.0, 0.8)];
+        game.strain_speed_pts = vec![(1000.0, 0.4), (5000.0, 3.5), (10000.0, 0.6)];
+        let c_strain = build_song_progress_cache(&game);
+        assert!(c_strain.uses_strain);
+        // Midpoint bucket ~89 corresponds to t ~ 5000ms where strain peaks.
+        let mid_max = c_strain.intensity[80..100].iter().copied().fold(0.0f32, f32::max);
+        let end_max = c_strain.intensity[180..200].iter().copied().fold(0.0f32, f32::max);
+        assert!(mid_max > 0.9 && mid_max > end_max);
+    }
+
+    #[test]
+    fn hud_draws_bpm_counter_and_all_three_argon_song_progress_styles() {
+        use super::{HudState, SongProgressStyle};
+        use crate::draw::DrawList;
+        use crate::scene::{Assets, Mapper};
+
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,333.3333333333,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,1,0,0:0:0:0:
+200,200,3000,1,0,0:0:0:0:
+300,200,5000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        game.strain_aim_pts = vec![(1000.0, 1.0), (3000.0, 3.0), (5000.0, 1.5)];
+        game.strain_speed_pts = vec![(1000.0, 0.8), (3000.0, 2.5), (5000.0, 1.0)];
+        game.kiai_ranges = vec![(2500.0, 4000.0)];
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1280, 720);
+
+        let mut hud = HudState::new();
+        assert!(hud.bpm_display);
+        assert!(hud.song_progress);
+        assert_eq!(hud.song_progress_style, SongProgressStyle::DifficultyGraph);
+
+        // 1. Default style (DifficultyGraph) + BPM counter on.
+        let mut list_graph = DrawList::new();
+        hud.draw(&game, &assets, &mut list_graph, &mapper, 3000.0);
+        assert_eq!(hud.ur_bar_y, 716.0, "UR bar must shift up above Argon song progress");
+        let bottom_with_bpm = hud.top_right_column_bottom(&game, &assets);
+        assert!(list_graph.vertices.len() > 800, "DifficultyGraph emits curve + ridge + HUD quads");
+
+        // 2. DensityHeatmap style.
+        hud.song_progress_style = SongProgressStyle::DensityHeatmap;
+        let mut list_heat = DrawList::new();
+        hud.draw(&game, &assets, &mut list_heat, &mapper, 3000.0);
+        assert!(list_heat.vertices.len() > 600);
+
+        // 3. ArgonClassic style (additive segmented graph).
+        hud.song_progress_style = SongProgressStyle::ArgonClassic;
+        let mut list_classic = DrawList::new();
+        hud.draw(&game, &assets, &mut list_classic, &mapper, 3000.0);
+        assert!(list_classic.runs.iter().any(|r| r.0 == crate::draw::Blend::Additive));
+
+        // 4. Toggling BPM off reduces top_right_column_bottom cleanly; disabling song progress restores UR bar y=736.
+        hud.bpm_display = false;
+        hud.song_progress = false;
+        let mut list_off = DrawList::new();
+        hud.draw(&game, &assets, &mut list_off, &mapper, 3100.0);
+        assert_eq!(hud.ur_bar_y, 736.0);
+        let bottom_no_bpm = hud.top_right_column_bottom(&game, &assets);
+        assert!(bottom_with_bpm > bottom_no_bpm);
     }
 }
