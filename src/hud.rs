@@ -468,25 +468,39 @@ impl<'a> CounterDraw<'a> {
         self.digit_h / DIGIT_INK
     }
 
+    /// Texture width (atlas px) of glyph `c`.
     fn tex_w(&self, c: char) -> f32 {
         let r = self.atlas.region_rect(Self::region_for(c));
         r.x1 - r.x0
     }
 
-    /// Layout slot for a char at `scale`: texture width - 2, digits
-    /// monospaced to the '5' texture.
-    fn slot_w(&self, c: char, scale: f32) -> f32 {
+    /// Inter-glyph spacing in screen px (`ArgonCounterSpriteText.Spacing = (-2, 0)`
+    /// in `COUNTER_BOX = 30` display units, equivalent to `-16` texture px).
+    fn spacing_px(&self, scale: f32) -> f32 {
+        COUNTER_SPACING * (TEX_BOX / COUNTER_BOX) * self.k() * scale
+    }
+
+    /// Individual glyph slot width without inter-glyph spacing: digits are
+    /// monospaced to `'5'`'s texture width (`FixedWidthReferenceCharacter = '5'`).
+    fn glyph_w(&self, c: char, scale: f32) -> f32 {
         let base = if c.is_ascii_digit() { self.tex_w('5') } else { self.tex_w(c) };
-        (base + COUNTER_SPACING) * self.k() * scale
+        base * self.k() * scale
     }
 
     fn run_width(&self, text: &str, scale: f32) -> f32 {
-        text.chars().map(|c| self.slot_w(c, scale)).sum()
+        let mut count = 0usize;
+        let mut w = 0.0f32;
+        for c in text.chars() {
+            w += self.glyph_w(c, scale);
+            count += 1;
+        }
+        w + (count.saturating_sub(1) as f32) * self.spacing_px(scale)
     }
 
     /// Draws one glyph's full texture with its TOP-LEFT at (pen_x, top_y)
     /// (`scale` shrinks the glyph, e.g. accuracy decimals). Digits are
-    /// centred in their monospaced slot. Returns the slot width.
+    /// centred in their monospaced slot. Returns the glyph width (caller adds
+    /// inter-glyph spacing between characters).
     fn place_top(
         &self,
         list: &mut DrawList,
@@ -503,9 +517,9 @@ impl<'a> CounterDraw<'a> {
         let tw = (rect.x1 - rect.x0) * k;
         let th = (rect.y1 - rect.y0) * k;
         let slot = if centre_in_slot {
-            (self.tex_w('5') + COUNTER_SPACING) * self.k() * scale
+            self.tex_w('5') * k
         } else {
-            tw - COUNTER_SPACING * self.k() * scale
+            tw
         };
         let x = if centre_in_slot { pen_x + (slot - tw) * 0.5 } else { pen_x };
         let centre = [x + tw * 0.5, top_y + th * 0.5];
@@ -513,9 +527,9 @@ impl<'a> CounterDraw<'a> {
         slot
     }
 
-    /// Draw right-aligned with the run's slot box ending at `right_x`,
-    /// texture TOP edges at `top_y` (FillFlow top-aligned components,
-    /// like ArgonAccuracyCounter). Returns the total width.
+    /// Draw right-aligned with the run ending at `right_x`, texture TOP edges
+    /// at `top_y` (FillFlow top-aligned components, like `ArgonAccuracyCounter`).
+    /// Returns the total width.
     fn draw_top(
         &self,
         list: &mut DrawList,
@@ -527,11 +541,12 @@ impl<'a> CounterDraw<'a> {
         blend: Blend,
     ) -> f32 {
         let total = self.run_width(text, scale);
+        let sp = self.spacing_px(scale);
         let mut pen = right_x - total;
         for c in text.chars() {
             let region = Self::region_for(c);
             let is_digit = c.is_ascii_digit();
-            pen += self.place_top(list, region, pen, top_y, scale, colour, blend, is_digit);
+            pen += self.place_top(list, region, pen, top_y, scale, colour, blend, is_digit) + sp;
         }
         total
     }
@@ -1052,37 +1067,56 @@ impl HudState {
         }
 
         // --- Accuracy counter --------------------------------------------------
-        // Exact ArgonAccuracyCounter layout: a horizontal FillFlow of
-        // [whole (full)], [".##" scale 0.5, margin-top 4], ["%" (full)],
-        // all TOP-aligned; anchored TopRight at virtual (1024-20, 20).
+        // Exact `ArgonAccuracyCounter` layout (`ArgonSkin.cs:222`,
+        // `ArgonAccuracyCounter.cs:67-108`, `ShowLabel = true`):
+        // - TopRight at `(-20, 20)`.
+        // - Horizontal FillFlow: `[whole (with "ACCURACY" label, Y=12)]`,
+        //   `[".##" scale 0.5, margin-top 12*2+4 = 28 -> +2 below digits top]`,
+        //   `["%" scale 1.0, margin-top 12]`.
         self.acc.set(accuracy * 100.0, rt);
         self.acc.update(rt);
         if legacy_acc {
             self.draw_legacy_accuracy(assets, list, m, accuracy, rt);
         } else {
             let acc_cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * m.virt };
-            // `accuracy.Position = (-20, 20)` with Anchor/Origin TopRight:
-            // the run's right edge sits 20 local units left of the canvas's
-            // right edge (`canvas_w = screen_w / virt` units).
             let acc_right = m.screen_w - 20.0 * m.virt;
             let acc_top = m.virt([0.0, 20.0])[1];
+            let digits_top = acc_top + 12.0 * m.virt;
 
             let (whole_s, frac_s) = format_argon_accuracy(self.acc.display);
 
-            // Widths (texture-slot based), then place left-to-right ending at
-            // acc_right. The fraction part keeps its component margin
-            // (fraction margin-top 4, "+4 to account for the extra spaces
-            // above the digits").
             let w_pct = acc_cd.run_width("%", 1.0);
             let w_frac = acc_cd.run_width(&frac_s, 0.5);
+            let w_whole = acc_cd.run_width(&whole_s, 1.0);
+
+            let label_size = 12.0 * m.virt;
+            let (lw, ltop, lbot) = ttf_measure(assets.bold, "ACCURACY", label_size, 0.0);
+            let whole_box_w = w_whole.max(lw + 2.5 * m.virt);
 
             let pct_right = acc_right;
             let frac_right = pct_right - w_pct;
             let whole_right = frac_right - w_frac;
+            let whole_left = whole_right - whole_box_w;
 
-            acc_cd.draw_top(list, "%", pct_right, acc_top, 1.0, Colour::WHITE, Blend::Alpha);
-            acc_cd.draw_top(list, &frac_s, frac_right, acc_top + 4.0 * m.virt, 0.5, Colour::WHITE, Blend::Alpha);
-            acc_cd.draw_top(list, &whole_s, whole_right, acc_top, 1.0, Colour::WHITE, Blend::Alpha);
+            // `"ACCURACY"` label (`OsuFont.Torus.With(size: 12, Bold)`, `Blue0`,
+            // `Margin.Left = 2.5`) aligned to the TopLeft of `wholePart`.
+            let label_baseline = acc_top + (assets.bold.metrics.0 / 100.0) * label_size;
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.bold,
+                true,
+                "ACCURACY",
+                [whole_left + 2.5 * m.virt + lw * 0.5, label_baseline + (ltop + lbot) * 0.5],
+                label_size,
+                Colour::from_hex(0x99DDFF),
+                0.0,
+                Blend::Alpha,
+            );
+
+            acc_cd.draw_top(list, "%", pct_right, digits_top, 1.0, Colour::WHITE, Blend::Alpha);
+            acc_cd.draw_top(list, &frac_s, frac_right, digits_top + 2.0 * m.virt, 0.5, Colour::WHITE, Blend::Alpha);
+            acc_cd.draw_top(list, &whole_s, whole_right, digits_top, 1.0, Colour::WHITE, Blend::Alpha);
         }
 
         // --- BPM counter (osu!lazer `BPMCounter`, right below Accuracy) --------
@@ -1111,7 +1145,7 @@ impl HudState {
             } else {
                 (
                     m.screen_w - 20.0 * v,
-                    m.virt([0.0, 20.0 + COUNTER_BOX + 10.0])[1],
+                    m.virt([0.0, 20.0 + 12.0 + COUNTER_BOX + 10.0])[1],
                 )
             };
             let text = format!("{}", self.bpm.display.round().max(0.0) as i64);
@@ -1140,48 +1174,45 @@ impl HudState {
             self.pp.update(rt);
 
             // `new ArgonPerformancePointsCounter { Scale = new Vector2(0.8f) }`:
-            // the whole counter renders at 0.8x the base counter size.
+            // the whole counter renders at 0.8x the base counter size, with
+            // `ShowLabel = true` ("PP" at `Y = 0`, digits at `Y = 12 * 0.8`).
             let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * 0.8 * m.virt };
             let bpm_offset = if self.bpm_display && !game.timing_points.is_empty() {
                 10.0 + 16.0
             } else {
                 0.0
             };
-            // Below the accuracy (and BPM, when shown) counter: TopRight anchors.
             let (right, top) = if legacy_acc {
                 (
                     m.screen_w - 17.0 * v,
                     m.virt([0.0, self.l_score_h + 9.0 + self.l_acc_h + 10.0 + bpm_offset])[1],
                 )
             } else {
-                // `performancePoints.Position = accuracy.X` (TopRight): the
-                // same right edge as the accuracy counter. The accuracy's
-                // DrawHeight is its glyph box (30 units).
                 (
                     m.screen_w - 20.0 * v,
-                    m.virt([0.0, 20.0 + COUNTER_BOX + 10.0 + bpm_offset])[1],
+                    m.virt([0.0, 20.0 + 12.0 + COUNTER_BOX + 10.0 + bpm_offset])[1],
                 )
             };
             let text = format!("{}", self.pp.display.round() as i64);
-            cd.draw_right(list, &text, right, top + cd.k() * TEX_BOX * 0.5, 1.0, Colour::WHITE, Blend::Alpha);
-
-            // "PP" label (Exo 2 Bold 12, Blue0), 2.5 left of the digits,
-            // top-aligned with the digit boxes.
-            let label_size = 12.0 * m.virt;
-            let (lw, _ltop, _lbottom) = ttf_measure(assets.bold, "PP", label_size, 0.0);
-            let label_right = right - cd.run_width(&text, 1.0) - 2.5 * m.virt;
+            let digits_w = cd.run_width(&text, 1.0);
+            let min_w = cd.run_width("000", 1.0);
+            let label_size = 12.0 * 0.8 * m.virt;
+            let (lw, ltop, lbot) = ttf_measure(assets.bold, "PP", label_size, 0.0);
+            let box_w = digits_w.max(min_w).max(lw + 2.5 * 0.8 * m.virt);
+            let label_baseline = top + (assets.bold.metrics.0 / 100.0) * label_size;
             draw_ttf_text(
                 list,
                 assets.atlas,
                 assets.bold,
                 true,
                 "PP",
-                [label_right - lw * 0.5, top + 4.0 * m.virt],
+                [right - box_w + 2.5 * 0.8 * m.virt + lw * 0.5, label_baseline + (ltop + lbot) * 0.5],
                 label_size,
                 Colour::from_hex(0x99DDFF),
                 0.0,
                 Blend::Alpha,
             );
+            cd.draw_top(list, &text, right, top + 12.0 * 0.8 * m.virt, 1.0, Colour::WHITE, Blend::Alpha);
         }
 
         // --- Combo counter (bottom-left, scale 1.3) --------------------------------
@@ -1243,16 +1274,15 @@ impl HudState {
             self.combo_roll.set(combo as f64, rt);
             self.combo_roll.update(rt);
 
-            // Visible from the start (lazer draws "0x" before the first
-            // object; nothing hides the counter at 0). Component Scale 1.3
-            // (ArgonSkin), BottomLeft anchor + Position (36, -66), with
-            // `ArgonCounterTextComponent(Anchor.TopLeft, "COMBO")`:
-            // `ShowLabel = true` puts the 12-unit label above `NumberContainer`
-            // (`Y = 12`), and `NumberContainer` scales from its TopLeft corner.
+            // Visible from the start (`0x`). Component `Scale = 1.3` (`ArgonSkin`),
+            // `BottomLeft` anchor + `Origin = BottomLeft` at `(36, -66)`:
+            // `NumberContainer` sits below the 12-unit `"COMBO"` label (`Y = 12`) and
+            // scales from its `TopLeft`, causing `ArgonCounterTextComponent`'s auto-sized
+            // height (`12 + 30 * combo_scale`) to expand/contract upward from `bottom_y`.
             let combo_cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * 1.3 * m.virt };
             let base_x = 36.0 * m.virt;
             let bottom_y = m.screen_h - 66.0 * m.virt;
-            let num_top_y = bottom_y - COUNTER_BOX * 1.3 * m.virt;
+            let num_top_y = bottom_y - COUNTER_BOX * 1.3 * combo_scale as f32 * m.virt;
             let text = format!("{}x", self.combo_roll.display.round() as i64);
             // `Text.FlashColour(Color4.Red, duration, OutQuint)` on a miss:
             // instant red, easing back to white over the SAME duration as
@@ -1265,19 +1295,23 @@ impl HudState {
                 }
                 _ => Colour::WHITE,
             };
-            // "COMBO" label (`OsuFont.Torus.With(size: 12, Bold)`, `Blue0`
+            // `"COMBO"` label (`OsuFont.Torus.With(size: 12, Bold)`, `Blue0`
             // `#99DDFF`, `Margin.Left = 2.5`), multiplied by `Text.Colour`.
+            // Rides upward/downward in lockstep with `num_top_y` (`SpriteText`
+            // ascent baseline aligned to `num_top_y - 12 * 1.3 * v`).
             let label_size = 12.0 * 1.3 * m.virt;
             let (lw, ltop, lbot) = ttf_measure(assets.bold, "COMBO", label_size, 0.0);
             let blue0 = Colour::from_hex(0x99DDFF);
             let label_col = blue0.mul_linear(col);
+            let label_box_top = num_top_y - 12.0 * 1.3 * m.virt;
+            let label_baseline = label_box_top + (assets.bold.metrics.0 / 100.0) * label_size;
             draw_ttf_text(
                 list,
                 assets.atlas,
                 assets.bold,
                 true,
                 "COMBO",
-                [base_x + 2.5 * 1.3 * m.virt + lw * 0.5, num_top_y - 12.0 * 1.3 * m.virt + (lbot - ltop) * 0.5],
+                [base_x + 2.5 * 1.3 * m.virt + lw * 0.5, label_baseline + (ltop + lbot) * 0.5],
                 label_size,
                 label_col,
                 0.0,
@@ -1536,7 +1570,8 @@ impl HudState {
         }
         let label_bottom_y = y_bar_top - 4.0 * v;
 
-        let time_size = 13.0 * v;
+        // `ArgonSongProgress.cs:94`: `info.Font = OsuFont.Torus.With(size: 18, weight: FontWeight.Bold)`.
+        let time_size = 18.0 * v;
         let time_col = Colour::WHITE.opacity(0.92);
         let (lw, ltop, lbot) = ttf_measure(assets.bold, &elapsed_str, time_size, 0.0);
         let label_cy = label_bottom_y - (lbot - ltop).max(time_size * 0.7) * 0.5;
@@ -1920,12 +1955,12 @@ impl HudState {
             );
         }
 
-        // Early/late labels at the ends (`recreateLabels`, text style).
+        // Early/late labels at the ends (`BarHitErrorMeter.cs:321,328`: `OsuFont.Default.With(size: 10)` -> Regular).
         let label_a = value_at(rt, ft, ft + 500.0, 0.0, 1.0, Easing::Linear) as f32 * 0.5;
         if label_a > 0.004 {
             let ey = cy;
-            draw_ttf_text(list, assets.atlas, assets.semibold, false, "EARLY", [centre[0] - half_w - 30.0 * m.virt, ey], 10.0 * m.virt, Colour::WHITE.opacity(label_a), 1.0 * m.virt, Blend::Alpha);
-            draw_ttf_text(list, assets.atlas, assets.semibold, false, "LATE", [centre[0] + half_w + 24.0 * m.virt, ey], 10.0 * m.virt, Colour::WHITE.opacity(label_a), 1.0 * m.virt, Blend::Alpha);
+            draw_ttf_text(list, assets.atlas, assets.regular, false, "EARLY", [centre[0] - half_w - 30.0 * m.virt, ey], 10.0 * m.virt, Colour::WHITE.opacity(label_a), 1.0 * m.virt, Blend::Alpha);
+            draw_ttf_text(list, assets.atlas, assets.regular, false, "LATE", [centre[0] + half_w + 24.0 * m.virt, ey], 10.0 * m.virt, Colour::WHITE.opacity(label_a), 1.0 * m.virt, Blend::Alpha);
         }
 
         // Live UR value above the bar (`TrianglesUnstableRateCounter`:
@@ -2633,13 +2668,14 @@ impl HudState {
             let num_top_y = y_top + LABEL_H * v;
 
             let (lw, ltop, lbot) = ttf_measure(assets.bold, label, label_size, 0.0);
+            let label_baseline = y_top + (assets.bold.metrics.0 / 100.0) * label_size;
             draw_ttf_text(
                 list,
                 assets.atlas,
                 assets.bold,
                 true,
                 label,
-                [base_x + 2.5 * SCALE * v + lw * 0.5, y_top + (lbot - ltop) * 0.5],
+                [base_x + 2.5 * SCALE * v + lw * 0.5, label_baseline + (ltop + lbot) * 0.5],
                 label_size,
                 label_col,
                 0.0,
@@ -2661,13 +2697,13 @@ impl HudState {
         let mut bottom = if legacy_acc {
             self.l_score_h + 9.0 + self.l_acc_h
         } else {
-            20.0 + COUNTER_BOX
+            20.0 + 12.0 + COUNTER_BOX
         };
         if self.bpm_display && !game.timing_points.is_empty() {
             bottom += 10.0 + 16.0;
         }
         if self.pp_display && !game.pp_events.is_empty() {
-            bottom += 10.0 + COUNTER_BOX * 0.8;
+            bottom += 10.0 + (12.0 + COUNTER_BOX) * 0.8;
         }
         bottom
     }
@@ -3598,8 +3634,11 @@ SliderTickRate:1
         base.judgement_counter = false;
         let mut l_base = DrawList::new();
         base.draw(&game, &assets, &mut l_base, &mapper, 1000.0);
-        let base_ys = top_right_ys(&l_base);
-        let acc_max_y = base_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        // `ArgonAccuracyCounter` renders `[digits/symbols]` + `"ACCURACY"` label (`Y = 20..62`).
+        let acc_max_y = top_right_ys(&l_base)
+            .into_iter()
+            .fold(f32::NEG_INFINITY, f32::max)
+            .max((20.0 + 12.0 + super::COUNTER_BOX) * mapper.virt);
 
         let mut only_bpm = HudState::new();
         only_bpm.pp_display = false;
@@ -3966,5 +4005,112 @@ SliderTickRate:1
                 "glyph top {top_y} overlapped/touched pressed indicator capsule bottom {pressed_cap_bottom}"
             );
         }
+    }
+
+    #[test]
+    fn counter_dot_dimensions_combo_bounce_and_font_overrides() {
+        use super::HudState;
+        use crate::draw::{counter_digit_images, DrawList, Atlas, Region};
+        use crate::game::{ScoreEvent};
+        use crate::scene::{Assets, Mapper};
+
+        // 1. `argon-counter-*` exact dimensions: 240x240 for digits/%/x, 52x240 for '.'.
+        let imgs = counter_digit_images(crate::EXO2_SEMIBOLD_FONT);
+        assert_eq!(imgs.len(), 13);
+        for (i, img) in imgs.iter().enumerate() {
+            if i == 10 {
+                assert_eq!((img.width, img.height), (52, 240), "dot sprite must be 52x240");
+            } else {
+                assert_eq!((img.width, img.height), (240, 240));
+            }
+        }
+
+        // 2. ArgonComboCounter bounce: bottom stays pinned at `screen_h - 66 * v`,
+        //    and `"COMBO"` label shifts upward together with `combo_scale`.
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).expect("load");
+        game.score_events = vec![
+            ScoreEvent { time: 1000.0, score: 300, classic_score: 300, combo: 1, accuracy: 1.0, counts: [1, 0, 0, 0], slider_breaks: 0 },
+        ];
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1920, 1080);
+        let v = mapper.virt;
+
+        let mut hud_rest = HudState::new();
+        let mut l_rest = DrawList::new();
+        hud_rest.draw(&game, &assets, &mut l_rest, &mapper, 900.0);
+
+        let mut hud_pop = HudState::new();
+        let mut l_pop = DrawList::new();
+        hud_pop.draw(&game, &assets, &mut l_pop, &mapper, 1000.0);
+
+        let combo_digits = |list: &DrawList| -> (f32, f32) {
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for q in list.vertices.chunks_exact(4) {
+                if (q[0].aux[0] - crate::draw::MODE_TEXTURED).abs() < 1e-3
+                    && q[0].pos[0] < 300.0 * v
+                    && q[0].pos[1] > mapper.screen_h - 150.0 * v
+                    && q[2].pos[1] - q[0].pos[1] > 25.0 * v
+                {
+                    min_y = min_y.min(q[0].pos[1]);
+                    max_y = max_y.max(q[2].pos[1]);
+                }
+            }
+            (min_y, max_y)
+        };
+        let (top_rest, bot_rest) = combo_digits(&l_rest);
+        let (top_pop, bot_pop) = combo_digits(&l_pop);
+        assert!((bot_rest - (mapper.screen_h - 66.0 * v)).abs() < 0.5);
+        assert!((bot_pop - (mapper.screen_h - 66.0 * v)).abs() < 0.5, "combo bottom must stay pinned at -66 on pop");
+        assert!(top_pop < top_rest - 2.0 * v, "combo top must expand upward when scale = 1.1");
+
+        // `"COMBO"` label in l_pop (small TTF quads above top_pop) must also sit above l_rest's label!
+        let min_label_y = |list: &DrawList| -> f32 {
+            list.vertices
+                .chunks_exact(4)
+                .filter(|q| {
+                    (q[0].aux[0] - crate::draw::MODE_TEXTURED).abs() < 1e-3
+                        && q[0].pos[0] < 300.0 * v
+                        && q[0].pos[1] > mapper.screen_h - 160.0 * v
+                        && q[2].pos[1] - q[0].pos[1] < 20.0 * v
+                })
+                .map(|q| q[0].pos[1])
+                .fold(f32::INFINITY, f32::min)
+        };
+        assert!(min_label_y(&l_pop) < min_label_y(&l_rest) - 2.0 * v, "COMBO label must bounce upward with digits");
+
+        // 3. FontOverrides::from_dir validation (missing dir returns Err).
+        assert!(crate::FontOverrides::from_dir(std::path::Path::new("/nonexistent_torus_dir_xyz")).is_err());
+        let _ = (Atlas::region_rect, Region::CounterDot);
     }
 }

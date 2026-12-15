@@ -90,7 +90,7 @@
 //!   --cursor [on|off]      Cursor rendering (default on; off = no cursor
 //!                          and no trail at all)
 
-use osu_replay_render::{build_atlas, decode_image_file, draw, draw::Image, game, hitsound, render::{ReadbackFrame, ReadbackKind, Renderer}, scene, skin};
+use osu_replay_render::{build_atlas_with_fonts, decode_image_file, draw, draw::Image, game, hitsound, render::{ReadbackFrame, ReadbackKind, Renderer}, scene, skin, FontOverrides};
 
 use scene::{Assets, SceneState};
 
@@ -203,6 +203,10 @@ struct Options {
     /// Optional manual audio offset in ms (audio file position =
     /// replay_time - offset). Default 0; `--audio-offset` overrides.
     audio_offset: Option<f64>,
+    /// Optional user-supplied Torus `.otf`/`.ttf` directory (`--torus-dir <dir>`):
+    /// overrides the embedded Exo 2 text & counter weights without bundling
+    /// non-OFL fonts in git. `None` uses the built-in Exo 2 weights.
+    torus_dir: Option<std::path::PathBuf>,
     /// Autoplay mod: generate the replay from the beatmap itself (lazer
     /// `OsuAutoGenerator` port) instead of reading an .osr — beatmap
     /// preview without a replay file.
@@ -333,6 +337,8 @@ struct ConfigJson {
     video: Option<bool>,
     cursor_size: Option<f32>,
     audio_offset: Option<f64>,
+    #[serde(alias = "torus_fonts", alias = "font_dir")]
+    torus_dir: Option<String>,
     autoplay: Option<bool>,
     hd: Option<String>,
     fl: Option<String>,
@@ -491,6 +497,7 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
     if let Some(v) = c.video { opts.video = v; }
     if let Some(v) = c.cursor_size { opts.cursor_size = v; }
     if c.audio_offset.is_some() { opts.audio_offset = c.audio_offset; }
+    if let Some(d) = c.torus_dir { opts.torus_dir = Some(std::path::PathBuf::from(d)); }
     if let Some(true) = c.autoplay { opts.autoplay = true; }
     if let Some(v) = c.hd {
         opts.hd = match v.as_str() {
@@ -632,6 +639,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         video: false,
         cursor_size: 1.0,
         audio_offset: None,
+        torus_dir: None,
         autoplay,
         hd: HdMode::Auto,
         fl: FlMode::Auto,
@@ -910,6 +918,11 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             }
             "--autoplay" => {
                 opts.autoplay = true;
+            }
+            "--torus-dir" | "--torus-fonts" | "--font-dir" => {
+                i += 1;
+                let dir = args.get(i).ok_or("--torus-dir requires a directory path")?;
+                opts.torus_dir = Some(std::path::PathBuf::from(dir));
             }
             "--hd" => {
                 // Optional value: bare `--hd` means on; `--hd auto` restores
@@ -1437,14 +1450,29 @@ fn main() {
     // downscale path, which shrinks every sprite's on-screen size - lazer
     // never downscales sub-8192 sprites). Devices limited to 8192 fall
     // back to that downscale inside build_atlas.
+    let font_overrides = match &opts.torus_dir {
+        Some(dir) => match FontOverrides::from_dir(dir) {
+            Ok(f) => {
+                eprintln!("fonts: {} ({})", dir.display(), f.summary());
+                Some(f)
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
     let atlas_max_dim = Renderer::probe_max_texture_dimension_2d();
-    let (atlas, fonts) = build_atlas(
+    let (atlas, fonts) = build_atlas_with_fonts(
         bg_image.clone(),
         Some(opts.width as f32 / opts.height.max(1) as f32),
         avatar_image.clone(),
         &mut resolved_skin,
         atlas_max_dim,
         storyboard_slots,
+        font_overrides.as_ref(),
     );
     eprintln!("atlas: {}x{} (max_dim {atlas_max_dim})", atlas.width, atlas.height);
 
@@ -1460,13 +1488,14 @@ fn main() {
             opts.upscale,
             (opts.width, opts.height),
         ) {
-            let (atlas2, _) = build_atlas(
+            let (atlas2, _) = build_atlas_with_fonts(
                 Some(up),
                 Some(opts.width as f32 / opts.height.max(1) as f32),
                 avatar_image.clone(),
                 &mut resolved_skin,
                 atlas_max_dim,
                 storyboard_slots,
+                font_overrides.as_ref(),
             );
             eprintln!("atlas (upscaled {:?}): {}x{}", opts.upscale, atlas2.width, atlas2.height);
             renderer.set_atlas(&atlas2);

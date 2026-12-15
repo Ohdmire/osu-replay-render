@@ -13,3 +13,7 @@ tv/
 v340.png
 verify.py
 testset/
+
+# optional local user-provided commercial fonts (never commit)
+assets/fonts/Torus*
+assets/fonts/torus/

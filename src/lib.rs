@@ -109,8 +109,144 @@ pub const WEIGHT_REGULAR: u8 = 4;
 /// 未覆盖/收尾空帧)必须是不带色调的真黑,宿主不要再各自硬编码偏灰值。
 pub const CLEAR: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
-/// The four text fonts packed into the atlas (Exo 2 family + Venera for
-/// the rank letter).
+/// Optional user-supplied font overrides (e.g. commercial Torus `.otf`/`.ttf`
+/// files loaded at runtime; never bundled in git). Any `None` slot falls back
+/// to the embedded SIL OFL Exo 2 font.
+#[derive(Clone, Default, Debug)]
+pub struct FontOverrides {
+    pub bold: Option<Vec<u8>>,
+    pub semibold: Option<Vec<u8>>,
+    pub light: Option<Vec<u8>>,
+    pub regular: Option<Vec<u8>>,
+    /// Counter digit font (`argon-counter-*`); defaults to `semibold` if set.
+    pub counter: Option<Vec<u8>>,
+}
+
+impl FontOverrides {
+    /// Load recognized Torus (or OTF/TTF) font weights from `dir` (recursing
+    /// at most one subdirectory level). Returns `Err` if `dir` cannot be read,
+    /// contains invalid font data, or has no recognized font files.
+    pub fn from_dir(dir: &std::path::Path) -> Result<Self, String> {
+        if !dir.is_dir() {
+            return Err(format!("font directory does not exist: {}", dir.display()));
+        }
+
+        let mut files = Vec::new();
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| format!("failed to read font dir {}: {}", dir.display(), e))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                files.push(p);
+            } else if p.is_dir() {
+                if let Ok(sub) = std::fs::read_dir(&p) {
+                    for s in sub.flatten() {
+                        if s.path().is_file() {
+                            files.push(s.path());
+                        }
+                    }
+                }
+            }
+        }
+        files.sort();
+
+        let mut thin: Option<Vec<u8>> = None;
+        let mut medium: Option<Vec<u8>> = None;
+        let mut heavy: Option<Vec<u8>> = None;
+        let mut out = Self::default();
+        let mut matched = 0usize;
+
+        for path in files {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext != "otf" && ext != "ttf" {
+                continue;
+            }
+            let stem_norm: String = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if stem_norm.contains("alternate") {
+                continue;
+            }
+            let load_checked = |p: &std::path::Path| -> Result<Vec<u8>, String> {
+                let bytes = std::fs::read(p)
+                    .map_err(|e| format!("failed to read font {}: {}", p.display(), e))?;
+                ab_glyph::FontArc::try_from_vec(bytes.clone())
+                    .map_err(|e| format!("invalid font {}: {}", p.display(), e))?;
+                Ok(bytes)
+            };
+
+            if stem_norm == "toruslight" || stem_norm.ends_with("light") {
+                out.light = Some(load_checked(&path)?);
+                matched += 1;
+            } else if stem_norm == "torusthin" || stem_norm.ends_with("thin") {
+                thin = Some(load_checked(&path)?);
+                matched += 1;
+            } else if stem_norm == "torusregular" || stem_norm == "torus" || stem_norm.ends_with("regular") {
+                out.regular = Some(load_checked(&path)?);
+                matched += 1;
+            } else if stem_norm == "torussemibold" || stem_norm.ends_with("semibold") {
+                out.semibold = Some(load_checked(&path)?);
+                matched += 1;
+            } else if stem_norm == "torusmedium" || stem_norm.ends_with("medium") {
+                medium = Some(load_checked(&path)?);
+                matched += 1;
+            } else if stem_norm == "torusbold" || stem_norm.ends_with("bold") {
+                out.bold = Some(load_checked(&path)?);
+                matched += 1;
+            } else if stem_norm == "torusheavy" || stem_norm.ends_with("heavy") {
+                heavy = Some(load_checked(&path)?);
+                matched += 1;
+            }
+        }
+
+        if matched == 0 {
+            return Err(format!(
+                "no Torus .otf/.ttf font files found in {}",
+                dir.display()
+            ));
+        }
+
+        if out.light.is_none() {
+            out.light = thin;
+        }
+        if out.semibold.is_none() {
+            out.semibold = medium;
+        }
+        if out.bold.is_none() {
+            out.bold = heavy.or_else(|| out.semibold.clone());
+        }
+        if out.counter.is_none() {
+            out.counter = out.semibold.clone().or_else(|| out.regular.clone());
+        }
+
+        Ok(out)
+    }
+
+    /// Summary of overridden weights for logging.
+    pub fn summary(&self) -> String {
+        let mark = |on: bool| if on { "custom" } else { "exo2" };
+        format!(
+            "bold={}, semibold={}, regular={}, light={}, counter={}",
+            mark(self.bold.is_some()),
+            mark(self.semibold.is_some()),
+            mark(self.regular.is_some()),
+            mark(self.light.is_some()),
+            mark(self.counter.is_some()),
+        )
+    }
+}
+
+/// The five text fonts packed into the atlas (Exo 2 or user Torus family +
+/// Venera for numeric displays).
 #[derive(Clone)]
 pub struct Fonts {
     /// Exo 2 Bold (emphasis, avatar placeholder).
@@ -313,11 +449,31 @@ pub fn build_atlas(
     max_dim: u32,
     storyboard: Option<StoryboardSlots>,
 ) -> (Atlas, Fonts) {
-    let (mut bold, mut bold_images) = TtfFont::rasterize(EXO2_BOLD_FONT, WEIGHT_BOLD);
-    let (mut semibold, mut semibold_images) = TtfFont::rasterize(EXO2_SEMIBOLD_FONT, WEIGHT_SEMIBOLD);
-    let (mut light, mut light_images) = TtfFont::rasterize(EXO2_LIGHT_FONT, WEIGHT_LIGHT);
+    build_atlas_with_fonts(bg_image, bg_aspect, avatar_image, skin, max_dim, storyboard, None)
+}
+
+/// Same as [`build_atlas`], with optional runtime font overrides (e.g.
+/// user-supplied Torus `.otf`/`.ttf` weights).
+pub fn build_atlas_with_fonts(
+    bg_image: Option<Image>,
+    bg_aspect: Option<f32>,
+    avatar_image: Option<Image>,
+    skin: &mut dyn skin::SkinTextureSource,
+    max_dim: u32,
+    storyboard: Option<StoryboardSlots>,
+    font_overrides: Option<&FontOverrides>,
+) -> (Atlas, Fonts) {
+    let bold_bytes = font_overrides.and_then(|f| f.bold.as_deref()).unwrap_or(EXO2_BOLD_FONT);
+    let semibold_bytes = font_overrides.and_then(|f| f.semibold.as_deref()).unwrap_or(EXO2_SEMIBOLD_FONT);
+    let light_bytes = font_overrides.and_then(|f| f.light.as_deref()).unwrap_or(EXO2_LIGHT_FONT);
+    let regular_bytes = font_overrides.and_then(|f| f.regular.as_deref()).unwrap_or(EXO2_REGULAR_FONT);
+    let counter_bytes = font_overrides.and_then(|f| f.counter.as_deref()).unwrap_or(semibold_bytes);
+
+    let (mut bold, mut bold_images) = TtfFont::rasterize(bold_bytes, WEIGHT_BOLD);
+    let (mut semibold, mut semibold_images) = TtfFont::rasterize(semibold_bytes, WEIGHT_SEMIBOLD);
+    let (mut light, mut light_images) = TtfFont::rasterize(light_bytes, WEIGHT_LIGHT);
     let (mut venera, mut venera_images) = TtfFont::rasterize(VENERA_FONT, WEIGHT_VENERA);
-    let (mut regular, mut regular_images) = TtfFont::rasterize(EXO2_REGULAR_FONT, WEIGHT_REGULAR);
+    let (mut regular, mut regular_images) = TtfFont::rasterize(regular_bytes, WEIGHT_REGULAR);
 
     let mut images: Vec<(Region, Image)> = Vec::new();
     if let Some(img) = bg_image {
@@ -355,10 +511,10 @@ pub fn build_atlas(
     images.append(&mut venera_images);
     images.append(&mut regular_images);
 
-    // HUD counter digits: rendered from the same embedded Exo 2 SemiBold
-    // the UI text uses (CounterDraw's 240-box/178-ink layout metrics),
-    // not from any PNG asset.
-    for (n, img) in draw::counter_digit_images(EXO2_SEMIBOLD_FONT).into_iter().enumerate() {
+    // HUD counter digits: rendered from the configured counter font (user Torus
+    // SemiBold when imported, else embedded Exo 2 SemiBold), using osu!lazer's
+    // `argon-counter-*` metrics (240x240 digits/%/x, 52x240 dot).
+    for (n, img) in draw::counter_digit_images(counter_bytes).into_iter().enumerate() {
         let region = match n {
             0..=9 => Region::CounterDigit(b'0' + n as u8),
             10 => Region::CounterDot,
