@@ -1514,21 +1514,21 @@ impl HudState {
 
         let label_bottom_y = match self.song_progress_style {
             SongProgressStyle::DifficultyGraph => {
-                let bar_h = 8.0 * v;
+                let bar_h = 10.0 * v;
                 let y_bar_top = y_bottom - bar_h;
                 let y_bar_mid = y_bottom - bar_h * 0.5;
-                let r = bar_h * 0.5;
+                let r = 5.0 * v;
 
-                // Track pill.
+                // Track pill (exact `OsuColour.Gray(0.2f).Opacity(0.3f)`).
                 list.capsule(
                     [x0 + r, y_bar_mid],
                     [x1 - r, y_bar_mid],
                     r,
-                    Colour::rgb(0.15, 0.15, 0.18).opacity(0.45),
+                    Colour::rgb(0.2, 0.2, 0.2).opacity(0.3),
                     Blend::Alpha,
                 );
 
-                // Played pill fill in steady Argon white/grey (`OsuColour.Gray(0.9f)`).
+                // Played pill fill in steady Argon white (`OsuColour.Gray(0.9f)`).
                 let fill_w = bar_w * p;
                 if fill_w > 0.5 {
                     let fill_col = Colour::rgb(0.9, 0.9, 0.9);
@@ -1551,9 +1551,9 @@ impl HudState {
                     }
                 }
 
-                // Mountain difficulty/density area graph right above the bar (monochrome Argon white).
-                let y_base = y_bar_top - 1.5 * v;
-                let graph_h = 18.0 * v;
+                // Translucent monochrome white difficulty/density peaks above the bar.
+                let y_base = y_bar_top;
+                let graph_h = 16.0 * v;
                 let step = bar_w / (SONG_PROGRESS_BUCKETS - 1) as f32;
                 for i in 0..(SONG_PROGRESS_BUCKETS - 1) {
                     let xa = x0 + i as f32 * step;
@@ -1561,7 +1561,7 @@ impl HudState {
                     let ya = y_base - intensity[i] * graph_h;
                     let yb = y_base - intensity[i + 1] * graph_h;
                     let played = (xa + xb) * 0.5 <= x_play;
-                    let (top_a, bot_a) = if played { (0.50, 0.10) } else { (0.18, 0.03) };
+                    let (top_a, bot_a) = if played { (0.30, 0.10) } else { (0.14, 0.04) };
                     let top_col = Colour::WHITE.opacity(top_a);
                     let bot_col = Colour::WHITE.opacity(bot_a);
                     list.quad_gradient(
@@ -1569,13 +1569,9 @@ impl HudState {
                         [top_col, top_col, bot_col, bot_col],
                         Blend::Alpha,
                     );
-                    let ridge_col = Colour::WHITE.opacity(if played { 0.90 } else { 0.32 });
+                    let ridge_col = Colour::WHITE.opacity(if played { 0.45 } else { 0.22 });
                     list.capsule_gradient([xa, ya], [xb, yb], 0.75 * v, ridge_col, ridge_col, Blend::Alpha);
                 }
-
-                // Playhead marker.
-                list.glow([x_play, y_bar_mid], 8.0 * v, Colour::WHITE.opacity(0.45));
-                list.disc([x_play, y_bar_mid], 4.5 * v, Colour::WHITE, Colour::WHITE, Blend::Alpha);
 
                 y_base - graph_h - 3.0 * v
             }
