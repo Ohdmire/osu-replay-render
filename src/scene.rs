@@ -2656,29 +2656,34 @@ impl SceneState {
         }
 
         // 5. `BreakArrows` (`GlowIcon` inner + `BlurredIcon` outer, `BlueLighter = #DDFFFF`).
-        let glow_col = Colour::from_hex(0xDDFFFF);
         let g_size = BREAK_GLOW_ICON_SIZE * v;
-        let g_thick = g_size * (48.0 / 512.0);
         let g_left_x = cx - st.glow_arrow_x * m.screen_w - g_size * 0.5;
         let g_right_x = cx + st.glow_arrow_x * m.screen_w + g_size * 0.5;
         for (px, rot) in [(g_left_x, 0.0f32), (g_right_x, 180.0f32)] {
-            for (extra_t, ga) in [(18.0 * v, 0.08f32), (10.0 * v, 0.16), (4.0 * v, 0.28)] {
-                let c = glow_col.opacity(ga * alpha);
-                draw_chevron(list, [px, cy], rot, g_size, g_thick + extra_t, c, c, Blend::Additive);
-            }
-            let wc = Colour::WHITE.opacity(alpha);
-            draw_chevron(list, [px, cy], rot, g_size, g_thick, wc, wc, Blend::Alpha);
+            list.image(
+                assets.atlas,
+                crate::draw::Region::BreakArrowGlow,
+                [px, cy],
+                [120.0 * v, 120.0 * v],
+                rot,
+                Colour::WHITE.opacity(alpha),
+                Blend::Alpha,
+            );
         }
 
         let b_size = BREAK_BLUR_ICON_SIZE * v;
-        let b_thick = b_size * (48.0 / 512.0);
         let b_left_x = cx - st.blur_arrow_x * m.screen_w - b_size * 0.5;
         let b_right_x = cx + st.blur_arrow_x * m.screen_w + b_size * 0.5;
         for (px, rot) in [(b_left_x, 0.0f32), (b_right_x, 180.0f32)] {
-            for (extra_t, ga) in [(42.0 * v, 0.04f32), (28.0 * v, 0.08), (16.0 * v, 0.14), (6.0 * v, 0.22)] {
-                let c = glow_col.opacity(ga * 0.7 * alpha);
-                draw_chevron(list, [px, cy], rot, b_size, b_thick + extra_t, c, c, Blend::Additive);
-            }
+            list.image(
+                assets.atlas,
+                crate::draw::Region::BreakArrowBlur,
+                [px, cy],
+                [256.0 * v, 256.0 * v],
+                rot,
+                Colour::WHITE.opacity(0.7 * alpha),
+                Blend::Additive,
+            );
         }
     }
 
@@ -8254,6 +8259,16 @@ SliderTickRate:1
                 "venera must have glyph width for {d}"
             );
         }
+        // Verify BreakArrowGlow & BreakArrowBlur SDF + Gaussian textures.
+        let (glow_img, blur_img) = crate::draw::break_arrow_images();
+        assert_eq!((glow_img.width, glow_img.height), (120, 120));
+        assert_eq!((blur_img.width, blur_img.height), (128, 128));
+        assert_eq!(glow_img.rgba[3], 0, "outer corner of GlowIcon should be transparent");
+        assert_eq!(blur_img.rgba[3], 0, "outer corner of BlurredIcon should be transparent");
+        let max_glow_a = glow_img.rgba.iter().skip(3).step_by(4).copied().max().unwrap_or(0);
+        let max_blur_a = blur_img.rgba.iter().skip(3).step_by(4).copied().max().unwrap_or(0);
+        assert_eq!(max_glow_a, 255, "GlowIcon must have crisp opaque center stroke");
+        assert!(max_blur_a > 40 && max_blur_a < 230, "BlurredIcon must have soft blurred halo peak (got {max_blur_a})");
         let assets = Assets {
             atlas: &atlas,
             bold: &fonts.bold,

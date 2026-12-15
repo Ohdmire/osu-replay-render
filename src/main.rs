@@ -169,8 +169,6 @@ struct Options {
     judgement_counter: bool,
     /// Whether the Argon Pro bottom song progress bar renders. Default on.
     song_progress: bool,
-    /// Argon Pro bottom song progress style (`graph|heatmap|classic`).
-    song_progress_style: osu_replay_render::SongProgressStyle,
     /// Optional BGM muxed into the output (`--audio [file]`; without a
     /// value the beatmap's own audio is used).
     audio: Option<String>,
@@ -312,7 +310,6 @@ struct ConfigJson {
     bpm: Option<bool>,
     judgement_counter: Option<bool>,
     song_progress: Option<bool>,
-    song_progress_style: Option<String>,
     audio: Option<String>,
     bg: Option<bool>,
     bg_opacity: Option<f32>,
@@ -357,17 +354,6 @@ fn parse_results_style(v: &str) -> Result<osu_replay_render::results::ResultsSty
         "lazer" => Ok(osu_replay_render::results::ResultsStyle::Lazer),
         "stable" => Ok(osu_replay_render::results::ResultsStyle::Stable),
         other => Err(format!("--results-style must be lazer or stable (got {other})")),
-    }
-}
-
-fn parse_song_progress_style(v: &str) -> Result<osu_replay_render::SongProgressStyle, String> {
-    match v {
-        "graph" => Ok(osu_replay_render::SongProgressStyle::DifficultyGraph),
-        "heatmap" => Ok(osu_replay_render::SongProgressStyle::DensityHeatmap),
-        "classic" => Ok(osu_replay_render::SongProgressStyle::ArgonClassic),
-        other => Err(format!(
-            "--song-progress-style must be graph, heatmap or classic (got {other})"
-        )),
     }
 }
 
@@ -463,9 +449,6 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
     if let Some(v) = c.bpm { opts.bpm = v; }
     if let Some(v) = c.judgement_counter { opts.judgement_counter = v; }
     if let Some(v) = c.song_progress { opts.song_progress = v; }
-    if let Some(v) = c.song_progress_style {
-        opts.song_progress_style = parse_song_progress_style(&v)?;
-    }
     if c.audio.is_some() { opts.audio = c.audio; }
     if let Some(v) = c.bg { opts.bg = v; }
     if let Some(v) = c.bg_opacity { opts.bg_opacity = v; }
@@ -604,7 +587,6 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         bpm: true,
         judgement_counter: true,
         song_progress: true,
-        song_progress_style: osu_replay_render::SongProgressStyle::DifficultyGraph,
         audio: None,
         bg: true,
         bg_opacity: 0.3,
@@ -804,13 +786,6 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             }
             "--no-song-progress" => {
                 opts.song_progress = false;
-            }
-            "--song-progress-style" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or("--song-progress-style needs graph, heatmap or classic")?;
-                opts.song_progress_style = parse_song_progress_style(v)?;
             }
             "--audio" => {
                 // Optional value: an explicit file, else the beatmap's own
@@ -1454,7 +1429,6 @@ fn main() {
     state.hud.bpm_display = opts.bpm;
     state.hud.judgement_counter = opts.judgement_counter;
     state.hud.song_progress = opts.song_progress;
-    state.hud.song_progress_style = opts.song_progress_style;
     state.hud.argon_hud = opts.argon_hud;
     state.hit_animations = opts.hit_anim;
     state.hud.offset_heatmap = opts.offset_heatmap;
