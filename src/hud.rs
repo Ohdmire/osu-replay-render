@@ -413,7 +413,11 @@ impl Rolling {
     }
 
     pub fn update(&mut self, t: f64) {
-        self.display = value_at(t, self.start, self.start + 250.0, self.from, self.to, Easing::OutQuad);
+        self.update_with_duration(t, 250.0);
+    }
+
+    pub fn update_with_duration(&mut self, t: f64, duration: f64) {
+        self.display = value_at(t, self.start, self.start + duration, self.from, self.to, Easing::OutQuad);
     }
 }
 
@@ -1082,7 +1086,9 @@ impl HudState {
             acc_cd.draw_top(list, &whole_s, whole_right, acc_top, 1.0, Colour::WHITE, Blend::Alpha);
         }
 
-        // --- BPM counter (top-right column, right below Accuracy) ---------------
+        // --- BPM counter (osu!lazer `BPMCounter`, right below Accuracy) --------
+        // Right-aligned flow `[digits (Venera 16 fixedWidth)] + 2px + ["BPM" (Venera 8)]`
+        // in `OsuColour.BlueLighter (#DDFFFF)`, 375ms OutQuad rolling.
         if self.bpm_display && !game.timing_points.is_empty() {
             let v = m.virt;
             let live_bpm = game.bpm_at(t).round();
@@ -1095,10 +1101,9 @@ impl HudState {
                 self.bpm_seeded = true;
             } else {
                 self.bpm.set(live_bpm, rt);
-                self.bpm.update(rt);
+                self.bpm.update_with_duration(rt, 375.0);
             }
 
-            let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * 0.8 * v };
             let (right, top) = if legacy_acc {
                 (
                     m.screen_w - 17.0 * v,
@@ -1110,32 +1115,46 @@ impl HudState {
                     m.virt([0.0, 20.0 + COUNTER_BOX + 10.0])[1],
                 )
             };
-            let text = format!("{}", self.bpm.display.round().max(0.0) as i64);
-            cd.draw_right(
-                list,
-                &text,
-                right,
-                top + cd.k() * TEX_BOX * 0.5,
-                1.0,
-                Colour::WHITE,
-                Blend::Alpha,
-            );
+            let col = Colour::from_hex(0xDDFFFF);
+            let ink_bottom = top + 16.0 * v;
 
-            let label_size = 12.0 * v;
-            let (lw, _ltop, _lbottom) = ttf_measure(assets.bold, "BPM", label_size, 0.0);
-            let label_right = right - cd.run_width(&text, 1.0) - 2.5 * v;
+            let suffix_size = 8.0 * v;
+            let (bw, btop, bbot) = ttf_measure(assets.venera, "BPM", suffix_size, 0.0);
             draw_ttf_text(
                 list,
                 assets.atlas,
-                assets.bold,
+                assets.venera,
                 true,
                 "BPM",
-                [label_right - lw * 0.5, top + 4.0 * v],
-                label_size,
-                Colour::from_hex(0x99DDFF),
+                [right - bw * 0.5, ink_bottom - (bbot - btop) * 0.5],
+                suffix_size,
+                col,
                 0.0,
                 Blend::Alpha,
             );
+
+            let text = format!("{}", self.bpm.display.round().max(0.0) as i64);
+            let num_size = 16.0 * v;
+            let (slot_w, ntop, nbot) = ttf_measure(assets.venera, "5", num_size, 0.0);
+            let num_h = nbot - ntop;
+            let num_right = right - bw - 2.0 * v;
+            let num_left = num_right - slot_w * text.len() as f32;
+            let mut buf = [0u8; 4];
+            for (idx, ch) in text.chars().enumerate() {
+                let s = ch.encode_utf8(&mut buf);
+                draw_ttf_text(
+                    list,
+                    assets.atlas,
+                    assets.venera,
+                    true,
+                    s,
+                    [num_left + (idx as f32 + 0.5) * slot_w, ink_bottom - num_h * 0.5],
+                    num_size,
+                    col,
+                    0.0,
+                    Blend::Alpha,
+                );
+            }
         }
 
         // --- PP counter (`ArgonPerformancePointsCounter`, below BPM / Accuracy) -
@@ -1154,7 +1173,7 @@ impl HudState {
             // the whole counter renders at 0.8x the base counter size.
             let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * 0.8 * m.virt };
             let bpm_offset = if self.bpm_display && !game.timing_points.is_empty() {
-                10.0 + COUNTER_BOX * 0.8
+                10.0 + 16.0
             } else {
                 0.0
             };
@@ -1509,11 +1528,10 @@ impl HudState {
                     Blend::Alpha,
                 );
 
-                // Played pill fill tinted by current section difficulty colour.
+                // Played pill fill in steady Argon white/grey (`OsuColour.Gray(0.9f)`).
                 let fill_w = bar_w * p;
                 if fill_w > 0.5 {
-                    let cur_col = colours[((p * 199.0).round() as usize).min(199)];
-                    let fill_col = Colour::lerp(cur_col, Colour::WHITE, 0.35);
+                    let fill_col = Colour::rgb(0.9, 0.9, 0.9);
                     if fill_w <= bar_h {
                         list.disc(
                             [x0 + fill_w * 0.5, y_bar_mid],
@@ -1533,7 +1551,7 @@ impl HudState {
                     }
                 }
 
-                // Mountain difficulty/density area graph right above the bar.
+                // Mountain difficulty/density area graph right above the bar (monochrome Argon white).
                 let y_base = y_bar_top - 1.5 * v;
                 let graph_h = 18.0 * v;
                 let step = bar_w / (SONG_PROGRESS_BUCKETS - 1) as f32;
@@ -1543,22 +1561,16 @@ impl HudState {
                     let ya = y_base - intensity[i] * graph_h;
                     let yb = y_base - intensity[i + 1] * graph_h;
                     let played = (xa + xb) * 0.5 <= x_play;
-                    let ca = colours[i];
-                    let cb = colours[i + 1];
-                    let (top_a, bot_a) = if played { (0.85, 0.25) } else { (0.26, 0.06) };
+                    let (top_a, bot_a) = if played { (0.50, 0.10) } else { (0.18, 0.03) };
+                    let top_col = Colour::WHITE.opacity(top_a);
+                    let bot_col = Colour::WHITE.opacity(bot_a);
                     list.quad_gradient(
                         &[[xa, ya], [xb, yb], [xb, y_base], [xa, y_base]],
-                        [
-                            ca.opacity(top_a),
-                            cb.opacity(top_a),
-                            cb.opacity(bot_a),
-                            ca.opacity(bot_a),
-                        ],
+                        [top_col, top_col, bot_col, bot_col],
                         Blend::Alpha,
                     );
-                    let rc_a = if played { ca.lighten(0.25).opacity(0.95) } else { ca.opacity(0.38) };
-                    let rc_b = if played { cb.lighten(0.25).opacity(0.95) } else { cb.opacity(0.38) };
-                    list.capsule_gradient([xa, ya], [xb, yb], 0.75 * v, rc_a, rc_b, Blend::Alpha);
+                    let ridge_col = Colour::WHITE.opacity(if played { 0.90 } else { 0.32 });
+                    list.capsule_gradient([xa, ya], [xb, yb], 0.75 * v, ridge_col, ridge_col, Blend::Alpha);
                 }
 
                 // Playhead marker.
@@ -2693,7 +2705,7 @@ impl HudState {
             20.0 + COUNTER_BOX
         };
         if self.bpm_display && !game.timing_points.is_empty() {
-            bottom += 10.0 + COUNTER_BOX * 0.8;
+            bottom += 10.0 + 16.0;
         }
         if self.pp_display && !game.pp_events.is_empty() {
             bottom += 10.0 + COUNTER_BOX * 0.8;
@@ -3562,12 +3574,21 @@ SliderTickRate:1
         assert!(hud.song_progress);
         assert_eq!(hud.song_progress_style, SongProgressStyle::DifficultyGraph);
 
-        // 1. Default style (DifficultyGraph) + BPM counter on.
+        // 1. Default style (DifficultyGraph) + BPM counter on (monochrome neutral grey/white).
         let mut list_graph = DrawList::new();
         hud.draw(&game, &assets, &mut list_graph, &mapper, 3000.0);
         assert_eq!(hud.ur_bar_y, 716.0, "UR bar must shift up above Argon song progress");
         let bottom_with_bpm = hud.top_right_column_bottom(&game, &assets);
         assert!(list_graph.vertices.len() > 800, "DifficultyGraph emits curve + ridge + HUD quads");
+        for q in list_graph.vertices.chunks_exact(4) {
+            if q[0].pos[1] > 728.0 * mapper.virt {
+                let c = q[0].color;
+                assert!(
+                    (c[0] - c[1]).abs() < 0.05 && (c[1] - c[2]).abs() < 0.05,
+                    "DifficultyGraph must stay monochrome (got {c:?})"
+                );
+            }
+        }
 
         // 2. DensityHeatmap style.
         hud.song_progress_style = SongProgressStyle::DensityHeatmap;
@@ -3657,10 +3678,49 @@ SliderTickRate:1
         only_bpm.judgement_counter = false;
         let mut l_bpm = DrawList::new();
         only_bpm.draw(&game, &assets, &mut l_bpm, &mapper, 1000.0);
-        let bpm_ys: Vec<f32> = top_right_ys(&l_bpm).into_iter().filter(|&y| y > acc_max_y + 1.0).collect();
-        assert!(!bpm_ys.is_empty(), "BPM counter quads missing below accuracy");
-        let bpm_min_y = bpm_ys.iter().copied().fold(f32::INFINITY, f32::min);
-        let bpm_max_y = bpm_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let bpm_quads: Vec<&[crate::draw::Vertex]> = l_bpm
+            .vertices
+            .chunks_exact(4)
+            .filter(|q| {
+                q[0].pos[0] > 1000.0 * mapper.virt
+                    && q[0].pos[1] < 200.0 * mapper.virt
+                    && q[0].pos[1].min(q[2].pos[1]) > acc_max_y + 1.0
+            })
+            .collect();
+        assert!(!bpm_quads.is_empty(), "BPM counter quads missing below accuracy");
+        let blue_lighter = crate::draw::Colour::from_hex(0xDDFFFF);
+        assert!(
+            bpm_quads.iter().all(|q| {
+                let c = q[0].color;
+                (c[0] - blue_lighter.r).abs() < 0.02
+                    && (c[1] - blue_lighter.g).abs() < 0.02
+                    && (c[2] - blue_lighter.b).abs() < 0.02
+            }),
+            "BPM counter must use BlueLighter #DDFFFF"
+        );
+        // Rightmost quads belong to the smaller 8px "BPM" suffix, to the right of the 16px digits.
+        let max_x_quad = bpm_quads
+            .iter()
+            .max_by(|a, b| a[0].pos[0].total_cmp(&b[0].pos[0]))
+            .unwrap();
+        let min_x_quad = bpm_quads
+            .iter()
+            .min_by(|a, b| a[0].pos[0].total_cmp(&b[0].pos[0]))
+            .unwrap();
+        let suffix_h = (max_x_quad[2].pos[1] - max_x_quad[0].pos[1]).abs();
+        let digit_h = (min_x_quad[2].pos[1] - min_x_quad[0].pos[1]).abs();
+        assert!(
+            suffix_h <= 9.0 * mapper.virt && digit_h > suffix_h,
+            "expected 'BPM' suffix ({suffix_h}) to sit right of larger digits ({digit_h})"
+        );
+        let bpm_min_y = bpm_quads
+            .iter()
+            .map(|q| q[0].pos[1].min(q[2].pos[1]))
+            .fold(f32::INFINITY, f32::min);
+        let bpm_max_y = bpm_quads
+            .iter()
+            .map(|q| q[0].pos[1].min(q[2].pos[1]))
+            .fold(f32::NEG_INFINITY, f32::max);
 
         let mut both = HudState::new();
         both.song_progress = false;
@@ -3674,7 +3734,7 @@ SliderTickRate:1
         assert!(!pp_below_bpm_ys.is_empty(), "PP counter quads missing below BPM");
         let pp_below_bpm_min_y = pp_below_bpm_ys.iter().copied().fold(f32::INFINITY, f32::min);
         assert!(
-            pp_below_bpm_min_y > bpm_min_y + 20.0 * mapper.virt,
+            pp_below_bpm_min_y > bpm_min_y + 14.0 * mapper.virt,
             "PP ({pp_below_bpm_min_y}) must sit cleanly below BPM ({bpm_min_y})"
         );
 
