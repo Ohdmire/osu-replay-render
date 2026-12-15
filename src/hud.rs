@@ -1115,46 +1115,17 @@ impl HudState {
                     m.virt([0.0, 20.0 + COUNTER_BOX + 10.0])[1],
                 )
             };
-            let col = Colour::from_hex(0xDDFFFF);
-            let ink_bottom = top + 16.0 * v;
-
-            let suffix_size = 8.0 * v;
-            let (bw, btop, bbot) = ttf_measure(assets.venera, "BPM", suffix_size, 0.0);
-            draw_ttf_text(
-                list,
-                assets.atlas,
-                assets.venera,
-                true,
-                "BPM",
-                [right - bw * 0.5, ink_bottom - (bbot - btop) * 0.5],
-                suffix_size,
-                col,
-                0.0,
-                Blend::Alpha,
-            );
-
             let text = format!("{}", self.bpm.display.round().max(0.0) as i64);
-            let num_size = 16.0 * v;
-            let (slot_w, ntop, nbot) = ttf_measure(assets.venera, "5", num_size, 0.0);
-            let num_h = nbot - ntop;
-            let num_right = right - bw - 2.0 * v;
-            let num_left = num_right - slot_w * text.len() as f32;
-            let mut buf = [0u8; 4];
-            for (idx, ch) in text.chars().enumerate() {
-                let s = ch.encode_utf8(&mut buf);
-                draw_ttf_text(
-                    list,
-                    assets.atlas,
-                    assets.venera,
-                    true,
-                    s,
-                    [num_left + (idx as f32 + 0.5) * slot_w, ink_bottom - num_h * 0.5],
-                    num_size,
-                    col,
-                    0.0,
-                    Blend::Alpha,
-                );
-            }
+            draw_venera_suffixed_count(
+                list,
+                assets,
+                &text,
+                "BPM",
+                right,
+                top,
+                v,
+                Colour::from_hex(0xDDFFFF),
+            );
         }
 
         // --- PP counter (`ArgonPerformancePointsCounter`, below BPM / Accuracy) -
@@ -2011,19 +1982,22 @@ impl HudState {
             draw_ttf_text(list, assets.atlas, assets.semibold, false, "LATE", [centre[0] + half_w + 24.0 * m.virt, ey], 10.0 * m.virt, Colour::WHITE.opacity(label_a), 1.0 * m.virt, Blend::Alpha);
         }
 
-        // Live UR value above the bar.
-        let text = format!("UR {}", last.ur.round() as i64);
-        draw_ttf_text(
+        // Live UR value above the bar (`TrianglesUnstableRateCounter`:
+        // Venera 16px fixedWidth digits + 2px + Venera 8px "UR", `#DDFFFF`).
+        let v = m.virt;
+        let ur_text = format!("{}", last.ur.round() as i64);
+        let (uw, _, _) = ttf_measure(assets.venera, "UR", 8.0 * v, 0.0);
+        let (slot_w, _, _) = ttf_measure(assets.venera, "5", 16.0 * v, 0.0);
+        let total_w = slot_w * ur_text.len() as f32 + 2.0 * v + uw;
+        draw_venera_suffixed_count(
             list,
-            assets.atlas,
-            assets.semibold,
-            false,
-            &text,
-            [centre[0], cy - 26.0 * m.virt],
-            22.0 * m.virt,
-            Colour::WHITE.opacity(0.95),
-            2.0 * m.virt,
-            Blend::Alpha,
+            assets,
+            &ur_text,
+            "UR",
+            centre[0] + total_w * 0.5,
+            cy - 34.0 * v,
+            v,
+            Colour::from_hex(0xDDFFFF),
         );
     }
 
@@ -2616,6 +2590,59 @@ fn legacy_fill_colour(hp: f64) -> Colour {
     }
 }
 
+/// Draws osu!lazer `Triangles*Counter` (`BPMCounter` / `TrianglesUnstableRateCounter`):
+/// Venera 16px fixed-width digits + 2px + Venera 8px suffix, baseline-aligned in `#DDFFFF`.
+#[allow(clippy::too_many_arguments)]
+fn draw_venera_suffixed_count(
+    list: &mut DrawList,
+    assets: &Assets,
+    digits: &str,
+    suffix: &str,
+    right_x: f32,
+    top_y: f32,
+    v: f32,
+    colour: Colour,
+) {
+    let ink_bottom = top_y + 16.0 * v;
+
+    let suffix_size = 8.0 * v;
+    let (sw, stop, sbot) = ttf_measure(assets.venera, suffix, suffix_size, 0.0);
+    draw_ttf_text(
+        list,
+        assets.atlas,
+        assets.venera,
+        true,
+        suffix,
+        [right_x - sw * 0.5, ink_bottom - (sbot - stop) * 0.5],
+        suffix_size,
+        colour,
+        0.0,
+        Blend::Alpha,
+    );
+
+    let num_size = 16.0 * v;
+    let (slot_w, ntop, nbot) = ttf_measure(assets.venera, "5", num_size, 0.0);
+    let num_h = nbot - ntop;
+    let num_right = right_x - sw - 2.0 * v;
+    let num_left = num_right - slot_w * digits.len() as f32;
+    let mut buf = [0u8; 4];
+    for (idx, ch) in digits.chars().enumerate() {
+        let s = ch.encode_utf8(&mut buf);
+        draw_ttf_text(
+            list,
+            assets.atlas,
+            assets.venera,
+            true,
+            s,
+            [num_left + (idx as f32 + 0.5) * slot_w, ink_bottom - num_h * 0.5],
+            num_size,
+            colour,
+            0.0,
+            Blend::Alpha,
+        );
+    }
+}
+
 impl HudState {
     /// Draws osu!lazer's `ArgonJudgementCounterDisplay` (`Simple` mode:
     /// GREAT / OK / MEH / MISS) vertically on the centre-left margin.
@@ -2634,15 +2661,10 @@ impl HudState {
         const TOTAL_H: f32 = 4.0 * ITEM_H + 3.0 * SPACING;
 
         let counts = game.judgement_counts_at(t);
-        let max_count = counts.into_iter().max().unwrap_or(0);
-        let wireframe_digits = max_count.to_string().len().max(2);
-
         let v = m.virt;
         let base_x = 36.0 * v;
         let start_y = (768.0 - TOTAL_H) * 0.5;
         let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * SCALE * v };
-        let col_w = cd.slot_w('0', 1.0) * wireframe_digits as f32;
-        let right_x = base_x + col_w;
         let label_size = 12.0 * SCALE * v;
 
         let rows = [
@@ -2672,20 +2694,7 @@ impl HudState {
 
             let text = count.to_string();
             let active_w = cd.run_width(&text, 1.0);
-            let leading = wireframe_digits.saturating_sub(text.len());
-            if leading > 0 {
-                let wireframe: String = std::iter::repeat('0').take(leading).collect();
-                cd.draw_top(
-                    list,
-                    &wireframe,
-                    right_x - active_w,
-                    num_top_y,
-                    1.0,
-                    Colour::WHITE.opacity(0.25),
-                    Blend::Alpha,
-                );
-            }
-            cd.draw_top(list, &text, right_x, num_top_y, 1.0, Colour::WHITE, Blend::Alpha);
+            cd.draw_top(list, &text, base_x + active_w, num_top_y, 1.0, Colour::WHITE, Blend::Alpha);
         }
     }
 
@@ -3828,7 +3837,7 @@ SliderTickRate:1
             .chunks_exact(4)
             .filter(|q| in_centre_left(q))
             .collect();
-        assert!(extra.len() >= 16, "expected labels + wireframe + digits for 4 rows");
+        assert!(extra.len() >= 12, "expected labels + digits for 4 rows");
 
         let has_colour = |hex: u32| -> bool {
             let target = crate::draw::Colour::from_hex(hex);
@@ -3845,6 +3854,6 @@ SliderTickRate:1
         assert!(has_colour(0xED1121), "MISS label colour missing");
 
         let has_wireframe = extra.iter().any(|q| (q[0].color[3] - 0.25).abs() < 0.02);
-        assert!(has_wireframe, "leading 0.25 wireframe digit missing");
+        assert!(!has_wireframe, "leading 0.25 wireframe placeholder should be removed");
     }
 }

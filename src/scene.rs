@@ -4742,14 +4742,14 @@ fn draw_circle_piece_legacy(
                 NumAlign::Centre,
             );
         } else {
-            // Fallback when the legacy skin ships no `default-0..9` font.
+            // Fallback when the legacy skin ships no `default-0..9` font (`LegacyMainCirclePiece`: `OsuFont.Numeric` size 40).
             let num_text = number.to_string();
             let font_px = 40.0 * s * number_scale;
             draw_ttf_text(
                 list,
                 assets.atlas,
-                assets.semibold,
-                false,
+                assets.venera,
+                true,
                 &num_text,
                 centre,
                 font_px,

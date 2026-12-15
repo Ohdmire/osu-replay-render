@@ -1161,7 +1161,7 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
         draw_ttf_text(
             list,
             assets.atlas,
-            assets.bold,
+            assets.venera,
             true,
             b_rank.letter(),
             bc,
