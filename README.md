@@ -60,6 +60,7 @@ osu_replay_render map.osu replay.osr --results-only --png-dir out --fps 1 --resu
 | `--skin <argon\|argon-pro\|dir>` | `argon-pro` | 内置 Argon Pro（`argon` 与之等价），或传入解包皮肤目录（缺元素逐块回退 Argon Pro） |
 | `--argon-hud` | `off` | 使用自定义皮肤目录时仍强制使用 Argon HUD |
 | `--skin-colours` | `off` | 强制用皮肤 combo 色覆盖谱面 `[Colours]`（默认优先谱面色） |
+| `--torus-dir <dir>` | — | 运行期加载用户本地提供的 Torus `.otf`/`.ttf` 字体目录（别名 `--torus-fonts` / `--font-dir`）；未指定或缺失字重时自动回退内置 Exo 2 |
 | `--bg <on\|off>` | `on` | 谱面背景图显隐（`--storyboard` 或 `--video` 开启时由其层接管） |
 | `--bg-opacity <0..1>` | `0.3` | 背景不透明度（`1 - DimLevel`） |
 | `--break-lighten <on\|off>` | `on` | 休息段背景自动提亮 |
@@ -76,6 +77,12 @@ osu_replay_render map.osu replay.osr --results-only --png-dir out --fps 1 --resu
 | `--score classic` | standardised | HUD 显示按 lazer `Classic` 换算后的经典分 |
 | `--guides <on\|off>` | `on` | UR 条判定窗口引导线 |
 | `--pp <on\|off>` | `on` | 实时 PP 计数器（基于 `rosu-pp` 逐物件推进） |
+| `--bpm <on\|off>` | `on` | 实时 BPM 计数器（`Venera` 字体，位于准度下方；`--no-bpm` 关闭） |
+| `--judgement-counter <on\|off>` | `on` | Argon Pro 判定计数（`GREAT / OK / MEH / MISS`；`--no-judgement-counter` 关闭） |
+| `--sb-counter <auto\|on\|off>` | `auto` | 判定计数第 5 行 `SB`（SliderBreak）：`auto` 在 stable / classic 回放时自动显示，lazer / autoplay 自动隐藏；裸 `--sb-counter` 等价 `on` |
+| `--song-progress <on\|off>` | `on` | Argon Pro 底部歌曲进度条与内嵌密度曲线（`--no-song-progress` 关闭） |
+| `--key-flow <on\|off>` | `off` | 在按键计数器（`Z/X/C`）上方渲染 `FlowKeyCounterDisplay` 按键条状瀑布流（`--no-key-flow` 关闭） |
+| `--key-flow-duration <ms>` | `500` | 按键瀑布流生长/上滑时长（`250..=4000` 实时毫秒） |
 | `--offset-heatmap <on\|off>` | `off` | 玩法底部实时叠加打击偏移热力图 |
 | `--results <secs\|off>` | `4` | 玩法结束后追加结算屏时长（秒）；`off` 关闭 |
 | `--results-only` | `off` | 仅渲染结算屏（不渲染玩法帧） |
@@ -159,7 +166,20 @@ if renderer.pending_len() > 0 {
 
 - **无 MSAA SDF 渲染**：圆环、圆盘、胶囊、圆弧等全部采用解析式抗锯齿 SDF 图元；滑条身体使用每体一张 `R16Float` SDF 预通道，在单次场景 pass 中按 `OsuPlayfield` 层级合成。
 - **异步回读流水线**：CLI 视频导出使用 GPU compute 将 `Bgra8` 转为 `NV12`（BT.601 limited），经 3 槽位有界 ring 交由独立 writer 线程异步 `map_async` + `wait_for_submission_index` 写入 `ffmpeg`，渲染线程不阻塞在 CPU 拷贝。
-- **内嵌资产**：`assets/` 通过 `include_bytes!` 编入二进制（`Exo 2` 四字重 + `Venera 500`、Argon Pro 音效与基础光标/转盘纹理），运行时零外部文件依赖。
+- **内嵌资产**：`assets/` 通过 `include_bytes!` 编入二进制，运行时零外部文件依赖（可选通过 `--torus-dir` 运行期外挂 Torus 字体）。
+
+## 资产来源与版权声明
+
+`assets/` 目录下的资源均归属其各自版权方与上游开源许可，**不随本项目源代码的 MIT 许可一并重新授权**：
+
+- **`assets/cursor/`、`assets/modicons/`、`assets/spinner/`、`assets/sounds/Argon/`、`assets/sounds/ArgonPro/`**：
+  来源于 [ppy/osu-resources](https://github.com/ppy/osu-resources)（osu!lazer 官方皮肤纹理、Mod 图标与 Argon / Argon Pro 打击音效），**版权归 ppy Pty Ltd 所有**，遵循上游 `osu-resources` 的原始许可协议（CC BY-NC 4.0 / 各目录对应许可条款）。
+- **`assets/fonts/Venera-500.otf`**：
+  来源于 [ppy/osu-web](https://github.com/ppy/osu-web) 与 [ppy/osu-resources](https://github.com/ppy/osu-resources)（用于 osu!lazer `OsuFont.Numeric`），版权归原字体作者，随 ppy Pty Ltd 相关项目分发。
+- **`assets/fonts/Exo2-*.ttf` 与 `assets/fonts/OFL-Exo2.txt`**：
+  开源字体 **Exo 2**（Natanael Gama），采用 SIL Open Font License 1.1（[OFL-Exo2.txt](assets/fonts/OFL-Exo2.txt)），作为默认内置文本与 HUD 计数器回退字体。
+- **Torus 字体说明（未随仓库分发）**：
+  osu!lazer UI 使用的 **Torus** 为商业授权字体，**本仓库不包含、不提交也不分发任何 Torus 字体文件**（`.gitignore` 已屏蔽 `assets/fonts/Torus*`）。如用户自行持有合法授权的字体文件，可通过 `--torus-dir <dir>`（或库接口 `FontOverrides::from_dir`）在运行期加载。
 
 ## 开发与验证
 
@@ -172,4 +192,5 @@ if renderer.pending_len() > 0 {
 
 ## 许可
 
-[MIT](LICENSE)
+- 本项目源代码采用 [MIT](LICENSE) 许可。
+- osu! 为 **ppy Pty Ltd** 的游戏与商标；本项目为独立第三方工具，与 ppy Pty Ltd 无官方关联。
