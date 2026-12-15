@@ -7479,8 +7479,8 @@ SliderTickRate:1
         assert!(game.flashlight);
         // Inject synthetic combo timeline covering 0 -> 100 -> 200 to test combo-based shrink.
         game.score_events = vec![
-            crate::game::ScoreEvent { time: 10000.0, combo: 100, score: 1000, classic_score: 1000, accuracy: 1.0 },
-            crate::game::ScoreEvent { time: 10500.0, combo: 200, score: 2000, classic_score: 2000, accuracy: 1.0 },
+            crate::game::ScoreEvent { time: 10000.0, combo: 100, score: 1000, classic_score: 1000, accuracy: 1.0, counts: [0; 4] },
+            crate::game::ScoreEvent { time: 10500.0, combo: 200, score: 2000, classic_score: 2000, accuracy: 1.0, counts: [0; 4] },
         ];
         let mut skin = crate::skin::load_skin(None).unwrap();
         let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
@@ -7624,6 +7624,7 @@ SliderTickRate:1
             score: 1000,
             classic_score: 1000,
             accuracy: 1.0,
+            counts: [0; 4],
         }];
         let mut scene = SceneState::new(&game, 1280, 720);
         scene.hud.visible = false;

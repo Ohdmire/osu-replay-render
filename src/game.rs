@@ -540,6 +540,9 @@ pub struct ScoreEvent {
     pub score: i64,
     pub classic_score: i64,
     pub accuracy: f64,
+    /// Cumulative basic judgement counts `[great(300), ok(100), meh(50), miss]`
+    /// after applying this judgement event.
+    pub counts: [u32; 4],
 }
 
 /// One timed hit for the unstable-rate bar: the same event set the engine
@@ -855,6 +858,13 @@ impl GameData {
     pub fn bpm_at(&self, t: f64) -> f64 {
         let rate = if self.rate.is_finite() && self.rate > 0.0 { self.rate } else { 1.0 };
         self.base_bpm_at(t) * rate
+    }
+
+    /// Cumulative basic judgement counts `[great(300), ok(100), meh(50), miss]`
+    /// at beatmap time `t` (ms). Stateless and seek-safe.
+    pub fn judgement_counts_at(&self, t: f64) -> [u32; 4] {
+        let idx = self.score_events.partition_point(|ev| ev.time <= t);
+        if idx == 0 { [0; 4] } else { self.score_events[idx - 1].counts }
     }
 }
 
@@ -1190,15 +1200,26 @@ pub fn build(
     }
 
     // Full score state timeline.
+    let mut running_counts = [0u32; 4];
     let score_events: Vec<ScoreEvent> = engine
         .timeline
         .iter()
-        .map(|e| ScoreEvent {
-            time: e.time,
-            combo: e.combo,
-            score: e.score,
-            classic_score: e.classic_score,
-            accuracy: e.accuracy,
+        .map(|e| {
+            match e.result {
+                HitResult::Great | HitResult::Perfect => running_counts[0] += 1,
+                HitResult::Ok => running_counts[1] += 1,
+                HitResult::Meh => running_counts[2] += 1,
+                HitResult::Miss => running_counts[3] += 1,
+                _ => {}
+            }
+            ScoreEvent {
+                time: e.time,
+                combo: e.combo,
+                score: e.score,
+                classic_score: e.classic_score,
+                accuracy: e.accuracy,
+                counts: running_counts,
+            }
         })
         .collect();
 
@@ -2080,6 +2101,12 @@ pub fn health_at(game: &GameData, t: f64) -> f64 {
 /// Effective gameplay BPM at beatmap time `t` (with DT/HT rate applied).
 pub fn bpm_at(game: &GameData, t: f64) -> f64 {
     game.bpm_at(t)
+}
+
+/// Cumulative basic judgement counts `[great(300), ok(100), meh(50), miss]`
+/// at beatmap time `t` (ms).
+pub fn judgement_counts_at(game: &GameData, t: f64) -> [u32; 4] {
+    game.judgement_counts_at(t)
 }
 
 /// Re-map object colours through a loaded skin's combo colours
