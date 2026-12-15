@@ -165,6 +165,8 @@ struct Options {
     pp: bool,
     /// Whether the live BPM counter renders. Default on; `--bpm off` / `--no-bpm` hides it.
     bpm: bool,
+    /// Whether the Argon Pro live judgement counters render. Default on; `--judgement-counter off` / `--no-judgement-counter` hides it.
+    judgement_counter: bool,
     /// Whether the Argon Pro bottom song progress bar renders. Default on.
     song_progress: bool,
     /// Argon Pro bottom song progress style (`graph|heatmap|classic`).
@@ -308,6 +310,7 @@ struct ConfigJson {
     hud: Option<bool>,
     pp: Option<bool>,
     bpm: Option<bool>,
+    judgement_counter: Option<bool>,
     song_progress: Option<bool>,
     song_progress_style: Option<String>,
     audio: Option<String>,
@@ -458,6 +461,7 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
     if let Some(v) = c.hud { opts.hud = v; }
     if let Some(v) = c.pp { opts.pp = v; }
     if let Some(v) = c.bpm { opts.bpm = v; }
+    if let Some(v) = c.judgement_counter { opts.judgement_counter = v; }
     if let Some(v) = c.song_progress { opts.song_progress = v; }
     if let Some(v) = c.song_progress_style {
         opts.song_progress_style = parse_song_progress_style(&v)?;
@@ -598,6 +602,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         hud: true,
         pp: true,
         bpm: true,
+        judgement_counter: true,
         song_progress: true,
         song_progress_style: osu_replay_render::SongProgressStyle::DifficultyGraph,
         audio: None,
@@ -787,6 +792,12 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             }
             "--no-bpm" => {
                 opts.bpm = false;
+            }
+            "--judgement-counter" => {
+                opts.judgement_counter = parse_on_off(&args, &mut i, "judgement-counter")?;
+            }
+            "--no-judgement-counter" => {
+                opts.judgement_counter = false;
             }
             "--song-progress" => {
                 opts.song_progress = parse_on_off(&args, &mut i, "song-progress")?;
@@ -1441,6 +1452,7 @@ fn main() {
     state.hud.visible = opts.hud;
     state.hud.pp_display = opts.pp;
     state.hud.bpm_display = opts.bpm;
+    state.hud.judgement_counter = opts.judgement_counter;
     state.hud.song_progress = opts.song_progress;
     state.hud.song_progress_style = opts.song_progress_style;
     state.hud.argon_hud = opts.argon_hud;

@@ -804,16 +804,20 @@ pub struct HudState {
     pub visible: bool,
     score: Rolling,
     acc: Rolling,
-    /// Live PP counter (`ArgonPerformancePointsCounter`: int, 250ms roll).
-    pp: Rolling,
-    /// Whether the live PP counter renders (lazer's legacy-skin HUD ships
-    /// no PP counter; the renderer shows it for every skin by default).
-    pub pp_display: bool,
     /// Live BPM counter (`TimingPointAt(t).BPM * rate`): int, 250ms roll,
-    /// rendered directly below PP (or Accuracy when PP is hidden). Default on.
+    /// rendered directly below Accuracy. Default on.
     pub bpm_display: bool,
     bpm: Rolling,
     bpm_seeded: bool,
+    /// Live Argon Pro judgement counters (`ArgonJudgementCounterDisplay`:
+    /// GREAT / OK / MEH / MISS vertically stacked on the centre-left). Default on.
+    pub judgement_counter: bool,
+    /// Live PP counter (`ArgonPerformancePointsCounter`: int, 250ms roll).
+    pp: Rolling,
+    /// Whether the live PP counter renders (directly below BPM / Accuracy;
+    /// lazer's legacy-skin HUD ships no PP counter, the renderer shows it
+    /// for every skin by default).
+    pub pp_display: bool,
     /// Argon Pro bottom song progress bar (`ArgonSongProgress`). Default on
     /// when not using the legacy top-right song progress pie.
     pub song_progress: bool,
@@ -907,6 +911,7 @@ impl HudState {
             bpm_display: true,
             bpm: Rolling::new(),
             bpm_seeded: false,
+            judgement_counter: true,
             song_progress: true,
             song_progress_style: SongProgressStyle::DifficultyGraph,
             song_progress_display: 0.0,
@@ -1077,54 +1082,7 @@ impl HudState {
             acc_cd.draw_top(list, &whole_s, whole_right, acc_top, 1.0, Colour::WHITE, Blend::Alpha);
         }
 
-        // --- PP counter (`ArgonPerformancePointsCounter` style) -----------------
-        // Live PP off the gradual timeline, rounded to int (`Math.Round`
-        // AwayFromZero) with the same 250ms roll as the other counters.
-        // Shown for EVERY skin (deliberate deviation: lazer's legacy-skin
-        // MainHUD container ships no PP counter) - under legacy skins it
-        // hangs below the legacy accuracy run instead of the argon one.
-        if self.pp_display && !game.pp_events.is_empty() {
-            let v = m.virt;
-            let pp = crate::pp::pp_at(&game.pp_events, t);
-            self.pp.set(pp.round(), rt);
-            self.pp.update(rt);
-
-            // `new ArgonPerformancePointsCounter { Scale = new Vector2(0.8f) }`:
-            // the whole counter renders at 0.8x the base counter size.
-            let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * 0.8 * m.virt };
-            // Below the accuracy counter: (accuracy.X, accuracy.Y +
-            // accuracy.DrawHeight + 10) with TopRight anchors. ...
-            let (right, top) = if legacy_acc {
-                (m.screen_w - 17.0 * v, m.virt([0.0, self.l_score_h + 9.0 + self.l_acc_h + 10.0])[1])
-            } else {
-                // `performancePoints.Position = accuracy.X` (TopRight): the
-                // same right edge as the accuracy counter. The accuracy's
-                // DrawHeight is its glyph box (30 units).
-                (m.screen_w - 20.0 * v, m.virt([0.0, 20.0 + COUNTER_BOX + 10.0])[1])
-            };
-            let text = format!("{}", self.pp.display.round() as i64);
-            cd.draw_right(list, &text, right, top + cd.k() * TEX_BOX * 0.5, 1.0, Colour::WHITE, Blend::Alpha);
-
-            // "PP" label (Exo 2 Bold 12, Blue0), 2.5 left of the digits,
-            // top-aligned with the digit boxes.
-            let label_size = 12.0 * m.virt;
-            let (lw, _ltop, _lbottom) = ttf_measure(assets.bold, "PP", label_size, 0.0);
-            let label_right = right - cd.run_width(&text, 1.0) - 2.5 * m.virt;
-            draw_ttf_text(
-                list,
-                assets.atlas,
-                assets.bold,
-                true,
-                "PP",
-                [label_right - lw * 0.5, top + 4.0 * m.virt],
-                label_size,
-                Colour::from_hex(0x99DDFF),
-                0.0,
-                Blend::Alpha,
-            );
-        }
-
-        // --- BPM counter (top-right column, right below PP / Accuracy) ---------
+        // --- BPM counter (top-right column, right below Accuracy) ---------------
         if self.bpm_display && !game.timing_points.is_empty() {
             let v = m.virt;
             let live_bpm = game.bpm_at(t).round();
@@ -1141,20 +1099,15 @@ impl HudState {
             }
 
             let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * 0.8 * v };
-            let pp_offset = if self.pp_display && !game.pp_events.is_empty() {
-                10.0 + COUNTER_BOX * 0.8
-            } else {
-                0.0
-            };
             let (right, top) = if legacy_acc {
                 (
                     m.screen_w - 17.0 * v,
-                    m.virt([0.0, self.l_score_h + 9.0 + self.l_acc_h + 10.0 + pp_offset])[1],
+                    m.virt([0.0, self.l_score_h + 9.0 + self.l_acc_h + 10.0])[1],
                 )
             } else {
                 (
                     m.screen_w - 20.0 * v,
-                    m.virt([0.0, 20.0 + COUNTER_BOX + 10.0 + pp_offset])[1],
+                    m.virt([0.0, 20.0 + COUNTER_BOX + 10.0])[1],
                 )
             };
             let text = format!("{}", self.bpm.display.round().max(0.0) as i64);
@@ -1178,6 +1131,63 @@ impl HudState {
                 true,
                 "BPM",
                 [label_right - lw * 0.5, top + 4.0 * v],
+                label_size,
+                Colour::from_hex(0x99DDFF),
+                0.0,
+                Blend::Alpha,
+            );
+        }
+
+        // --- PP counter (`ArgonPerformancePointsCounter`, below BPM / Accuracy) -
+        // Live PP off the gradual timeline, rounded to int (`Math.Round`
+        // AwayFromZero) with the same 250ms roll as the other counters.
+        // Shown for EVERY skin (deliberate deviation: lazer's legacy-skin
+        // MainHUD container ships no PP counter) - under legacy skins it
+        // hangs below the legacy accuracy / BPM run instead of the argon one.
+        if self.pp_display && !game.pp_events.is_empty() {
+            let v = m.virt;
+            let pp = crate::pp::pp_at(&game.pp_events, t);
+            self.pp.set(pp.round(), rt);
+            self.pp.update(rt);
+
+            // `new ArgonPerformancePointsCounter { Scale = new Vector2(0.8f) }`:
+            // the whole counter renders at 0.8x the base counter size.
+            let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * 0.8 * m.virt };
+            let bpm_offset = if self.bpm_display && !game.timing_points.is_empty() {
+                10.0 + COUNTER_BOX * 0.8
+            } else {
+                0.0
+            };
+            // Below the accuracy (and BPM, when shown) counter: TopRight anchors.
+            let (right, top) = if legacy_acc {
+                (
+                    m.screen_w - 17.0 * v,
+                    m.virt([0.0, self.l_score_h + 9.0 + self.l_acc_h + 10.0 + bpm_offset])[1],
+                )
+            } else {
+                // `performancePoints.Position = accuracy.X` (TopRight): the
+                // same right edge as the accuracy counter. The accuracy's
+                // DrawHeight is its glyph box (30 units).
+                (
+                    m.screen_w - 20.0 * v,
+                    m.virt([0.0, 20.0 + COUNTER_BOX + 10.0 + bpm_offset])[1],
+                )
+            };
+            let text = format!("{}", self.pp.display.round() as i64);
+            cd.draw_right(list, &text, right, top + cd.k() * TEX_BOX * 0.5, 1.0, Colour::WHITE, Blend::Alpha);
+
+            // "PP" label (Exo 2 Bold 12, Blue0), 2.5 left of the digits,
+            // top-aligned with the digit boxes.
+            let label_size = 12.0 * m.virt;
+            let (lw, _ltop, _lbottom) = ttf_measure(assets.bold, "PP", label_size, 0.0);
+            let label_right = right - cd.run_width(&text, 1.0) - 2.5 * m.virt;
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.bold,
+                true,
+                "PP",
+                [label_right - lw * 0.5, top + 4.0 * m.virt],
                 label_size,
                 Colour::from_hex(0x99DDFF),
                 0.0,
@@ -1407,6 +1417,11 @@ impl HudState {
         // --- Live hit-offset heatmap (`AccuracyHeatmap` overlay) ------------------
         if self.offset_heatmap {
             self.draw_offset_heatmap(game, assets, list, m, t);
+        }
+
+        // --- Argon Pro judgement counter (`ArgonJudgementCounterDisplay`) -------
+        if self.judgement_counter {
+            self.draw_argon_judgement_counter(game, assets, list, m, t);
         }
 
         // --- Key overlay (Z/X/C tap display) ---------------------------------------
@@ -2594,7 +2609,79 @@ fn legacy_fill_colour(hp: f64) -> Colour {
 }
 
 impl HudState {
-    /// Bottom of the top-right score / accuracy / PP stack, in virtual
+    /// Draws osu!lazer's `ArgonJudgementCounterDisplay` (`Simple` mode:
+    /// GREAT / OK / MEH / MISS) vertically on the centre-left margin.
+    fn draw_argon_judgement_counter(
+        &self,
+        game: &GameData,
+        assets: &Assets,
+        list: &mut DrawList,
+        m: &Mapper,
+        t: f64,
+    ) {
+        const SCALE: f32 = 0.8;
+        const LABEL_H: f32 = 12.0 * SCALE;
+        const ITEM_H: f32 = (12.0 + COUNTER_BOX) * SCALE;
+        const SPACING: f32 = 16.0 * SCALE;
+        const TOTAL_H: f32 = 4.0 * ITEM_H + 3.0 * SPACING;
+
+        let counts = game.judgement_counts_at(t);
+        let max_count = counts.into_iter().max().unwrap_or(0);
+        let wireframe_digits = max_count.to_string().len().max(2);
+
+        let v = m.virt;
+        let base_x = 36.0 * v;
+        let start_y = (768.0 - TOTAL_H) * 0.5;
+        let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * SCALE * v };
+        let col_w = cd.slot_w('0', 1.0) * wireframe_digits as f32;
+        let right_x = base_x + col_w;
+        let label_size = 12.0 * SCALE * v;
+
+        let rows = [
+            ("GREAT", counts[0], Colour::from_hex(0x66CCFF)),
+            ("OK", counts[1], Colour::from_hex(0x88B300)),
+            ("MEH", counts[2], Colour::from_hex(0xFFCC22)),
+            ("MISS", counts[3], Colour::from_hex(0xED1121)),
+        ];
+
+        for (i, &(label, count, label_col)) in rows.iter().enumerate() {
+            let y_top = m.virt([0.0, start_y + i as f32 * (ITEM_H + SPACING)])[1];
+            let num_top_y = y_top + LABEL_H * v;
+
+            let (lw, ltop, lbot) = ttf_measure(assets.bold, label, label_size, 0.0);
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.bold,
+                true,
+                label,
+                [base_x + 2.5 * SCALE * v + lw * 0.5, y_top + (lbot - ltop) * 0.5],
+                label_size,
+                label_col,
+                0.0,
+                Blend::Alpha,
+            );
+
+            let text = count.to_string();
+            let active_w = cd.run_width(&text, 1.0);
+            let leading = wireframe_digits.saturating_sub(text.len());
+            if leading > 0 {
+                let wireframe: String = std::iter::repeat('0').take(leading).collect();
+                cd.draw_top(
+                    list,
+                    &wireframe,
+                    right_x - active_w,
+                    num_top_y,
+                    1.0,
+                    Colour::WHITE.opacity(0.25),
+                    Blend::Alpha,
+                );
+            }
+            cd.draw_top(list, &text, right_x, num_top_y, 1.0, Colour::WHITE, Blend::Alpha);
+        }
+    }
+
+    /// Bottom of the top-right score / accuracy / BPM / PP stack, in virtual
     /// units. The mod row and the hit-offset heatmap hang under this.
     fn top_right_column_bottom(&self, game: &GameData, assets: &Assets) -> f32 {
         let legacy_acc = !self.argon_hud
@@ -2605,10 +2692,10 @@ impl HudState {
         } else {
             20.0 + COUNTER_BOX
         };
-        if self.pp_display && !game.pp_events.is_empty() {
+        if self.bpm_display && !game.timing_points.is_empty() {
             bottom += 10.0 + COUNTER_BOX * 0.8;
         }
-        if self.bpm_display && !game.timing_points.is_empty() {
+        if self.pp_display && !game.pp_events.is_empty() {
             bottom += 10.0 + COUNTER_BOX * 0.8;
         }
         bottom
@@ -3502,5 +3589,206 @@ SliderTickRate:1
         assert_eq!(hud.ur_bar_y, 736.0);
         let bottom_no_bpm = hud.top_right_column_bottom(&game, &assets);
         assert!(bottom_with_bpm > bottom_no_bpm);
+    }
+
+    #[test]
+    fn bpm_renders_above_pp_in_top_right_column() {
+        use super::HudState;
+        use crate::draw::DrawList;
+        use crate::scene::{Assets, Mapper};
+
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,333.3333333333,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        game.pp_events = vec![(1000.0, 123.0)];
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1280, 720);
+
+        let top_right_ys = |list: &DrawList| -> Vec<f32> {
+            list.vertices
+                .chunks_exact(4)
+                .filter(|q| q[0].pos[0] > 1000.0 * mapper.virt && q[0].pos[1] < 200.0 * mapper.virt)
+                .map(|q| q[0].pos[1].min(q[2].pos[1]))
+                .collect()
+        };
+
+        let mut base = HudState::new();
+        base.bpm_display = false;
+        base.pp_display = false;
+        base.song_progress = false;
+        base.judgement_counter = false;
+        let mut l_base = DrawList::new();
+        base.draw(&game, &assets, &mut l_base, &mapper, 1000.0);
+        let base_ys = top_right_ys(&l_base);
+        let acc_max_y = base_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+
+        let mut only_bpm = HudState::new();
+        only_bpm.pp_display = false;
+        only_bpm.song_progress = false;
+        only_bpm.judgement_counter = false;
+        let mut l_bpm = DrawList::new();
+        only_bpm.draw(&game, &assets, &mut l_bpm, &mapper, 1000.0);
+        let bpm_ys: Vec<f32> = top_right_ys(&l_bpm).into_iter().filter(|&y| y > acc_max_y + 1.0).collect();
+        assert!(!bpm_ys.is_empty(), "BPM counter quads missing below accuracy");
+        let bpm_min_y = bpm_ys.iter().copied().fold(f32::INFINITY, f32::min);
+        let bpm_max_y = bpm_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+
+        let mut both = HudState::new();
+        both.song_progress = false;
+        both.judgement_counter = false;
+        let mut l_both = DrawList::new();
+        both.draw(&game, &assets, &mut l_both, &mapper, 1000.0);
+        let pp_below_bpm_ys: Vec<f32> = top_right_ys(&l_both)
+            .into_iter()
+            .filter(|&y| y > bpm_max_y + 1.0)
+            .collect();
+        assert!(!pp_below_bpm_ys.is_empty(), "PP counter quads missing below BPM");
+        let pp_below_bpm_min_y = pp_below_bpm_ys.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(
+            pp_below_bpm_min_y > bpm_min_y + 20.0 * mapper.virt,
+            "PP ({pp_below_bpm_min_y}) must sit cleanly below BPM ({bpm_min_y})"
+        );
+
+        // When BPM is hidden, PP shifts up to take the upper slot under Accuracy.
+        let mut only_pp = HudState::new();
+        only_pp.bpm_display = false;
+        only_pp.song_progress = false;
+        only_pp.judgement_counter = false;
+        let mut l_pp = DrawList::new();
+        only_pp.draw(&game, &assets, &mut l_pp, &mapper, 1000.0);
+        let pp_alone_ys: Vec<f32> = top_right_ys(&l_pp)
+            .into_iter()
+            .filter(|&y| y > acc_max_y + 1.0)
+            .collect();
+        assert!(!pp_alone_ys.is_empty());
+        let pp_alone_min_y = pp_alone_ys.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(pp_alone_min_y < pp_below_bpm_min_y);
+    }
+
+    #[test]
+    fn judgement_counts_at_and_argon_judgement_counter_draw() {
+        use super::HudState;
+        use crate::draw::DrawList;
+        use crate::game::ScoreEvent;
+        use crate::scene::{Assets, Mapper};
+
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        game.score_events = vec![
+            ScoreEvent { time: 1000.0, combo: 1, score: 300, classic_score: 300, accuracy: 1.0, counts: [1, 0, 0, 0] },
+            ScoreEvent { time: 1500.0, combo: 2, score: 400, classic_score: 400, accuracy: 0.75, counts: [1, 1, 0, 0] },
+            ScoreEvent { time: 2000.0, combo: 3, score: 450, classic_score: 450, accuracy: 0.6, counts: [1, 1, 1, 0] },
+            ScoreEvent { time: 2500.0, combo: 0, score: 450, classic_score: 450, accuracy: 0.5, counts: [1, 1, 1, 1] },
+        ];
+        assert_eq!(game.judgement_counts_at(500.0), [0, 0, 0, 0]);
+        assert_eq!(crate::judgement_counts_at(&game, 1000.0), [1, 0, 0, 0]);
+        assert_eq!(crate::judgement_counts_at(&game, 2200.0), [1, 1, 1, 0]);
+        assert_eq!(crate::judgement_counts_at(&game, 3000.0), [1, 1, 1, 1]);
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1280, 720);
+
+        let mut hud_on = HudState::new();
+        assert!(hud_on.judgement_counter);
+        let mut list_on = DrawList::new();
+        hud_on.draw(&game, &assets, &mut list_on, &mapper, 2600.0);
+
+        let mut hud_off = HudState::new();
+        hud_off.judgement_counter = false;
+        let mut list_off = DrawList::new();
+        hud_off.draw(&game, &assets, &mut list_off, &mapper, 2600.0);
+
+        let in_centre_left = |q: &[crate::draw::Vertex]| -> bool {
+            let x = q[0].pos[0];
+            let y = q[0].pos[1];
+            x >= 20.0 * mapper.virt
+                && x <= 250.0 * mapper.virt
+                && y >= 200.0 * mapper.virt
+                && y <= 550.0 * mapper.virt
+        };
+        let off_count = list_off.vertices.chunks_exact(4).filter(|q| in_centre_left(q)).count();
+        assert_eq!(off_count, 0, "centre-left judgement region should be empty when disabled");
+
+        let extra: Vec<&[crate::draw::Vertex]> = list_on
+            .vertices
+            .chunks_exact(4)
+            .filter(|q| in_centre_left(q))
+            .collect();
+        assert!(extra.len() >= 16, "expected labels + wireframe + digits for 4 rows");
+
+        let has_colour = |hex: u32| -> bool {
+            let target = crate::draw::Colour::from_hex(hex);
+            extra.iter().any(|q| {
+                let c = q[0].color;
+                (c[0] - target.r).abs() < 0.01
+                    && (c[1] - target.g).abs() < 0.01
+                    && (c[2] - target.b).abs() < 0.01
+            })
+        };
+        assert!(has_colour(0x66CCFF), "GREAT label colour missing");
+        assert!(has_colour(0x88B300), "OK label colour missing");
+        assert!(has_colour(0xFFCC22), "MEH label colour missing");
+        assert!(has_colour(0xED1121), "MISS label colour missing");
+
+        let has_wireframe = extra.iter().any(|q| (q[0].color[3] - 0.25).abs() < 0.02);
+        assert!(has_wireframe, "leading 0.25 wireframe digit missing");
     }
 }
