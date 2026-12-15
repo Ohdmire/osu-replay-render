@@ -605,6 +605,78 @@ pub(crate) fn argon_key_state_at(transitions: &[KeyTransition], t: f64, rate: f6
     (alpha, y_off, name_mix)
 }
 
+/// Single active/released bar state for [`flow_bars_at`] (`FlowKeyCounter.FlowBar`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FlowBarState {
+    /// Bottom Y offset relative to the flow container's bottom edge in `[-1.0, 0.0]`.
+    pub rel_y: f32,
+    /// Height relative to the flow container's height in `[0.0, 1.0]`.
+    pub rel_h: f32,
+    /// Opacity (`1.0` while held, easing to `0.8` over 250ms `OutQuart` on release).
+    pub alpha: f32,
+}
+
+/// Stateless exact `FlowKeyCounter` evaluator (`osu!lazer` PR #38760):
+/// returns all visible bars for a single key column at map time `t` (real-time
+/// UI clock `rt = t / rate`) from exact per-key replay transitions.
+pub(crate) fn flow_bars_at(
+    transitions: &[KeyTransition],
+    t: f64,
+    rate: f64,
+    duration_ms: f64,
+) -> Vec<FlowBarState> {
+    let d = duration_ms.clamp(250.0, 4000.0);
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    let end = transitions.partition_point(|e| e.time <= t);
+    if end == 0 {
+        return Vec::new();
+    }
+
+    let cutoff = t - d * rate;
+    let mut start = transitions.partition_point(|e| e.time <= cutoff);
+    // Include an already-held press that started before `cutoff` and either
+    // is still held or was released within the visible window.
+    if start > 0 && transitions[start - 1].pressed {
+        start -= 1;
+    }
+
+    let rt = t / rate;
+    let mut out = Vec::new();
+    for i in start..end {
+        if !transitions[i].pressed {
+            continue;
+        }
+        let rt_press = transitions[i].time / rate;
+        let rt_rel = transitions
+            .get(i + 1)
+            .filter(|e| !e.pressed && e.time <= t)
+            .map(|e| e.time / rate);
+
+        let (rel_y, rel_h, alpha) = match rt_rel {
+            None => (
+                0.0f32,
+                ((rt - rt_press) / d).clamp(0.0, 1.0) as f32,
+                1.0f32,
+            ),
+            Some(rel_t) => {
+                let age = rt - rel_t;
+                if age >= d {
+                    continue;
+                }
+                let h = ((rel_t - rt_press) / d).clamp(0.0, 1.0) as f32;
+                let y = -(age / d) as f32;
+                let a = value_at(rt, rel_t, rel_t + 250.0, 1.0, 0.8, Easing::OutQuart) as f32;
+                (y, h, a)
+            }
+        };
+
+        if rel_h > 0.0 {
+            out.push(FlowBarState { rel_y, rel_h, alpha });
+        }
+    }
+    out
+}
+
 /// Stateless exact `LegacyKeyCounter` evaluator (`LegacyKeyCounter.cs:102-131`):
 /// returns `(pressed, scale, count, name_alpha, count_alpha)` at map time `t`
 /// (with real-time UI clock `rt = t / rate`).
@@ -799,6 +871,11 @@ pub struct HudState {
     pub ur_guides: bool,
     /// Key overlay (Z/X/C tap display, lazer `ArgonKeyCounterDisplay`).
     pub key_overlay: bool,
+    /// Flowing key press waterfall bars above the key counter
+    /// (`FlowKeyCounterDisplay`, lazer PR #38760). Default off.
+    pub key_flow: bool,
+    /// Flow traversal / growth duration in real-time milliseconds (`250..=4000`, default 500).
+    pub key_flow_duration_ms: f64,
     /// Force the Argon HUD even with a user legacy skin
     /// (`--argon-hud`; the legacy HUD is the default when a skin
     /// provides its pieces).
@@ -861,6 +938,8 @@ impl HudState {
             offset_heatmap: false,
             ur_guides: true,
             key_overlay: true,
+            key_flow: false,
+            key_flow_duration_ms: 500.0,
             argon_hud: false,
             legacy: None,
             l_score: PropRoll::new(0.0),
@@ -1341,6 +1420,9 @@ impl HudState {
             } else {
                 self.draw_key_overlay(game, assets, list, m, t, rate);
             }
+            if self.key_flow {
+                self.draw_key_flow(game, list, m, t, rate, legacy_keys);
+            }
         }
         self.song_progress_last_rt = rt;
     }
@@ -1569,6 +1651,63 @@ impl HudState {
                 0.0,
                 Blend::Alpha,
             );
+        }
+    }
+
+    /// `FlowKeyCounterDisplay` port (`osu!lazer` PR #38760): vertical key-press
+    /// waterfall bars aligned directly above `ArgonKeyCounterDisplay`'s Z/X/C
+    /// columns, with top-60px gradient fade.
+    fn draw_key_flow(
+        &self,
+        game: &GameData,
+        list: &mut DrawList,
+        m: &Mapper,
+        t: f64,
+        rate: f64,
+        legacy_keys: bool,
+    ) {
+        const COUNTER_W: f32 = 52.5;
+        const COUNTER_H: f32 = 45.0;
+        const SPACING: f32 = 2.0;
+        const CORNER_R: f32 = 3.0; // ArgonKeyCounter.LINE_HEIGHT / 2
+        const GAP: f32 = 4.0;
+        const FLOW_H: f32 = 200.0;
+        const FADE_H: f32 = 60.0;
+
+        let total_w = 3.0 * COUNTER_W + 2.0 * SPACING;
+        let x1 = m.screen_w - 36.0 * m.virt;
+        let x0 = x1 - total_w * m.virt;
+        let y1 = m.virt([0.0, 768.0 - 66.0])[1];
+        let flow_bottom = if legacy_keys {
+            y1
+        } else {
+            y1 - (COUNTER_H + GAP) * m.virt
+        };
+        let flow_h = FLOW_H * m.virt;
+        let flow_top = flow_bottom - flow_h;
+        let fade_bottom = flow_top + FADE_H * m.virt;
+        let col_w = COUNTER_W * m.virt;
+        let r = CORNER_R * m.virt;
+
+        for k in 0..3 {
+            let col_cx = x0 + (k as f32 * (COUNTER_W + SPACING) + COUNTER_W * 0.5) * m.virt;
+            for bar in flow_bars_at(&game.key_transitions[k], t, rate, self.key_flow_duration_ms) {
+                let bar_bottom = flow_bottom + bar.rel_y * flow_h;
+                let bar_h = (bar.rel_h * flow_h).max(1.0);
+                let bar_top = bar_bottom - bar_h;
+                if bar_bottom <= flow_top {
+                    continue;
+                }
+                list.rounded_rect_top_fade(
+                    [col_cx, (bar_top + bar_bottom) * 0.5],
+                    [col_w, bar_h],
+                    r,
+                    Colour::WHITE.opacity(bar.alpha),
+                    flow_top,
+                    fade_bottom,
+                    Blend::Alpha,
+                );
+            }
         }
     }
 
@@ -3684,5 +3823,121 @@ SliderTickRate:1
             !has_colour(0xED7787, &extra_classic_off),
             "SB row should stay hidden when SbCounterMode::Off even on classic replays"
         );
+    }
+
+    #[test]
+    fn flow_key_counter_matches_lazer_timing_and_aligns_above_key_counters() {
+        use super::{flow_bars_at, value_at, Easing, HudState};
+        use crate::draw::{DrawList, MODE_ROUNDED};
+        use crate::game::KeyTransition;
+        use crate::scene::{Assets, Mapper};
+
+        // Press for 100ms (1000..1100), then hold long (1500..2200) -> caps at height 1.0,
+        // and slides past cutoff after release.
+        let tr = [
+            KeyTransition { time: 1000.0, pressed: true, position: [0.0, 0.0] },
+            KeyTransition { time: 1100.0, pressed: false, position: [0.0, 0.0] },
+            KeyTransition { time: 1500.0, pressed: true, position: [0.0, 0.0] },
+            KeyTransition { time: 2200.0, pressed: false, position: [0.0, 0.0] },
+        ];
+
+        // While held at 1050ms: 50 / 500 = 0.1 height, anchored at bottom (rel_y = 0).
+        let b = flow_bars_at(&tr, 1050.0, 1.0, 500.0);
+        assert_eq!(b.len(), 1);
+        assert!((b[0].rel_h - 0.1).abs() < 1e-6);
+        assert_eq!(b[0].rel_y, 0.0);
+        assert_eq!(b[0].alpha, 1.0);
+
+        // 150ms after release (t=1250): frozen rel_h = 0.2, rel_y = -0.3, OutQuart alpha -> 0.8.
+        let b = flow_bars_at(&tr, 1250.0, 1.0, 500.0);
+        assert_eq!(b.len(), 1);
+        assert!((b[0].rel_h - 0.2).abs() < 1e-6);
+        assert!((b[0].rel_y - (-0.3)).abs() < 1e-6);
+        let expected_a = value_at(1250.0, 1100.0, 1350.0, 1.0, 0.8, Easing::OutQuart) as f32;
+        assert!((b[0].alpha - expected_a).abs() < 1e-6);
+
+        // Long hold (1500..2200) checked at t=2100 (> 500ms after press, before cutoff=1600!):
+        // must STILL be emitted and capped at rel_h = 1.0.
+        let b = flow_bars_at(&tr, 2100.0, 1.0, 500.0);
+        assert_eq!(b.len(), 1);
+        assert!((b[0].rel_h - 1.0).abs() < 1e-6);
+        assert_eq!(b[0].rel_y, 0.0);
+
+        // Under DT (rate = 1.5): held 100ms map = 66.67ms real -> rel_h = 0.1333;
+        // elapsed 50ms map after release = 33.33ms real -> rel_y = -0.0667.
+        let b_dt = flow_bars_at(&tr, 1150.0, 1.5, 500.0);
+        assert_eq!(b_dt.len(), 1);
+        assert!((b_dt[0].rel_h - (100.0 / 1.5 / 500.0) as f32).abs() < 1e-4);
+        assert!((b_dt[0].rel_y - (-(50.0 / 1.5 / 500.0) as f32)).abs() < 1e-4);
+
+        // Layout check: aligned to the exact Z/X/C centres and strictly above ArgonKeyCounter.
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+AudioLeadIn: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).expect("load map");
+        game.key_transitions[0] = vec![KeyTransition { time: 1000.0, pressed: true, position: [0.0, 0.0] }];
+        game.key_transitions[1] = vec![KeyTransition { time: 1050.0, pressed: true, position: [0.0, 0.0] }];
+        game.key_transitions[2] = vec![KeyTransition { time: 1100.0, pressed: true, position: [0.0, 0.0] }];
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1920, 1080);
+
+        let mut hud = HudState::new();
+        assert!(!hud.key_flow, "key_flow must default off");
+        hud.key_flow = true;
+        let mut list = DrawList::new();
+        hud.draw(&game, &assets, &mut list, &mapper, 1200.0);
+
+        let flow_quads: Vec<&[crate::draw::Vertex]> = list
+            .vertices
+            .chunks_exact(4)
+            .filter(|q| (q[0].aux[0] - MODE_ROUNDED).abs() < 1e-3 && q[0].aux[3] > q[0].aux[2])
+            .collect();
+        assert_eq!(flow_quads.len(), 3, "expected one active flow bar per Z/X/C column");
+
+        let v = mapper.virt;
+        let total_w = (3.0 * 52.5 + 2.0 * 2.0) * v;
+        let x0 = mapper.screen_w - 36.0 * v - total_w;
+        let y0 = mapper.virt([0.0, 768.0 - 66.0])[1] - 45.0 * v;
+        let expected_bottom = y0 - 4.0 * v;
+        let expected_top = expected_bottom - 200.0 * v;
+
+        for (k, q) in flow_quads.iter().enumerate() {
+            let expected_cx = x0 + (k as f32 * (52.5 + 2.0) + 52.5 * 0.5) * v;
+            let bar_cx = (q[0].pos[0] + q[1].pos[0]) * 0.5;
+            let geo_bottom = (q[2].pos[1] - q[2].local[1]) + q[2].color2[1];
+            assert!((bar_cx - expected_cx).abs() < 1e-2, "col {k} cx mismatch: {bar_cx} vs {expected_cx}");
+            assert!(geo_bottom <= expected_bottom + 1e-2 && geo_bottom < y0, "flow bar geometric bottom {geo_bottom} must stay above key counters {y0}");
+            assert!((q[0].aux[2] - expected_top).abs() < 1e-2);
+            assert!((q[0].aux[3] - (expected_top + 60.0 * v)).abs() < 1e-2);
+        }
     }
 }
