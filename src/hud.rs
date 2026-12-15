@@ -1617,35 +1617,40 @@ impl HudState {
             );
 
             // Key name: Blue0 -> white over 10ms on press, back over 200ms.
+            // `ArgonKeyCounter.cs`: TopLeft inside `Padding { Top = LINE_HEIGHT + indicator_press_offset }`;
+            // osu-framework `SpriteText` (`UseFullGlyphHeight = true`) aligns the line-box top
+            // (baseline - ascent) to `box_top`, leaving typographic top bearing below the pressed capsule.
             let col = Colour::lerp_linear(blue0, Colour::WHITE, f as f32);
             let size = NAME_SIZE * m.virt;
             let (w, top, bottom) = ttf_measure(assets.bold, KEY_ACTIONS[k], size, 0.0);
-            let ink_top = y0 + (LINE_H + PRESS_OFFSET) * m.virt;
+            let box_top = y0 + (LINE_H + PRESS_OFFSET) * m.virt;
+            let name_baseline = box_top + (assets.bold.metrics.0 / 100.0) * size;
             draw_ttf_text(
                 list,
                 assets.atlas,
                 assets.bold,
                 true,
                 KEY_ACTIONS[k],
-                [cx0 + w * 0.5, ink_top + (bottom - top) * 0.5],
+                [cx0 + w * 0.5, name_baseline + (top + bottom) * 0.5],
                 size,
                 col,
                 0.0,
                 Blend::Alpha,
             );
 
-            // Cumulative press count, bottom-left of the box (`ToString("#,0")`).
+            // Cumulative press count, bottom-left of the box (`ToString("#,0")`):
+            // `SpriteText` line-box bottom aligns to `y1 = y0 + COUNTER_H`.
             let text = format_commas(counts[k]);
             let size = COUNT_SIZE * m.virt;
             let (w, top, bottom) = ttf_measure(assets.bold, &text, size, 0.0);
-            let ink_bottom = y0 + COUNTER_H * m.virt - 5.5 * m.virt;
+            let count_baseline = y1 + (assets.bold.metrics.1 / 100.0) * size;
             draw_ttf_text(
                 list,
                 assets.atlas,
                 assets.bold,
                 true,
                 &text,
-                [cx0 + w * 0.5, ink_bottom - (bottom - top) * 0.5],
+                [cx0 + w * 0.5, count_baseline + (top + bottom) * 0.5],
                 size,
                 Colour::WHITE,
                 0.0,
@@ -3938,6 +3943,28 @@ SliderTickRate:1
             assert!(geo_bottom <= expected_bottom + 1e-2 && geo_bottom < y0, "flow bar geometric bottom {geo_bottom} must stay above key counters {y0}");
             assert!((q[0].aux[2] - expected_top).abs() < 1e-2);
             assert!((q[0].aux[3] - (expected_top + 60.0 * v)).abs() < 1e-2);
+        }
+
+        // Pressed `ArgonKeyCounter` capsule (at t=1200ms, held for 200ms -> bottom y0 + 10*v)
+        // must sit strictly above column 0's `Z` glyph ink without covering it.
+        let pressed_cap_bottom = y0 + 10.0 * v;
+        let col0_text_tops: Vec<f32> = list
+            .vertices
+            .chunks_exact(4)
+            .filter(|q| {
+                (q[0].aux[0] - crate::draw::MODE_TEXTURED).abs() < 1e-3
+                    && q[0].pos[0] >= x0 - 1.0
+                    && q[1].pos[0] <= x0 + 52.5 * v + 1.0
+                    && q[0].pos[1] >= y0 - 1.0
+            })
+            .map(|q| q[0].pos[1])
+            .collect();
+        assert!(col0_text_tops.len() >= 2, "expected Z label + count glyph quads in col 0");
+        for top_y in col0_text_tops {
+            assert!(
+                top_y >= pressed_cap_bottom + 2.0 * v,
+                "glyph top {top_y} overlapped/touched pressed indicator capsule bottom {pressed_cap_bottom}"
+            );
         }
     }
 }
