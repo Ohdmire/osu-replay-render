@@ -31,6 +31,8 @@ pub use raw_window_handle;
 
 /// 超分模式(视频帧 / BG):FSR 1 或 Anime4K。
 pub use osu_storyboard_render::render::upscale::UpscaleMode;
+pub use game::bpm_at;
+pub use hud::SongProgressStyle;
 
 use draw::{Atlas, Image, Region, TtfFont};
 use skin::SkinTexture;

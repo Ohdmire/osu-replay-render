@@ -116,6 +116,21 @@ impl Rank {
         }
     }
 
+    /// `ScoreRank` `LocalisableDescription` (`BeatmapsStrings.Rank*`),
+    /// displayed by `BreakInfo.GradeDisplay`.
+    pub fn description(self) -> &'static str {
+        match self {
+            Rank::XH => "Silver SS",
+            Rank::X => "SS",
+            Rank::SH => "Silver S",
+            Rank::S => "S",
+            Rank::A => "A",
+            Rank::B => "B",
+            Rank::C => "C",
+            Rank::D => "D",
+        }
+    }
+
     /// `DrawableRank.GetRankLetterColour` (the letter ON the badge).
     fn letter_colour(self) -> (Colour, Colour) {
         match self {
@@ -182,7 +197,7 @@ fn colour_for_hit_result(result: HitResult) -> Colour {
 /// The pill background and the difficulty name use this. The two stops
 /// at 0.1 are intentional: below 0.1 is grey, 0.1 itself is already blue
 /// (`SampleFromLinearGradient` skips a zero-width segment).
-fn star_colour(stars: f64) -> Colour {
+pub(crate) fn star_colour(stars: f64) -> Colour {
     const STOPS: [(f64, u32); 13] = [
         (0.1, 0xAAAAAA),
         (0.1, 0x4290FB),
