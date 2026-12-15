@@ -167,6 +167,8 @@ struct Options {
     bpm: bool,
     /// Whether the Argon Pro live judgement counters render. Default on; `--judgement-counter off` / `--no-judgement-counter` hides it.
     judgement_counter: bool,
+    /// Optional `SB` (sliderbreak) row inside judgement counters for classic/stable replays. Default off; `--sb-counter` enables it.
+    sb_counter: bool,
     /// Whether the Argon Pro bottom song progress bar renders. Default on.
     song_progress: bool,
     /// Optional BGM muxed into the output (`--audio [file]`; without a
@@ -309,6 +311,8 @@ struct ConfigJson {
     pp: Option<bool>,
     bpm: Option<bool>,
     judgement_counter: Option<bool>,
+    #[serde(alias = "slider_break_counter")]
+    sb_counter: Option<bool>,
     song_progress: Option<bool>,
     audio: Option<String>,
     bg: Option<bool>,
@@ -448,6 +452,7 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
     if let Some(v) = c.pp { opts.pp = v; }
     if let Some(v) = c.bpm { opts.bpm = v; }
     if let Some(v) = c.judgement_counter { opts.judgement_counter = v; }
+    if let Some(v) = c.sb_counter { opts.sb_counter = v; }
     if let Some(v) = c.song_progress { opts.song_progress = v; }
     if c.audio.is_some() { opts.audio = c.audio; }
     if let Some(v) = c.bg { opts.bg = v; }
@@ -586,6 +591,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         pp: true,
         bpm: true,
         judgement_counter: true,
+        sb_counter: false,
         song_progress: true,
         audio: None,
         bg: true,
@@ -780,6 +786,12 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             }
             "--no-judgement-counter" => {
                 opts.judgement_counter = false;
+            }
+            "--sb-counter" | "--slider-break-counter" => {
+                opts.sb_counter = parse_on_off(&args, &mut i, "sb-counter")?;
+            }
+            "--no-sb-counter" | "--no-slider-break-counter" => {
+                opts.sb_counter = false;
             }
             "--song-progress" => {
                 opts.song_progress = parse_on_off(&args, &mut i, "song-progress")?;
@@ -1428,6 +1440,7 @@ fn main() {
     state.hud.pp_display = opts.pp;
     state.hud.bpm_display = opts.bpm;
     state.hud.judgement_counter = opts.judgement_counter;
+    state.hud.slider_break_counter = opts.sb_counter;
     state.hud.song_progress = opts.song_progress;
     state.hud.argon_hud = opts.argon_hud;
     state.hit_animations = opts.hit_anim;

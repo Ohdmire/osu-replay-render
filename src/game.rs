@@ -543,6 +543,9 @@ pub struct ScoreEvent {
     /// Cumulative basic judgement counts `[great(300), ok(100), meh(50), miss]`
     /// after applying this judgement event.
     pub counts: [u32; 4],
+    /// Cumulative classic/stable sliderbreak (`SB`) count after this event
+    /// (always `0` in non-classic lazer mode).
+    pub slider_breaks: u32,
 }
 
 /// One timed hit for the unstable-rate bar: the same event set the engine
@@ -865,6 +868,16 @@ impl GameData {
     pub fn judgement_counts_at(&self, t: f64) -> [u32; 4] {
         let idx = self.score_events.partition_point(|ev| ev.time <= t);
         if idx == 0 { [0; 4] } else { self.score_events[idx - 1].counts }
+    }
+
+    /// Cumulative classic/stable sliderbreak (`SB`) count at beatmap time `t` (ms).
+    /// Always `0` for non-classic (lazer) replays.
+    pub fn slider_breaks_at(&self, t: f64) -> u32 {
+        if !self.classic {
+            return 0;
+        }
+        let idx = self.score_events.partition_point(|ev| ev.time <= t);
+        if idx == 0 { 0 } else { self.score_events[idx - 1].slider_breaks }
     }
 }
 
@@ -1200,6 +1213,21 @@ pub fn build(
     }
 
     // Full score state timeline.
+    // Match `osu_replay_judge::engine::Engine::stable_slider_breaks`: in classic
+    // (stable) mode, a combo-breaking `LargeTickMiss` (head/tick/repeat) on a
+    // slider whose body did NOT end in full `Miss` counts once per slider.
+    let slider_missed_body: std::collections::HashSet<usize> = if classic {
+        engine
+            .timeline
+            .iter()
+            .filter(|e| e.label == "slider" && e.result == HitResult::Miss)
+            .map(|e| e.object_index)
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let mut sb_counted: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut running_sb = 0u32;
     let mut running_counts = [0u32; 4];
     let score_events: Vec<ScoreEvent> = engine
         .timeline
@@ -1210,6 +1238,13 @@ pub fn build(
                 HitResult::Ok => running_counts[1] += 1,
                 HitResult::Meh => running_counts[2] += 1,
                 HitResult::Miss => running_counts[3] += 1,
+                HitResult::LargeTickMiss
+                    if classic
+                        && !slider_missed_body.contains(&e.object_index)
+                        && sb_counted.insert(e.object_index) =>
+                {
+                    running_sb += 1;
+                }
                 _ => {}
             }
             ScoreEvent {
@@ -1219,6 +1254,7 @@ pub fn build(
                 classic_score: e.classic_score,
                 accuracy: e.accuracy,
                 counts: running_counts,
+                slider_breaks: running_sb,
             }
         })
         .collect();
@@ -2109,6 +2145,12 @@ pub fn judgement_counts_at(game: &GameData, t: f64) -> [u32; 4] {
     game.judgement_counts_at(t)
 }
 
+/// Cumulative classic/stable sliderbreak (`SB`) count at beatmap time `t` (ms).
+/// Always `0` for non-classic (lazer) replays.
+pub fn slider_breaks_at(game: &GameData, t: f64) -> u32 {
+    game.slider_breaks_at(t)
+}
+
 /// Re-map object colours through a loaded skin's combo colours
 /// (`SkinComboColourLookup`). Default (`force == false`, lazer's
 /// "Beatmap skins" player setting on): the beatmap's `[Colours]` win —
@@ -2964,5 +3006,65 @@ SliderTickRate:1
         nm.timing_points.clear();
         assert_eq!(nm.base_bpm_at(2000.0), 0.0);
         assert_eq!(nm.bpm_at(2000.0), 0.0);
+    }
+
+    #[test]
+    fn classic_replay_tracks_slider_breaks_and_ignores_full_miss_or_tail_drop() {
+        let dir = std::env::temp_dir().join(format!("orr_classic_sb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map_path = dir.join("sb.osu");
+        let osr_path = dir.join("sb.osr");
+
+        // Three sliders (speed 1.4, 500ms/beat => ~500ms duration each):
+        // 1) t=2000..~2500 at (100,200)->(296,200): miss head, catch tick+tail -> 1 SB
+        // 2) t=3500..~4000 at (100,200)->(296,200): never press -> full Miss -> 0 SB
+        // 3) t=5000..~5500 at (100,200)->(296,200): hit head, drop tail only -> 0 SB
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,2000,2,0,L|296:200,1,196
+100,200,3500,2,0,L|198:200,1,98
+100,200,5000,2,0,L|198:200,1,98
+";
+        // Press timeline:
+        // t=0: at (0,0) released
+        // Slider 1 (2000..2700): t=2250 click & hold at slider ball, hold through tail (2750) -> missed head at 2000 -> 1 SB
+        // Slider 2 (3500..3850): stay released -> full Miss -> 0 SB
+        // Slider 3 (5000..5350, no tick): t=5000 click head (100,200), release at t=5030 -> tail drop only -> 0 SB
+        let blob = "0|0|0|0,2250|200|200|1,250|250|200|1,250|290|200|1,50|290|200|0,2200|100|200|1,30|100|200|0,";
+        std::fs::write(&map_path, map).unwrap();
+        std::fs::write(&osr_path, build_synthetic_osr(0, blob)).unwrap();
+
+        let game = load_with_pp(
+            map_path.to_str().unwrap(),
+            osr_path.to_str().unwrap(),
+            false,
+        )
+        .expect("load_with_pp classic SB");
+        assert!(game.classic);
+        assert_eq!(game.slider_breaks_at(1999.0), 0);
+        // After slider 1 finishes (t=2800), SB == 1.
+        assert_eq!(slider_breaks_at(&game, 2800.0), 1);
+        // After slider 2 (full miss) and slider 3 (tail drop only), SB stays 1.
+        assert_eq!(slider_breaks_at(&game, 6000.0), 1);
+
+        // Clean up temp dir.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

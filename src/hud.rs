@@ -721,6 +721,9 @@ pub struct HudState {
     /// Live Argon Pro judgement counters (`ArgonJudgementCounterDisplay`:
     /// GREAT / OK / MEH / MISS vertically stacked on the centre-left). Default on.
     pub judgement_counter: bool,
+    /// Optional 5th `SB` (sliderbreak) row inside `ArgonJudgementCounterDisplay`
+    /// for classic/stable replays (`game.classic == true`). Default off.
+    pub slider_break_counter: bool,
     /// Live PP counter (`ArgonPerformancePointsCounter`: int, 250ms roll).
     pp: Rolling,
     /// Whether the live PP counter renders (directly below BPM / Accuracy;
@@ -819,6 +822,7 @@ impl HudState {
             bpm: Rolling::new(),
             bpm_seeded: false,
             judgement_counter: true,
+            slider_break_counter: false,
             song_progress: true,
             song_progress_display: 0.0,
             song_progress_last_rt: f64::NEG_INFINITY,
@@ -2442,21 +2446,25 @@ impl HudState {
         const LABEL_H: f32 = 12.0 * SCALE;
         const ITEM_H: f32 = (12.0 + COUNTER_BOX) * SCALE;
         const SPACING: f32 = 16.0 * SCALE;
-        const TOTAL_H: f32 = 4.0 * ITEM_H + 3.0 * SPACING;
 
         let counts = game.judgement_counts_at(t);
-        let v = m.virt;
-        let base_x = 36.0 * v;
-        let start_y = (768.0 - TOTAL_H) * 0.5;
-        let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * SCALE * v };
-        let label_size = 12.0 * SCALE * v;
-
-        let rows = [
+        let show_sb = self.slider_break_counter && game.classic;
+        let mut rows = vec![
             ("GREAT", counts[0], Colour::from_hex(0x66CCFF)),
             ("OK", counts[1], Colour::from_hex(0x88B300)),
             ("MEH", counts[2], Colour::from_hex(0xFFCC22)),
             ("MISS", counts[3], Colour::from_hex(0xED1121)),
         ];
+        if show_sb {
+            rows.push(("SB", game.slider_breaks_at(t), Colour::from_hex(0xED7787)));
+        }
+
+        let v = m.virt;
+        let base_x = 36.0 * v;
+        let total_h = rows.len() as f32 * ITEM_H + (rows.len() - 1) as f32 * SPACING;
+        let start_y = (768.0 - total_h) * 0.5;
+        let cd = CounterDraw { atlas: assets.atlas, digit_h: COUNTER_INK * SCALE * v };
+        let label_size = 12.0 * SCALE * v;
 
         for (i, &(label, count, label_col)) in rows.iter().enumerate() {
             let y_top = m.virt([0.0, start_y + i as f32 * (ITEM_H + SPACING)])[1];
@@ -3541,15 +3549,19 @@ SliderTickRate:1
 ";
         let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
         game.score_events = vec![
-            ScoreEvent { time: 1000.0, combo: 1, score: 300, classic_score: 300, accuracy: 1.0, counts: [1, 0, 0, 0] },
-            ScoreEvent { time: 1500.0, combo: 2, score: 400, classic_score: 400, accuracy: 0.75, counts: [1, 1, 0, 0] },
-            ScoreEvent { time: 2000.0, combo: 3, score: 450, classic_score: 450, accuracy: 0.6, counts: [1, 1, 1, 0] },
-            ScoreEvent { time: 2500.0, combo: 0, score: 450, classic_score: 450, accuracy: 0.5, counts: [1, 1, 1, 1] },
+            ScoreEvent { time: 1000.0, combo: 1, score: 300, classic_score: 300, accuracy: 1.0, counts: [1, 0, 0, 0], slider_breaks: 0 },
+            ScoreEvent { time: 1500.0, combo: 2, score: 400, classic_score: 400, accuracy: 0.75, counts: [1, 1, 0, 0], slider_breaks: 1 },
+            ScoreEvent { time: 2000.0, combo: 3, score: 450, classic_score: 450, accuracy: 0.6, counts: [1, 1, 1, 0], slider_breaks: 2 },
+            ScoreEvent { time: 2500.0, combo: 0, score: 450, classic_score: 450, accuracy: 0.5, counts: [1, 1, 1, 1], slider_breaks: 2 },
         ];
         assert_eq!(game.judgement_counts_at(500.0), [0, 0, 0, 0]);
         assert_eq!(crate::judgement_counts_at(&game, 1000.0), [1, 0, 0, 0]);
         assert_eq!(crate::judgement_counts_at(&game, 2200.0), [1, 1, 1, 0]);
         assert_eq!(crate::judgement_counts_at(&game, 3000.0), [1, 1, 1, 1]);
+        // Non-classic mode (`classic == false`) forces slider_breaks_at to 0.
+        assert!(!game.classic);
+        assert_eq!(game.slider_breaks_at(3000.0), 0);
+        assert_eq!(crate::slider_breaks_at(&game, 3000.0), 0);
 
         let mut skin = crate::skin::load_skin(None).unwrap();
         let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
@@ -3608,5 +3620,46 @@ SliderTickRate:1
 
         let has_wireframe = extra.iter().any(|q| (q[0].color[3] - 0.25).abs() < 0.02);
         assert!(!has_wireframe, "leading 0.25 wireframe placeholder should be removed");
+        assert!(!has_colour(0xED7787), "SB row should stay hidden by default");
+
+        // Non-classic still hides SB even when slider_break_counter == true.
+        hud_on.slider_break_counter = true;
+        let mut list_lazer_sb = DrawList::new();
+        hud_on.draw(&game, &assets, &mut list_lazer_sb, &mapper, 2600.0);
+        let extra_lazer: Vec<&[crate::draw::Vertex]> = list_lazer_sb
+            .vertices
+            .chunks_exact(4)
+            .filter(|q| in_centre_left(q))
+            .collect();
+        let target_sb = crate::draw::Colour::from_hex(0xED7787);
+        assert!(
+            !extra_lazer.iter().any(|q| {
+                let c = q[0].color;
+                (c[0] - target_sb.r).abs() < 0.01
+                    && (c[1] - target_sb.g).abs() < 0.01
+                    && (c[2] - target_sb.b).abs() < 0.01
+            }),
+            "SB row must stay hidden for non-classic games"
+        );
+
+        // Classic mode with slider_break_counter == true draws the 5th SB row (#ED7787).
+        game.classic = true;
+        assert_eq!(game.slider_breaks_at(2600.0), 2);
+        let mut list_classic_sb = DrawList::new();
+        hud_on.draw(&game, &assets, &mut list_classic_sb, &mapper, 2600.0);
+        let extra_classic: Vec<&[crate::draw::Vertex]> = list_classic_sb
+            .vertices
+            .chunks_exact(4)
+            .filter(|q| in_centre_left(q))
+            .collect();
+        assert!(
+            extra_classic.iter().any(|q| {
+                let c = q[0].color;
+                (c[0] - target_sb.r).abs() < 0.01
+                    && (c[1] - target_sb.g).abs() < 0.01
+                    && (c[2] - target_sb.b).abs() < 0.01
+            }),
+            "SB row (#ED7787) missing when classic && slider_break_counter"
+        );
     }
 }
