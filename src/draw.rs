@@ -1566,31 +1566,53 @@ pub fn counter_digit_images(font_bytes: &[u8]) -> Vec<Image> {
         let b = font.outline_glyph(gid0.with_scale(ab_glyph::PxScale::from(s))).expect("'0' outline").px_bounds();
         b.max.y - b.min.y
     };
-    let scale = ab_glyph::PxScale::from(100.0 * INK / ink_at(100.0));
-    let scaled = font.as_scaled(scale);
+    let base_s = 100.0 * INK / ink_at(100.0);
 
-    let mut render = |c: char| -> Image {
+    let render = |c: char| -> Image {
+        // Match osu!lazer `argon-counter-*` sprite dimensions: `240x240` for
+        // digits/`%`/`x`, `52x240` for `.` (`argon-counter-dot`).
+        let box_w: u32 = if c == '.' { 52 } else { BOX };
         let gid = font.glyph_id(c);
-        let outlined = font.outline_glyph(gid.with_scale(scale)).expect("glyph outline");
-        let bounds = outlined.px_bounds();
-        let w = (bounds.max.x - bounds.min.x).ceil().max(1.0) as u32;
-        let h = (bounds.max.y - bounds.min.y).ceil().max(1.0) as u32;
-        let mut rgba = vec![0u8; (BOX * BOX * 4) as usize];
-        // Ink centred on the glyph's advance box; tight-raster top-left in
-        // box coords (bounds.min.y is negative above the baseline).
-        let x_off = ((BOX as f32 - scaled.h_advance(gid)) / 2.0 + bounds.min.x).round() as i64;
+        let mut s = base_s;
+        let outlined0 = font
+            .outline_glyph(gid.with_scale(ab_glyph::PxScale::from(s)))
+            .expect("glyph outline");
+        let b0 = outlined0.px_bounds();
+        let ink_w0 = b0.max.x - b0.min.x;
+        let max_ink_w = (box_w as f32 - 8.0).max(16.0);
+        let (outlined, bounds) = if ink_w0 > max_ink_w {
+            s *= max_ink_w / ink_w0;
+            let o = font
+                .outline_glyph(gid.with_scale(ab_glyph::PxScale::from(s)))
+                .expect("glyph outline");
+            let b = o.px_bounds();
+            (o, b)
+        } else {
+            (outlined0, b0)
+        };
+        let scale = ab_glyph::PxScale::from(s);
+        let scaled = font.as_scaled(scale);
+        let mut rgba = vec![0u8; (box_w * BOX * 4) as usize];
+        let ink_w = bounds.max.x - bounds.min.x;
+        // Centre '.' horizontally by ink inside its 52px box; keep standard
+        // advance-box centring for digits/'%'/'x'.
+        let x_off = if c == '.' || c == '%' || c == 'x' {
+            ((box_w as f32 - ink_w) * 0.5).round() as i64
+        } else {
+            ((box_w as f32 - scaled.h_advance(gid)) / 2.0 + bounds.min.x).round() as i64
+        };
         let y_off = (BASELINE + bounds.min.y).round() as i64;
         outlined.draw(|x, y, v| {
             let (px, py) = (x_off + x as i64, y_off + y as i64);
-            if px >= 0 && px < BOX as i64 && py >= 0 && py < BOX as i64 {
-                let idx = ((py as u32 * BOX + px as u32) * 4) as usize;
+            if px >= 0 && px < box_w as i64 && py >= 0 && py < BOX as i64 {
+                let idx = ((py as u32 * box_w + px as u32) * 4) as usize;
                 rgba[idx] = 255;
                 rgba[idx + 1] = 255;
                 rgba[idx + 2] = 255;
                 rgba[idx + 3] = rgba[idx + 3].max((v.clamp(0.0, 1.0) * 255.0) as u8);
             }
         });
-        Image { width: BOX, height: BOX, rgba }
+        Image { width: box_w, height: BOX, rgba }
     };
 
     ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '%', 'x'].iter().map(|&c| render(c)).collect()
