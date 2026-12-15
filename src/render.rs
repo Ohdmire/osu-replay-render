@@ -588,12 +588,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         c = vec4<f32>(col.rgb * a, a);
     } else if (mode == 11.0) {
         // Rounded rectangle: aux.y = corner radius, colour2.xy = half
-        // extents. Corner colours interpolate into the vertical gradient.
+        // extents. Optional vertical top-fade mask when aux.w > aux.z
+        // (alpha ramps 0 -> 1 across screen Y in [aux.z, aux.w]).
         let half_ = in.color2.xy;
         let r = min(in.aux.y, min(half_.x, half_.y));
         let q = abs(in.local) - (half_ - vec2<f32>(r));
         let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
-        let a = aa(-d) * in.color.a;
+        var mask_a = 1.0;
+        if (in.aux.w > in.aux.z) {
+            mask_a = clamp((in.pos.y - in.aux.z) / (in.aux.w - in.aux.z), 0.0, 1.0);
+        }
+        let a = aa(-d) * in.color.a * mask_a;
         c = vec4<f32>(in.color.rgb * a, a);
     } else if (mode == 20.0) {
         // Exact port of osu!'s `sh_ArgonBarPath.fs` (`ArgonHealthDisplayBar`).

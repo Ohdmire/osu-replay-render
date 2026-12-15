@@ -647,6 +647,46 @@ impl DrawList {
         ]);
     }
 
+    /// Rounded rectangle with a vertical top-fade alpha mask across
+    /// screen Y `[fade_top_y, fade_bottom_y]` (`0.0` at/above `fade_top_y`,
+    /// linear ramp to `1.0` at/below `fade_bottom_y`).
+    pub fn rounded_rect_top_fade(
+        &mut self,
+        center: [f32; 2],
+        size: [f32; 2],
+        radius: f32,
+        colour: Colour,
+        fade_top_y: f32,
+        fade_bottom_y: f32,
+        blend: Blend,
+    ) {
+        let hw = size[0] * 0.5;
+        let hh = size[1] * 0.5;
+        let pad = radius.max(1.0) + 1.5;
+        let top_y = (center[1] - hh - pad).max(fade_top_y - 1.0);
+        let bot_y = center[1] + hh + pad;
+        if bot_y <= top_y {
+            return;
+        }
+        let local_top = top_y - center[1];
+        let local_bot = bot_y - center[1];
+        let corner = |px: f32, py: f32| Vertex {
+            pos: [center[0] + px, center[1] + py],
+            local: [px, py],
+            color: [colour.r, colour.g, colour.b, colour.a],
+            color2: [hw, hh, 0.0, 0.0],
+            uv: [0.0; 4],
+            aux: [MODE_ROUNDED, radius, fade_top_y, fade_bottom_y],
+        };
+        self.set_blend(blend);
+        self.quad([
+            corner(-hw - pad, local_top),
+            corner(hw + pad, local_top),
+            corner(hw + pad, local_bot),
+            corner(-hw - pad, local_bot),
+        ]);
+    }
+
     /// Sheared rounded rectangle with top-left origin (`ArgonWedgePiece`:
     /// `Shear = (shear_x, 0)`, `CornerRadius = radius`, vertical gradient).
     /// Matches osu-framework `DrawInfo.ApplyTransform` (`ShearFromLeft(-shear)`):

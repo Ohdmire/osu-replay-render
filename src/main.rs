@@ -173,6 +173,11 @@ struct Options {
     sb_counter: osu_replay_render::SbCounterMode,
     /// Whether the Argon Pro bottom song progress bar renders. Default on.
     song_progress: bool,
+    /// Flowing key press waterfall bars aligned above the key counter
+    /// (`FlowKeyCounterDisplay`, lazer PR #38760). Default off; `--key-flow` enables it.
+    key_flow: bool,
+    /// Flow traversal / growth duration in real-time ms (`250..=4000`, default 500).
+    key_flow_duration: f64,
     /// Optional BGM muxed into the output (`--audio [file]`; without a
     /// value the beatmap's own audio is used).
     audio: Option<String>,
@@ -316,6 +321,10 @@ struct ConfigJson {
     #[serde(alias = "slider_break_counter")]
     sb_counter: Option<serde_json::Value>,
     song_progress: Option<bool>,
+    #[serde(alias = "flow_key_counter")]
+    key_flow: Option<bool>,
+    #[serde(alias = "flow_duration")]
+    key_flow_duration: Option<f64>,
     audio: Option<String>,
     bg: Option<bool>,
     bg_opacity: Option<f32>,
@@ -468,6 +477,13 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
         };
     }
     if let Some(v) = c.song_progress { opts.song_progress = v; }
+    if let Some(v) = c.key_flow { opts.key_flow = v; }
+    if let Some(v) = c.key_flow_duration {
+        if !(250.0..=4000.0).contains(&v) {
+            return Err(format!("config key_flow_duration must be within 250..=4000 (got {})", v));
+        }
+        opts.key_flow_duration = v;
+    }
     if c.audio.is_some() { opts.audio = c.audio; }
     if let Some(v) = c.bg { opts.bg = v; }
     if let Some(v) = c.bg_opacity { opts.bg_opacity = v; }
@@ -607,6 +623,8 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         judgement_counter: true,
         sb_counter: osu_replay_render::SbCounterMode::Auto,
         song_progress: true,
+        key_flow: false,
+        key_flow_duration: 500.0,
         audio: None,
         bg: true,
         bg_opacity: 0.3,
@@ -824,6 +842,23 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             }
             "--no-song-progress" => {
                 opts.song_progress = false;
+            }
+            "--key-flow" | "--flow-key-counter" => {
+                opts.key_flow = parse_on_off(&args, &mut i, "key-flow")?;
+            }
+            "--no-key-flow" | "--no-flow-key-counter" => {
+                opts.key_flow = false;
+            }
+            "--key-flow-duration" => {
+                i += 1;
+                let v: f64 = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("bad --key-flow-duration (expected ms in 250..=4000)")?;
+                if !(250.0..=4000.0).contains(&v) {
+                    return Err("--key-flow-duration must be within 250..=4000".into());
+                }
+                opts.key_flow_duration = v;
             }
             "--audio" => {
                 // Optional value: an explicit file, else the beatmap's own
@@ -1468,6 +1503,8 @@ fn main() {
     state.hud.judgement_counter = opts.judgement_counter;
     state.hud.slider_break_counter = opts.sb_counter;
     state.hud.song_progress = opts.song_progress;
+    state.hud.key_flow = opts.key_flow;
+    state.hud.key_flow_duration_ms = opts.key_flow_duration;
     state.hud.argon_hud = opts.argon_hud;
     state.hit_animations = opts.hit_anim;
     state.hud.offset_heatmap = opts.offset_heatmap;
