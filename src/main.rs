@@ -291,9 +291,61 @@ struct Options {
     results_only: bool,
     /// `lazer` (default) or `stable` ranking screen (`--results-style`).
     results_style: osu_replay_render::results::ResultsStyle,
-    /// Custom results-screen avatar image (`--avatar <image>` / config
+    /// Custom results-screen / HUD avatar image (`--avatar <image>` / config
     /// `avatar`): cover-cropped square with rounded corners.
     avatar: Option<String>,
+    /// Showcase mode (`--showcase`): enables Showcase Intro + gameplay HUD
+    /// vertical-stacked lazer avatar & username.
+    showcase: bool,
+    /// Gameplay HUD vertical-stacked lazer avatar + username (`--hud-avatar on|off`).
+    hud_avatar: bool,
+    /// Custom player name override (`--player-name <name>`).
+    player_name: Option<String>,
+    /// Showcase Intro duration in seconds (`--intro <secs|off>`, default 0 unless `--showcase`).
+    intro_secs: f64,
+    /// Render ONLY the Showcase Intro frame(s) (`--intro-only`).
+    intro_only: bool,
+    /// Whether `--intro-only` static poster expands the bottom beatmap specs drawer.
+    intro_expanded: bool,
+    /// Custom horizontal cover strip image for Showcase Intro (`--intro-cover <image>`).
+    intro_cover: Option<String>,
+    /// External Showcase Intro metadata (populated from `--config` `intro` object).
+    intro_spec: osu_replay_render::intro::ShowcaseIntro,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct IntroJson {
+    duration: Option<f64>,
+    expanded: Option<bool>,
+    cover: Option<String>,
+    player_name: Option<String>,
+    pp: Option<f64>,
+    fc_pp: Option<f64>,
+    rank: Option<String>,
+    accuracy: Option<f64>,
+    max_combo: Option<i32>,
+    map_max_combo: Option<i32>,
+    misses: Option<i32>,
+    slider_breaks: Option<i32>,
+    count_300: Option<i32>,
+    count_100: Option<i32>,
+    count_50: Option<i32>,
+    mods: Option<Vec<String>>,
+    client_mode: Option<String>,
+    played_at: Option<String>,
+    beatmap_id: Option<u64>,
+    status: Option<String>,
+    title: Option<String>,
+    artist: Option<String>,
+    version: Option<String>,
+    creator: Option<String>,
+    stars: Option<f64>,
+    cs: Option<f64>,
+    ar: Option<f64>,
+    od: Option<f64>,
+    hp: Option<f64>,
+    bpm: Option<f64>,
+    length_sec: Option<u32>,
 }
 
 /// `--config <file.json>`: every key mirrors the matching CLI flag
@@ -368,6 +420,13 @@ struct ConfigJson {
     results_only: Option<bool>,
     results_style: Option<String>,
     avatar: Option<String>,
+    showcase: Option<bool>,
+    hud_avatar: Option<bool>,
+    player_name: Option<String>,
+    intro_only: Option<bool>,
+    intro_expanded: Option<bool>,
+    intro_cover: Option<String>,
+    intro: Option<IntroJson>,
     ffmpeg_extra: Option<Vec<String>>,
 }
 
@@ -546,6 +605,62 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
         }
     }
     if c.avatar.is_some() { opts.avatar = c.avatar; }
+    if let Some(true) = c.showcase {
+        opts.showcase = true;
+        opts.hud_avatar = true;
+        if opts.intro_secs <= 0.0 {
+            opts.intro_secs = 4.2;
+        }
+    }
+    if let Some(v) = c.hud_avatar { opts.hud_avatar = v; }
+    if c.player_name.is_some() { opts.player_name = c.player_name; }
+    if let Some(true) = c.intro_only {
+        opts.intro_only = true;
+        if opts.intro_secs <= 0.0 {
+            opts.intro_secs = 4.2;
+        }
+    }
+    if let Some(v) = c.intro_expanded { opts.intro_expanded = v; }
+    if c.intro_cover.is_some() { opts.intro_cover = c.intro_cover; }
+    if let Some(ic) = c.intro {
+        if let Some(d) = ic.duration {
+            opts.intro_secs = d.max(0.0);
+        } else if opts.intro_secs <= 0.0 {
+            opts.intro_secs = 4.2;
+        }
+        if let Some(e) = ic.expanded { opts.intro_expanded = e; }
+        if ic.cover.is_some() { opts.intro_cover = ic.cover; }
+        if ic.player_name.is_some() { opts.intro_spec.player_name = ic.player_name; }
+        if ic.pp.is_some() { opts.intro_spec.pp = ic.pp; }
+        if ic.fc_pp.is_some() { opts.intro_spec.fc_pp = ic.fc_pp; }
+        if let Some(rk) = ic.rank {
+            opts.intro_spec.rank = osu_replay_render::intro::parse_rank(&rk);
+        }
+        if ic.accuracy.is_some() { opts.intro_spec.accuracy = ic.accuracy; }
+        if ic.max_combo.is_some() { opts.intro_spec.max_combo = ic.max_combo; }
+        if ic.map_max_combo.is_some() { opts.intro_spec.map_max_combo = ic.map_max_combo; }
+        if ic.misses.is_some() { opts.intro_spec.misses = ic.misses; }
+        if ic.slider_breaks.is_some() { opts.intro_spec.slider_breaks = ic.slider_breaks; }
+        if ic.count_300.is_some() { opts.intro_spec.count_300 = ic.count_300; }
+        if ic.count_100.is_some() { opts.intro_spec.count_100 = ic.count_100; }
+        if ic.count_50.is_some() { opts.intro_spec.count_50 = ic.count_50; }
+        if ic.mods.is_some() { opts.intro_spec.mods = ic.mods; }
+        if ic.client_mode.is_some() { opts.intro_spec.client_mode = ic.client_mode; }
+        if ic.played_at.is_some() { opts.intro_spec.played_at = ic.played_at; }
+        if ic.beatmap_id.is_some() { opts.intro_spec.beatmap_id = ic.beatmap_id; }
+        if ic.status.is_some() { opts.intro_spec.status = ic.status; }
+        if ic.title.is_some() { opts.intro_spec.title = ic.title; }
+        if ic.artist.is_some() { opts.intro_spec.artist = ic.artist; }
+        if ic.version.is_some() { opts.intro_spec.version = ic.version; }
+        if ic.creator.is_some() { opts.intro_spec.creator = ic.creator; }
+        if ic.stars.is_some() { opts.intro_spec.stars = ic.stars; }
+        if ic.cs.is_some() { opts.intro_spec.cs = ic.cs; }
+        if ic.ar.is_some() { opts.intro_spec.ar = ic.ar; }
+        if ic.od.is_some() { opts.intro_spec.od = ic.od; }
+        if ic.hp.is_some() { opts.intro_spec.hp = ic.hp; }
+        if ic.bpm.is_some() { opts.intro_spec.bpm = ic.bpm; }
+        if ic.length_sec.is_some() { opts.intro_spec.length_sec = ic.length_sec; }
+    }
     if let Some(v) = c.results_style {
         opts.results_style = parse_results_style(&v)?;
     }
@@ -672,6 +787,14 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         results_only: false,
         results_style: osu_replay_render::results::ResultsStyle::Lazer,
         avatar: None,
+        showcase: false,
+        hud_avatar: false,
+        player_name: None,
+        intro_secs: 0.0,
+        intro_only: false,
+        intro_expanded: true,
+        intro_cover: None,
+        intro_spec: osu_replay_render::intro::ShowcaseIntro::default(),
     };
     // `--config <file.json>` pre-pass: the JSON provides base values;
     // explicit CLI flags win over it regardless of order. Relative
@@ -691,6 +814,26 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
                     let joined = dir.join(a);
                     if joined.exists() {
                         cfg.avatar = Some(joined.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            if let Some(c_path) = &cfg.intro_cover {
+                if std::path::Path::new(c_path).is_relative() {
+                    let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
+                    let joined = dir.join(c_path);
+                    if joined.exists() {
+                        cfg.intro_cover = Some(joined.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            if let Some(ic) = &mut cfg.intro {
+                if let Some(c_path) = &ic.cover {
+                    if std::path::Path::new(c_path).is_relative() {
+                        let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("."));
+                        let joined = dir.join(c_path);
+                        if joined.exists() {
+                            ic.cover = Some(joined.to_string_lossy().into_owned());
+                        }
                     }
                 }
             }
@@ -1057,6 +1200,45 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             "--avatar" => {
                 i += 1;
                 opts.avatar = Some(args.get(i).cloned().ok_or("--avatar needs an image path")?);
+            }
+            "--showcase" => {
+                opts.showcase = true;
+                opts.hud_avatar = true;
+                if opts.intro_secs <= 0.0 {
+                    opts.intro_secs = 4.2;
+                }
+            }
+            "--hud-avatar" => {
+                opts.hud_avatar = parse_on_off(&args, &mut i, "hud-avatar")?;
+            }
+            "--player-name" => {
+                i += 1;
+                opts.player_name = Some(args.get(i).cloned().ok_or("--player-name needs a string")?);
+            }
+            "--intro" => {
+                i += 1;
+                let v = args.get(i).cloned().ok_or("--intro needs seconds or off")?;
+                opts.intro_secs = if v == "off" || v == "false" || v == "0" {
+                    0.0
+                } else {
+                    v.parse::<f64>().map_err(|_| "bad --intro (expected seconds or off)")?
+                };
+                if opts.intro_secs < 0.0 || opts.intro_secs > 60.0 {
+                    return Err("--intro must be within 0..60 seconds".into());
+                }
+            }
+            "--intro-only" => {
+                opts.intro_only = true;
+                if opts.intro_secs <= 0.0 {
+                    opts.intro_secs = 4.2;
+                }
+            }
+            "--intro-expanded" => {
+                opts.intro_expanded = parse_on_off(&args, &mut i, "intro-expanded")?;
+            }
+            "--intro-cover" => {
+                i += 1;
+                opts.intro_cover = Some(args.get(i).cloned().ok_or("--intro-cover needs an image path")?);
             }
             "--config" => {
                 // Consumed by the pre-pass; skip its value here.
@@ -1475,11 +1657,34 @@ fn main() {
         None => None,
     };
 
+    // Optional Showcase Intro cover strip (`--intro-cover` / config `intro.cover`).
+    // When Intro is enabled and no explicit cover is passed, falls back to the
+    // beatmap background so `Region::IntroCover` is always cleanly strip-cropped.
+    let intro_enabled = opts.intro_only || opts.intro_secs > 0.0;
+    let intro_cover_image: Option<Image> = if intro_enabled {
+        match &opts.intro_cover {
+            Some(p) => match decode_image_file(std::path::Path::new(p)) {
+                Ok(img) => {
+                    eprintln!("intro-cover: {} ({}x{})", p, img.width, img.height);
+                    Some(img)
+                }
+                Err(e) => {
+                    eprintln!("warning: {} - falling back to beatmap background for intro cover", e);
+                    bg_image.clone()
+                }
+            },
+            None => bg_image.clone(),
+        }
+    } else {
+        None
+    };
+
     let atlas_max_dim = Renderer::probe_max_texture_dimension_2d();
-    let (atlas, fonts) = build_atlas_with_fonts(
+    let (atlas, fonts) = osu_replay_render::build_atlas_full(
         bg_image.clone(),
         Some(opts.width as f32 / opts.height.max(1) as f32),
         avatar_image.clone(),
+        intro_cover_image.clone(),
         &mut resolved_skin,
         atlas_max_dim,
         storyboard_slots,
@@ -1499,10 +1704,11 @@ fn main() {
             opts.upscale,
             (opts.width, opts.height),
         ) {
-            let (atlas2, _) = build_atlas_with_fonts(
+            let (atlas2, _) = osu_replay_render::build_atlas_full(
                 Some(up),
                 Some(opts.width as f32 / opts.height.max(1) as f32),
                 avatar_image.clone(),
+                intro_cover_image.clone(),
                 &mut resolved_skin,
                 atlas_max_dim,
                 storyboard_slots,
@@ -1544,6 +1750,8 @@ fn main() {
     state.hud.slider_break_counter = opts.sb_counter;
     state.hud.song_progress = opts.song_progress;
     state.hud.strain_graph = opts.strain_graph;
+    state.hud.show_player_avatar = opts.hud_avatar;
+    state.hud.player_name_override = opts.player_name.clone();
     state.hud.key_flow = opts.key_flow;
     state.hud.key_flow_duration_ms = opts.key_flow_duration;
     state.hud.argon_hud = opts.argon_hud;
@@ -1625,6 +1833,52 @@ fn main() {
     // screen (poster/preview generation).
     let results_frames = (opts.results * opts.fps).round() as usize;
     let mut frame_times = frame_times;
+    // Showcase Intro (`--showcase` / `--intro <secs>` / `--intro-only`):
+    // prepended before gameplay (or rendered alone for static poster/cover export).
+    let mut intro_spec = opts.intro_spec.clone();
+    intro_spec.duration = opts.intro_secs;
+    intro_spec.expanded = opts.intro_expanded;
+    if intro_spec.player_name.is_none() {
+        intro_spec.player_name = opts.player_name.clone();
+    }
+    if let Some(bg) = &bg_image {
+        intro_spec.bg_luma = osu_replay_render::image_mean_luma(bg, 0.0);
+    }
+    if let Some(cov) = &intro_cover_image {
+        let strip = osu_replay_render::rounded_cover_strip(cov, 820.0 / 148.0, 14.0 / 148.0);
+        intro_spec.cover_bottom_luma = osu_replay_render::image_mean_luma(&strip, 0.55);
+    }
+
+    let intro_frames: usize = if opts.intro_only {
+        intro_spec.static_poster = opts.out.is_none();
+        let n = if opts.out.is_some() {
+            (opts.intro_secs * opts.fps).round().max(1.0) as usize
+        } else {
+            1
+        };
+        let first = frame_times[0];
+        frame_times.clear();
+        for _ in 0..n {
+            frame_times.push(first);
+        }
+        eprintln!(
+            "intro-only: {} frames ({:.1}s, poster={}, expanded={})",
+            n, opts.intro_secs, intro_spec.static_poster, intro_spec.expanded
+        );
+        n
+    } else if opts.intro_secs > 0.0 && !opts.results_only {
+        let n = (opts.intro_secs * opts.fps).round() as usize;
+        let first = frame_times[0];
+        let mut prefixed = Vec::with_capacity(n + frame_times.len());
+        prefixed.resize(n, first);
+        prefixed.extend_from_slice(&frame_times);
+        frame_times = prefixed;
+        eprintln!("intro: +{} frames ({:.1}s)", n, opts.intro_secs);
+        n
+    } else {
+        0
+    };
+
     if opts.results_only {
         let last = *frame_times.last().unwrap();
         let n = results_frames.max(1);
@@ -1638,7 +1892,7 @@ fn main() {
             "results-only: {} frames ({:.1}s, {:?})",
             n, opts.results, opts.results_style
         );
-    } else if results_frames > 0 {
+    } else if results_frames > 0 && !opts.intro_only {
         let last = *frame_times.last().unwrap();
         for _ in 0..results_frames {
             frame_times.push(last);
@@ -1921,8 +2175,22 @@ fn main() {
     for (n, &ft) in frame_times.iter().enumerate() {
         let ta = std::time::Instant::now();
         list.clear();
-        let snap = game::snapshot_at(&game, ft);
-        state.build_frame(&game, &assets, &snap, &mut list);
+        if n < intro_frames {
+            let elapsed_secs = n as f64 / opts.fps;
+            osu_replay_render::intro::draw_intro(
+                &intro_spec,
+                &game,
+                &assets,
+                &state.mapper,
+                &mut list,
+                elapsed_secs,
+                state.has_bg,
+                state.has_avatar,
+            );
+        } else {
+            let snap = game::snapshot_at(&game, ft);
+            state.build_frame(&game, &assets, &snap, &mut list);
+        }
         list.finish();
         if let Some(pt) = opts.probe {
             if (ft - pt).abs() < 30.0 {

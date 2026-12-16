@@ -2367,9 +2367,12 @@ pub enum Region {
     /// drawn over the playfield like osu!; packed only when the map's
     /// storyboard uses those layers.
     StoryboardForeground,
-    /// The results-screen avatar (`--avatar <image>` / config `avatar`):
+    /// The results-screen / HUD avatar (`--avatar <image>` / config `avatar`):
     /// cover-cropped to a square with pre-masked rounded corners.
     Avatar,
+    /// The showcase intro horizontal cover strip (`--intro-cover <image>` /
+    /// config `intro.cover`, or auto-cropped from the beatmap background).
+    IntroCover,
     /// A user-skin texture (`--skin <dir>`): index into the skin's
     /// texture table, assigned when the atlas is built.
     Skin(u32),
@@ -2547,6 +2550,10 @@ fn pack(images: &[(Region, Image)], width: u32) -> Atlas {
 }
 
 impl Atlas {
+    pub fn has(&self, region: Region) -> bool {
+        self.rects.contains_key(&region)
+    }
+
     pub fn region_rect(&self, region: Region) -> Rect {
         // 带上具体 Region:槽位�?build_atlas 构建期预留的,这里�?
         // panic 几乎总是"重建图集时漏带槽�?(如皮�?背景热切换漏�?

@@ -1,0 +1,1219 @@
+//! Showcase Intro screen: animated cover-ready opening card with full-bleed
+//! horizontal cover strip, centered title, player identity & mods, centered
+//! star-rating / client badge / PP / accuracy / combo, adaptive 3-state
+//! Miss / SliderBreak / Rank column, and downward-expanding beatmap specs
+//! drawer. All coordinates live in the 1024x768 virtual canvas (`Mapper::virt`,
+//! 820-unit width) so both 16:9 and 4:3 render completely without clipping.
+
+use crate::draw::{draw_ttf_text, ttf_measure, value_at, Blend, Colour, DrawList, Easing, Region, TtfFont};
+use crate::game::GameData;
+use crate::results::{active_mods, draw_mod_icon, draw_star, star_colour, star_text_colour, ModChip, ModIconFit, Rank};
+use crate::scene::{Assets, Mapper};
+use osu_replay_judge::mods::Mods;
+use osu_replay_judge::score::HitResult;
+
+/// Configuration / externally supplied metadata for the Showcase Intro screen.
+/// Every display field is optional and falls back to the parsed beatmap/replay.
+#[derive(Clone, Debug)]
+pub struct ShowcaseIntro {
+    /// Total intro duration in seconds (0 = disabled). Default 4.2s.
+    pub duration: f64,
+    /// When true (e.g. `--intro-only`), draws the static poster frame directly
+    /// without entrance/exit animations.
+    pub static_poster: bool,
+    /// Whether the downward beatmap specs drawer is shown in static poster mode.
+    pub expanded: bool,
+    /// Average luminance (0..1) of the beatmap background (for bright/white BG adaptation).
+    pub bg_luma: f32,
+    /// Average luminance (0..1) of the bottom 45% of the cover strip (for adaptive title scrim).
+    pub cover_bottom_luma: f32,
+
+    pub player_name: Option<String>,
+    pub pp: Option<f64>,
+    pub fc_pp: Option<f64>,
+    pub rank: Option<Rank>,
+    /// Accuracy in 0..=100 (or 0..=1 if <= 1.0).
+    pub accuracy: Option<f64>,
+    pub max_combo: Option<i32>,
+    pub map_max_combo: Option<i32>,
+    pub misses: Option<i32>,
+    pub slider_breaks: Option<i32>,
+    pub count_300: Option<i32>,
+    pub count_100: Option<i32>,
+    pub count_50: Option<i32>,
+    /// Explicit mod acronyms (e.g. `["HD", "DT"]`). `None` uses `game.mods`.
+    pub mods: Option<Vec<String>>,
+    /// `"LAZER"` or `"STABLE"`. `None` derives from `game.classic`.
+    pub client_mode: Option<String>,
+    pub played_at: Option<String>,
+
+    // Beatmap metadata overrides
+    pub beatmap_id: Option<u64>,
+    pub status: Option<String>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub version: Option<String>,
+    pub creator: Option<String>,
+    pub stars: Option<f64>,
+    pub cs: Option<f64>,
+    pub ar: Option<f64>,
+    pub od: Option<f64>,
+    pub hp: Option<f64>,
+    pub bpm: Option<f64>,
+    pub length_sec: Option<u32>,
+}
+
+impl Default for ShowcaseIntro {
+    fn default() -> Self {
+        Self {
+            duration: 4.2,
+            static_poster: false,
+            expanded: true,
+            bg_luma: 0.35,
+            cover_bottom_luma: 0.35,
+            player_name: None,
+            pp: None,
+            fc_pp: None,
+            rank: None,
+            accuracy: None,
+            max_combo: None,
+            map_max_combo: None,
+            misses: None,
+            slider_breaks: None,
+            count_300: None,
+            count_100: None,
+            count_50: None,
+            mods: None,
+            client_mode: None,
+            played_at: None,
+            beatmap_id: None,
+            status: None,
+            title: None,
+            artist: None,
+            version: None,
+            creator: None,
+            stars: None,
+            cs: None,
+            ar: None,
+            od: None,
+            hp: None,
+            bpm: None,
+            length_sec: None,
+        }
+    }
+}
+
+/// Parse a rank string (`"XH"`, `"X"`, `"SS"`, `"SH"`, `"S"`, `"A"`, `"B"`, `"C"`, `"D"`).
+pub fn parse_rank(s: &str) -> Option<Rank> {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "XH" | "SSH" => Some(Rank::XH),
+        "X" | "SS" => Some(Rank::X),
+        "SH" => Some(Rank::SH),
+        "S" => Some(Rank::S),
+        "A" => Some(Rank::A),
+        "B" => Some(Rank::B),
+        "C" => Some(Rank::C),
+        "D" => Some(Rank::D),
+        _ => None,
+    }
+}
+
+fn mods_from_acronyms(list: &[String]) -> Mods {
+    let mut m = Mods::from_legacy(0, false).unwrap();
+    for s in list {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "EZ" => m.easy = true,
+            "NF" => m.no_fail = true,
+            "HT" => m.half_time = true,
+            "HD" => m.hidden = true,
+            "HR" => m.hard_rock = true,
+            "SD" => m.sudden_death = true,
+            "PF" => m.perfect = true,
+            "DT" => m.double_time = true,
+            "NC" => {
+                m.nightcore = true;
+                m.double_time = true;
+            }
+            "FL" => m.flashlight = true,
+            "SO" => m.spun_out = true,
+            "CL" => m.classic = true,
+            "SV2" => m.score_v2 = true,
+            "TD" => m.touch_device = true,
+            _ => {}
+        }
+    }
+    m
+}
+
+fn fmt_thousands(n: i32) -> String {
+    let s = n.abs().to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
+fn fit_text_ellipsis(font: &TtfFont, text: &str, max_sz: f32, min_sz: f32, max_w: f32) -> (String, f32) {
+    let mut sz = max_sz;
+    while sz >= min_sz {
+        let (w, _, _) = ttf_measure(font, text, sz, 0.0);
+        if w <= max_w {
+            return (text.to_string(), sz);
+        }
+        sz -= 1.0;
+    }
+    let sz = min_sz;
+    let mut chars: Vec<char> = text.chars().collect();
+    while chars.len() > 2 {
+        chars.pop();
+        let cand: String = chars.iter().collect::<String>() + "...";
+        let (w, _, _) = ttf_measure(font, &cand, sz, 0.0);
+        if w <= max_w {
+            return (cand, sz);
+        }
+    }
+    (text.chars().take(2).collect::<String>() + "...", sz)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ink_centered(
+    list: &mut DrawList,
+    assets: &Assets,
+    font: &TtfFont,
+    bold: bool,
+    text: &str,
+    center: [f32; 2],
+    size: f32,
+    colour: Colour,
+    shadow: Option<(Colour, [f32; 2])>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some((sc, off)) = shadow {
+        draw_ttf_text(
+            list,
+            assets.atlas,
+            font,
+            bold,
+            text,
+            [center[0] + off[0], center[1] + off[1]],
+            size,
+            sc,
+            0.0,
+            Blend::Alpha,
+        );
+    }
+    draw_ttf_text(list, assets.atlas, font, bold, text, center, size, colour, 0.0, Blend::Alpha);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_card_frame(
+    list: &mut DrawList,
+    cx: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    v: f32,
+    fill_top: Colour,
+    fill_bot: Colour,
+    border_col: Colour,
+    border_w: f32,
+) {
+    // Soft elevation shadow (stays crisp on both dark & pure white backgrounds)
+    list.rounded_rect(
+        [cx, cy + 4.5 * v],
+        [w + 8.0 * v, h + 10.0 * v],
+        r + 3.0 * v,
+        Colour::from_hex(0x000000).opacity(0.30),
+        Colour::from_hex(0x000000).opacity(0.38),
+        Blend::Alpha,
+    );
+    // Outer dark hairline for bright/white background separation
+    list.rounded_rect(
+        [cx, cy],
+        [w + border_w * 2.0 + 2.0 * v, h + border_w * 2.0 + 2.0 * v],
+        r + border_w + 1.0 * v,
+        Colour::from_hex(0x080C16).opacity(0.55),
+        Colour::from_hex(0x080C16).opacity(0.55),
+        Blend::Alpha,
+    );
+    // Accent border ring
+    list.rounded_rect(
+        [cx, cy],
+        [w + border_w * 2.0, h + border_w * 2.0],
+        r + border_w,
+        border_col,
+        border_col,
+        Blend::Alpha,
+    );
+    // Frosted dark glass body
+    list.rounded_rect([cx, cy], [w, h], r, fill_top, fill_bot, Blend::Alpha);
+}
+
+fn stat_count(stats: &[(HitResult, i32)], target: HitResult) -> i32 {
+    stats.iter().find(|(r, _)| *r == target).map(|(_, c)| *c).unwrap_or(0)
+}
+
+/// Renders one frame of the Showcase Intro at `elapsed_secs` (`0.0..=spec.duration`).
+pub fn draw_intro(
+    spec: &ShowcaseIntro,
+    game: &GameData,
+    assets: &Assets,
+    m: &Mapper,
+    list: &mut DrawList,
+    elapsed_secs: f64,
+    has_bg: bool,
+    has_avatar: bool,
+) {
+    let v = m.virt;
+    let dur = spec.duration.max(0.5);
+    let t = if spec.static_poster { dur * 0.5 } else { elapsed_secs.clamp(0.0, dur) };
+
+    // --- 1. Full-screen crisp beatmap background (with gentle Ken-Burns zoom + end dim) ---
+    let zoom = if spec.static_poster {
+        1.0
+    } else {
+        value_at(t, 0.0, dur, 1.0, 1.04, Easing::InOutSine) as f32
+    };
+    let base_bg_gain = if spec.bg_luma > 0.65 { 0.85 } else { 0.76 };
+    let dim_end = if spec.static_poster {
+        0.0
+    } else {
+        value_at(t, (dur - 0.55).max(0.0), dur, 0.0, 0.58, Easing::InOutSine) as f32
+    };
+    let bg_gain = base_bg_gain * (1.0 - dim_end);
+    if has_bg {
+        list.image(
+            assets.atlas,
+            Region::Background,
+            [m.screen_w * 0.5, m.screen_h * 0.5],
+            [m.screen_w * zoom, m.screen_h * zoom],
+            0.0,
+            Colour { r: bg_gain, g: bg_gain, b: bg_gain, a: 1.0 },
+            Blend::Alpha,
+        );
+    } else {
+        list.rounded_rect(
+            [m.screen_w * 0.5, m.screen_h * 0.5],
+            [m.screen_w, m.screen_h],
+            0.0,
+            Colour::from_hex(0x10141F),
+            Colour::from_hex(0x10141F),
+            Blend::Alpha,
+        );
+    }
+
+    // Whole-group uniform fade-out (no exit collapse/scale animation)
+    let exit_a = if spec.static_poster {
+        1.0f32
+    } else {
+        value_at(t, (dur - 0.65).max(0.0), (dur - 0.15).max(0.1), 1.0, 0.0, Easing::InOutSine) as f32
+    };
+    if exit_a <= 0.002 {
+        return;
+    }
+
+    // Resolve data (external overrides -> GameData fallbacks)
+    let player_name = spec
+        .player_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if game.player.is_empty() { "Player" } else { game.player.as_str() });
+    let title = spec
+        .title
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(game.map_meta.title.as_str());
+    let artist = spec
+        .artist
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(game.map_meta.artist.as_str());
+    let version = spec
+        .version
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(game.map_meta.version.as_str());
+    let creator = spec
+        .creator
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(game.map_meta.creator.as_str());
+    let stars = spec.stars.unwrap_or(game.stars);
+    let stars_safe = if stars.is_finite() { stars } else { 0.0 };
+
+    let target_pp = spec.pp.unwrap_or(game.pp);
+    let fc_pp = spec.fc_pp.or(if game.pp_max.is_finite() { Some(game.pp_max) } else { None });
+    let acc_pct = match spec.accuracy {
+        Some(a) if a <= 1.0 => a * 100.0,
+        Some(a) => a,
+        None => game.final_accuracy * 100.0,
+    };
+    let max_combo = spec.max_combo.unwrap_or(game.final_max_combo);
+    let map_max_combo = spec.map_max_combo.unwrap_or(game.max_combo_achievable);
+    let count_300 = spec.count_300.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Great));
+    let count_100 = spec.count_100.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Ok));
+    let count_50 = spec.count_50.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Meh));
+    let misses = spec.misses.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Miss));
+    let slider_breaks = spec
+        .slider_breaks
+        .unwrap_or_else(|| game.slider_breaks_at(f64::INFINITY) as i32);
+
+    let mod_chips: Vec<ModChip> = match &spec.mods {
+        Some(list_s) => active_mods(&mods_from_acronyms(list_s)),
+        None => active_mods(&game.mods),
+    };
+    let silver = mod_chips.iter().any(|c| matches!(c.acronym, "HD" | "FL"));
+    let rank = spec
+        .rank
+        .unwrap_or_else(|| Rank::from_score((acc_pct / 100.0).clamp(0.0, 1.0), misses as i64, silver));
+    let client_label = spec
+        .client_mode
+        .as_deref()
+        .unwrap_or(if game.classic { "STABLE" } else { "LAZER" });
+    let is_stable = client_label.eq_ignore_ascii_case("STABLE");
+
+    let status_str = spec.status.as_deref().unwrap_or("RANKED");
+    let map_id_str = spec.beatmap_id.map(|id| format!("  ·  #{id}")).unwrap_or_default();
+    let played_str = spec.played_at.as_deref().unwrap_or("");
+
+    // Virtual 1024x768 safe bounds: cluster_w = 820*v (fits both 16:9 and 4:3 with 102v margins!)
+    let mid_x = m.screen_w * 0.5;
+    let cluster_w = 820.0 * v;
+    let cx0 = mid_x - cluster_w * 0.5;
+    let cx1 = cx0 + cluster_w;
+    let top_y = 160.0 * v;
+
+    let prev_alpha = list.global_alpha;
+
+    // =========================================================================
+    // STAGE 1: FULL-BLEED HORIZONTAL COVER STRIP + FLOATING CENTERED TITLE
+    // =========================================================================
+    let head_h = 148.0 * v;
+    let head_y0 = top_y;
+    let head_y1 = head_y0 + head_h;
+    let h_a = if spec.static_poster {
+        1.0f32
+    } else {
+        value_at(t, 0.04, 0.42, 0.0, 1.0, Easing::OutCubic) as f32
+    } * exit_a;
+    let h_dy = if spec.static_poster {
+        0.0f32
+    } else {
+        value_at(t, 0.04, 0.48, -26.0 * v as f64, 0.0, Easing::OutQuint) as f32
+    };
+
+    if h_a > 0.002 {
+        list.global_alpha = prev_alpha * h_a;
+        let hy_c = head_y0 + head_h * 0.5 + h_dy;
+        draw_card_frame(
+            list,
+            mid_x,
+            hy_c,
+            cluster_w,
+            head_h,
+            14.0 * v,
+            v,
+            Colour::from_hex(0x0E131F).opacity(0.95),
+            Colour::from_hex(0x0A0E18).opacity(0.95),
+            Colour::WHITE.opacity(0.45),
+            1.4 * v,
+        );
+        // Full-bleed horizontal cover strip image
+        let cover_region = if assets.atlas.has(Region::IntroCover) {
+            Region::IntroCover
+        } else {
+            Region::Background
+        };
+        if assets.atlas.has(cover_region) {
+            list.image(
+                assets.atlas,
+                cover_region,
+                [mid_x, hy_c],
+                [cluster_w, head_h],
+                0.0,
+                Colour::WHITE,
+                Blend::Alpha,
+            );
+        }
+        // Adaptive bottom scrim for title readability (ramps up on bright/white covers)
+        let scrim_t = ((spec.cover_bottom_luma - 0.35) / 0.55).clamp(0.0, 1.0);
+        let scrim_max_a = 0.60 + 0.28 * scrim_t;
+        let scrim_h = 78.0 * v;
+        let sy0 = head_y1 + h_dy - scrim_h;
+        let sy1 = head_y1 + h_dy;
+        list.quad_gradient(
+            &[[cx0, sy0], [cx1, sy0], [cx1, sy1], [cx0, sy1]],
+            [
+                Colour::from_hex(0x080C16).opacity(0.0),
+                Colour::from_hex(0x080C16).opacity(0.0),
+                Colour::from_hex(0x080C16).opacity(scrim_max_a),
+                Colour::from_hex(0x080C16).opacity(scrim_max_a),
+            ],
+            Blend::Alpha,
+        );
+        // Centered Title & Artist floating cleanly near bottom of cover strip
+        let (title_s, title_sz) = fit_text_ellipsis(assets.bold, title, 31.0 * v, 19.0 * v, cluster_w - 48.0 * v);
+        let (artist_s, artist_sz) =
+            fit_text_ellipsis(assets.semibold, artist, 13.0 * v, 10.0 * v, cluster_w - 64.0 * v);
+        draw_ink_centered(
+            list,
+            assets,
+            assets.bold,
+            true,
+            &title_s,
+            [mid_x, sy1 - 36.0 * v],
+            title_sz,
+            Colour::WHITE,
+            Some((Colour::from_hex(0x000000).opacity(0.92), [0.0, 2.0 * v])),
+        );
+        draw_ink_centered(
+            list,
+            assets,
+            assets.semibold,
+            false,
+            &artist_s,
+            [mid_x, sy1 - 14.0 * v],
+            artist_sz,
+            Colour::from_hex(0xD0E6FF).opacity(0.96),
+            Some((Colour::from_hex(0x000000).opacity(0.88), [0.0, 1.5 * v])),
+        );
+    }
+
+    // =========================================================================
+    // STAGE 2: HERO CORE ROW (Left: Player+Mods | Center: Star+Diff+PP+ACC+Combo | Right: Miss/SB+Rank)
+    // =========================================================================
+    let row2_y0 = head_y1 + 10.0 * v;
+    let row2_h = 186.0 * v;
+    let gap = 11.0 * v;
+    let left_w = 232.0 * v;
+    let center_w = 350.0 * v;
+    let right_w = cluster_w - left_w - center_w - gap * 2.0; // 216*v
+
+    let lx0 = cx0;
+    let px0 = lx0 + left_w + gap;
+    let px1 = px0 + center_w;
+    let rx0 = px1 + gap;
+
+    // --- 2A. LEFT CARD: PLAYER AVATAR + NAME + MODS (or NO MOD · NM) ---
+    let l_a = if spec.static_poster {
+        1.0f32
+    } else {
+        value_at(t, 0.26, 0.62, 0.0, 1.0, Easing::OutCubic) as f32
+    } * exit_a;
+    let l_dx = if spec.static_poster {
+        0.0f32
+    } else {
+        value_at(t, 0.26, 0.72, 34.0 * v as f64, 0.0, Easing::OutQuint) as f32
+    };
+
+    if l_a > 0.002 {
+        list.global_alpha = prev_alpha * l_a;
+        let lcx = lx0 + left_w * 0.5 + l_dx;
+        let lcy = row2_y0 + row2_h * 0.5;
+        draw_card_frame(
+            list,
+            lcx,
+            lcy,
+            left_w,
+            row2_h,
+            16.0 * v,
+            v,
+            Colour::from_hex(0x0C121E).opacity(0.91),
+            Colour::from_hex(0x0A101B).opacity(0.93),
+            Colour::from_hex(0x66CCFF).opacity(0.55),
+            1.5 * v,
+        );
+
+        let no_mods = mod_chips.is_empty();
+        let av_s = if no_mods { 82.0 * v } else { 76.0 * v };
+        let av_x0 = lx0 + l_dx + if no_mods { 16.0 * v } else { 14.0 * v };
+        let av_y0 = row2_y0 + if no_mods { 26.0 * v } else { 18.0 * v };
+        let av_c = [av_x0 + av_s * 0.5, av_y0 + av_s * 0.5];
+
+        list.rounded_rect(
+            av_c,
+            [av_s + 3.5 * v, av_s + 3.5 * v],
+            av_s * 0.27,
+            Colour::from_hex(0x66CCFF).opacity(0.85),
+            Colour::from_hex(0x66CCFF).opacity(0.85),
+            Blend::Alpha,
+        );
+        if has_avatar && assets.atlas.has(Region::Avatar) {
+            list.image(assets.atlas, Region::Avatar, av_c, [av_s, av_s], 0.0, Colour::WHITE, Blend::Alpha);
+        } else {
+            list.rounded_rect(
+                av_c,
+                [av_s, av_s],
+                av_s * 0.25,
+                Colour::from_hex(0x3A455A),
+                Colour::from_hex(0x232B3A),
+                Blend::Alpha,
+            );
+            let ch = player_name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".into());
+            draw_ink_centered(list, assets, assets.bold, true, &ch, av_c, 34.0 * v, Colour::WHITE, None);
+        }
+
+        let ptx = av_x0 + av_s + 12.0 * v;
+        let max_name_w = (lx0 + l_dx + left_w) - ptx - 12.0 * v;
+        let (p_name_s, p_name_sz) = fit_text_ellipsis(assets.bold, player_name, 23.0 * v, 14.0 * v, max_name_w);
+        let p_lbl_w = ttf_measure(assets.bold, "PLAYER", 9.5 * v, 0.0).0;
+        draw_ink_centered(
+            list,
+            assets,
+            assets.bold,
+            true,
+            "PLAYER",
+            [ptx + p_lbl_w * 0.5, av_y0 + 16.0 * v],
+            9.5 * v,
+            Colour::from_hex(0x66CCFF).opacity(0.92),
+            None,
+        );
+        let p_name_w = ttf_measure(assets.bold, &p_name_s, p_name_sz, 0.0).0;
+        draw_ink_centered(
+            list,
+            assets,
+            assets.bold,
+            true,
+            &p_name_s,
+            [ptx + p_name_w * 0.5, av_y0 + 38.0 * v],
+            p_name_sz,
+            Colour::WHITE,
+            Some((Colour::from_hex(0x000000).opacity(0.75), [0.0, 2.0 * v])),
+        );
+        if !played_str.is_empty() {
+            let dt_w = ttf_measure(assets.semibold, played_str, 11.5 * v, 0.0).0;
+            draw_ink_centered(
+                list,
+                assets,
+                assets.semibold,
+                false,
+                played_str,
+                [ptx + dt_w * 0.5, av_y0 + 62.0 * v],
+                11.5 * v,
+                Colour::from_hex(0xA8C2E2).opacity(0.88),
+                None,
+            );
+        }
+
+        if no_mods {
+            let nm_y = row2_y0 + 145.0 * v;
+            let nm_w = left_w - 32.0 * v;
+            let nm_h = 30.0 * v;
+            list.rounded_rect(
+                [lcx, nm_y],
+                [nm_w + 2.0 * v, nm_h + 2.0 * v],
+                nm_h * 0.5 + 1.0 * v,
+                Colour::from_hex(0x94B2DA).opacity(0.28),
+                Colour::from_hex(0x94B2DA).opacity(0.28),
+                Blend::Alpha,
+            );
+            list.rounded_rect(
+                [lcx, nm_y],
+                [nm_w, nm_h],
+                nm_h * 0.5,
+                Colour::from_hex(0x162032).opacity(0.88),
+                Colour::from_hex(0x121B2B).opacity(0.88),
+                Blend::Alpha,
+            );
+            draw_ink_centered(
+                list,
+                assets,
+                assets.bold,
+                true,
+                "NO MOD  ·  NM",
+                [lcx, nm_y],
+                11.5 * v,
+                Colour::from_hex(0xB8D0EC).opacity(0.88),
+                None,
+            );
+        } else {
+            let tray_y = row2_y0 + 143.0 * v;
+            let tray_w = left_w - 26.0 * v;
+            let tray_h = 60.0 * v;
+            list.rounded_rect(
+                [lcx, tray_y],
+                [tray_w, tray_h],
+                12.0 * v,
+                Colour::from_hex(0x080D18).opacity(0.68),
+                Colour::from_hex(0x080D18).opacity(0.68),
+                Blend::Alpha,
+            );
+            let n = mod_chips.len().min(4);
+            let chip_side = if n <= 2 { 45.0 } else if n == 3 { 40.0 } else { 35.0 };
+            let chip_gap = if n <= 2 { 6.0 } else { 4.0 };
+            let icons_w = n as f32 * chip_side + (n.saturating_sub(1)) as f32 * chip_gap;
+            let mut mx = (lx0 + l_dx) / v + 13.0 + (if n <= 2 { 10.0 } else { (tray_w / v - icons_w) * 0.5 }) + chip_side * 0.5;
+            let my = tray_y / v;
+            for chip in mod_chips.iter().take(n) {
+                draw_mod_icon(list, assets, [mx, my], ModIconFit::Box { side: chip_side, scale: v }, chip);
+                mx += chip_side + chip_gap;
+            }
+            if n <= 2 {
+                let abbr = mod_chips.iter().map(|c| c.acronym).collect::<Vec<_>>().join(" + ");
+                let abbr_w = ttf_measure(assets.bold, &abbr, 14.5 * v, 0.0).0;
+                draw_ink_centered(
+                    list,
+                    assets,
+                    assets.bold,
+                    true,
+                    &abbr,
+                    [lx0 + l_dx + 13.0 * v + 10.0 * v + icons_w * v + 10.0 * v + abbr_w * 0.5, tray_y],
+                    14.5 * v,
+                    Colour::from_hex(0xFFA2A2).opacity(0.95),
+                    None,
+                );
+            }
+        }
+    }
+
+    // --- 2B. CENTER CARD: [ ★ X.XX ] [ • LAZER/STABLE ] + [Diff] + PP + ACC | COMBO ---
+    let c_a = if spec.static_poster {
+        1.0f32
+    } else {
+        value_at(t, 0.18, 0.56, 0.0, 1.0, Easing::OutCubic) as f32
+    } * exit_a;
+    let c_dy = if spec.static_poster {
+        0.0f32
+    } else {
+        value_at(t, 0.18, 0.65, 24.0 * v as f64, 0.0, Easing::OutQuint) as f32
+    };
+
+    if c_a > 0.002 {
+        list.global_alpha = prev_alpha * c_a;
+        let ccx = px0 + center_w * 0.5;
+        let ccy = row2_y0 + row2_h * 0.5 + c_dy;
+        let cy0 = row2_y0 + c_dy;
+
+        draw_card_frame(
+            list,
+            ccx,
+            ccy,
+            center_w,
+            row2_h,
+            17.0 * v,
+            v,
+            Colour::from_hex(0x10203A).opacity(0.93),
+            Colour::from_hex(0x0B1528).opacity(0.94),
+            Colour::from_hex(0x66CCFF).opacity(0.95),
+            2.0 * v,
+        );
+
+        // Top centered equal-height pill pair: [ ★ 7.42 ] + [ • LAZER / STABLE ]
+        let sr_pill_col = star_colour(stars_safe);
+        let sr_text_col = star_text_colour(stars_safe);
+        let pill_w = 104.0 * v;
+        let mode_w = 78.0 * v;
+        let pair_gap = 8.0 * v;
+        let pair_h = 28.0 * v;
+        let pair_start = ccx - (pill_w + pair_gap + mode_w) * 0.5;
+        let pill_cy = cy0 + 11.0 * v + pair_h * 0.5;
+
+        // Star rating pill
+        let sr_cx = pair_start + pill_w * 0.5;
+        list.rounded_rect([sr_cx, pill_cy], [pill_w, pair_h], pair_h * 0.5, sr_pill_col, sr_pill_col, Blend::Alpha);
+        let sr_str = if stars.is_finite() { format!("{stars:.2}") } else { "-".into() };
+        let sr_sz = 18.0 * v;
+        let sr_w = ttf_measure(assets.bold, &sr_str, sr_sz, 0.0).0;
+        let star_r = 7.6 * v;
+        let sr_gap = 5.5 * v;
+        let sr_g_start = sr_cx - (star_r * 2.0 + sr_gap + sr_w) * 0.5;
+        draw_star(list, [sr_g_start + star_r, pill_cy], star_r, sr_text_col);
+        draw_ink_centered(
+            list,
+            assets,
+            assets.bold,
+            true,
+            &sr_str,
+            [sr_g_start + star_r * 2.0 + sr_gap + sr_w * 0.5, pill_cy],
+            sr_sz,
+            sr_text_col,
+            None,
+        );
+
+        // Client badge pill (LAZER pink / STABLE gold)
+        let md_cx = pair_start + pill_w + pair_gap + mode_w * 0.5;
+        let (md_bg, md_border, md_dot, md_txt) = if is_stable {
+            (
+                Colour::from_hex(0xFFCC22).opacity(0.18),
+                Colour::from_hex(0xFFCC22).opacity(0.82),
+                Colour::from_hex(0xFFD966),
+                Colour::from_hex(0xFFF0B8),
+            )
+        } else {
+            (
+                Colour::from_hex(0xFF66AA).opacity(0.18),
+                Colour::from_hex(0xFF66AA).opacity(0.82),
+                Colour::from_hex(0xFF76B6),
+                Colour::from_hex(0xFFD6EA),
+            )
+        };
+        list.rounded_rect([md_cx, pill_cy], [mode_w + 2.0 * v, pair_h + 2.0 * v], pair_h * 0.5 + 1.0 * v, md_border, md_border, Blend::Alpha);
+        list.rounded_rect([md_cx, pill_cy], [mode_w, pair_h], pair_h * 0.5, md_bg, md_bg, Blend::Alpha);
+        let md_sz = 11.5 * v;
+        let md_w = ttf_measure(assets.bold, client_label, md_sz, 0.0).0;
+        let dot_r = 3.0 * v;
+        let md_gap = 6.0 * v;
+        let md_g_start = md_cx - (dot_r * 2.0 + md_gap + md_w) * 0.5;
+        list.disc([md_g_start + dot_r, pill_cy], dot_r, md_dot, md_dot, Blend::Alpha);
+        draw_ink_centered(
+            list,
+            assets,
+            assets.bold,
+            true,
+            client_label,
+            [md_g_start + dot_r * 2.0 + md_gap + md_w * 0.5, pill_cy],
+            md_sz,
+            md_txt,
+            None,
+        );
+
+        // Full-width centered Difficulty Name (auto-shrink + ellipsis fallback)
+        let diff_raw = format!("[{version}]");
+        let (diff_s, diff_sz) = fit_text_ellipsis(assets.bold, &diff_raw, 19.5 * v, 13.0 * v, center_w - 28.0 * v);
+        draw_ink_centered(
+            list,
+            assets,
+            assets.bold,
+            true,
+            &diff_s,
+            [ccx, cy0 + 52.0 * v],
+            diff_sz,
+            Colour::WHITE,
+            Some((sr_pill_col.opacity(0.85), [0.0, 1.5 * v])),
+        );
+
+        // Subtle divider
+        list.rounded_rect(
+            [ccx, cy0 + 67.0 * v],
+            [center_w - 32.0 * v, 1.0 * v],
+            0.0,
+            Colour::from_hex(0x66CCFF).opacity(0.24),
+            Colour::from_hex(0x66CCFF).opacity(0.24),
+            Blend::Alpha,
+        );
+
+        // Rolling Hero PP
+        let pp_now = if !target_pp.is_finite() {
+            0.0
+        } else if spec.static_poster {
+            target_pp
+        } else {
+            value_at(t, 0.22, 0.95, 0.0, target_pp, Easing::OutCubic)
+        };
+        let pp_str = if target_pp.is_finite() {
+            format!("{}", pp_now.round() as i64)
+        } else {
+            "-".into()
+        };
+        let pp_sz = 54.0 * v;
+        let unit_sz = 22.0 * v;
+        let pp_w = ttf_measure(assets.bold, &pp_str, pp_sz, 0.0).0;
+        let u_w = ttf_measure(assets.bold, "PP", unit_sz, 0.0).0;
+        let pp_start = ccx - (pp_w + 6.0 * v + u_w) * 0.5;
+        let pp_cy = cy0 + 96.0 * v;
+        draw_ink_centered(
+            list,
+            assets,
+            assets.bold,
+            true,
+            &pp_str,
+            [pp_start + pp_w * 0.5, pp_cy],
+            pp_sz,
+            Colour::WHITE,
+            Some((Colour::from_hex(0x66CCFF).opacity(0.55), [0.0, 2.5 * v])),
+        );
+        draw_ink_centered(
+            list,
+            assets,
+            assets.bold,
+            true,
+            "PP",
+            [pp_start + pp_w + 6.0 * v + u_w * 0.5, pp_cy + 10.0 * v],
+            unit_sz,
+            Colour::from_hex(0x66CCFF),
+            None,
+        );
+
+        // Sub-line: FULL COMBO (when 0 miss & 0 sb) or IF FC: XXX PP
+        let is_fc = misses == 0 && slider_breaks == 0;
+        if is_fc {
+            draw_ink_centered(
+                list,
+                assets,
+                assets.bold,
+                true,
+                "FULL COMBO",
+                [ccx, cy0 + 126.0 * v],
+                11.2 * v,
+                Colour::from_hex(0x86F4C4).opacity(0.94),
+                None,
+            );
+        } else if let Some(fc) = fc_pp {
+            let fc_s = format!("IF FC: {} PP", fc.round() as i64);
+            draw_ink_centered(
+                list,
+                assets,
+                assets.bold,
+                true,
+                &fc_s,
+                [ccx, cy0 + 126.0 * v],
+                11.2 * v,
+                Colour::from_hex(0xB0DEFF).opacity(0.92),
+                None,
+            );
+        }
+
+        // Secondary-important sub-box: ACCURACY | COMBO
+        let sub_y0 = cy0 + 138.0 * v;
+        let sub_h = row2_h - 148.0 * v;
+        let sub_cy = sub_y0 + sub_h * 0.5;
+        let sub_w = center_w - 24.0 * v;
+        list.rounded_rect(
+            [ccx, sub_cy],
+            [sub_w + 2.0 * v, sub_h + 2.0 * v],
+            11.0 * v,
+            Colour::from_hex(0x66CCFF).opacity(0.30),
+            Colour::from_hex(0x66CCFF).opacity(0.30),
+            Blend::Alpha,
+        );
+        list.rounded_rect(
+            [ccx, sub_cy],
+            [sub_w, sub_h],
+            10.0 * v,
+            Colour::from_hex(0x08101E).opacity(0.80),
+            Colour::from_hex(0x08101E).opacity(0.80),
+            Blend::Alpha,
+        );
+        list.rounded_rect(
+            [ccx, sub_cy],
+            [1.0 * v, sub_h - 12.0 * v],
+            0.0,
+            Colour::from_hex(0x66CCFF).opacity(0.28),
+            Colour::from_hex(0x66CCFF).opacity(0.28),
+            Blend::Alpha,
+        );
+
+        let acc_cx = ccx - sub_w * 0.25;
+        let cmb_cx = ccx + sub_w * 0.25;
+        draw_ink_centered(list, assets, assets.bold, true, "ACCURACY", [acc_cx, sub_y0 + 11.0 * v], 8.5 * v, Colour::from_hex(0x8ACCF8).opacity(0.88), None);
+        let acc_s = format!("{acc_pct:.2}%");
+        draw_ink_centered(list, assets, assets.bold, true, &acc_s, [acc_cx, sub_y0 + 27.5 * v], 19.0 * v, Colour::WHITE, None);
+
+        draw_ink_centered(list, assets, assets.bold, true, "COMBO", [cmb_cx, sub_y0 + 11.0 * v], 8.5 * v, Colour::from_hex(0x8ACCF8).opacity(0.88), None);
+        let cmb_s = if map_max_combo > 0 {
+            format!("{} / {}x", fmt_thousands(max_combo), fmt_thousands(map_max_combo))
+        } else {
+            format!("{}x", fmt_thousands(max_combo))
+        };
+        let (cmb_fit, cmb_sz) = fit_text_ellipsis(assets.bold, &cmb_s, 17.5 * v, 12.5 * v, sub_w * 0.46);
+        draw_ink_centered(list, assets, assets.bold, true, &cmb_fit, [cmb_cx, sub_y0 + 27.5 * v], cmb_sz, Colour::WHITE, None);
+    }
+
+    // --- 2C. RIGHT COLUMN: ADAPTIVE 3-STATE MISS/SB + RANK ---
+    let r_a = if spec.static_poster {
+        1.0f32
+    } else {
+        value_at(t, 0.28, 0.66, 0.0, 1.0, Easing::OutCubic) as f32
+    } * exit_a;
+    let r_dx = if spec.static_poster {
+        0.0f32
+    } else {
+        value_at(t, 0.28, 0.76, -34.0 * v as f64, 0.0, Easing::OutQuint) as f32
+    };
+
+    if r_a > 0.002 {
+        list.global_alpha = prev_alpha * r_a;
+        let rcy = row2_y0 + row2_h * 0.5;
+        let is_pure_fc = misses == 0 && slider_breaks == 0;
+
+        let rank_col = rank.colour();
+        let rank_letter = rank.letter();
+        let rank_tag = match rank {
+            Rank::XH => "XH",
+            Rank::X => "SS",
+            Rank::SH => "SH",
+            Rank::S => "S",
+            Rank::A => "A",
+            Rank::B => "B",
+            Rank::C => "C",
+            Rank::D => "D",
+        };
+        let rank_text_col = match rank {
+            Rank::XH | Rank::SH => Colour::from_hex(0xE2F6FF),
+            Rank::X | Rank::S => Colour::from_hex(0xFFE7A8),
+            _ => rank_col,
+        };
+
+        if is_pure_fc {
+            // 0 miss & 0 sb: remove Miss/SB card and stretch Rank across full right column!
+            let rkcx = rx0 + right_w * 0.5 + r_dx;
+            draw_card_frame(
+                list,
+                rkcx,
+                rcy,
+                right_w,
+                row2_h,
+                16.0 * v,
+                v,
+                Colour::lerp(Colour::from_hex(0x0E1620), rank_col, 0.16).opacity(0.92),
+                Colour::from_hex(0x0B111A).opacity(0.94),
+                rank_col.opacity(0.92),
+                1.8 * v,
+            );
+            draw_ink_centered(list, assets, assets.bold, true, "RANK", [rkcx, row2_y0 + 23.0 * v], 12.5 * v, rank_text_col.opacity(0.9), None);
+            draw_ink_centered(
+                list,
+                assets,
+                assets.venera,
+                true,
+                rank_letter,
+                [rkcx, row2_y0 + 94.0 * v],
+                if rank_letter.len() > 1 { 62.0 * v } else { 76.0 * v },
+                rank_text_col,
+                Some((rank_col.opacity(0.65), [0.0, 3.0 * v])),
+            );
+            let fc_pw = right_w - 40.0 * v;
+            let fc_ph = 24.0 * v;
+            let fc_py = row2_y0 + 158.0 * v;
+            list.rounded_rect([rkcx, fc_py], [fc_pw + 2.0 * v, fc_ph + 2.0 * v], fc_ph * 0.5 + 1.0 * v, rank_col.opacity(0.60), rank_col.opacity(0.60), Blend::Alpha);
+            list.rounded_rect([rkcx, fc_py], [fc_pw, fc_ph], fc_ph * 0.5, rank_col.opacity(0.18), rank_col.opacity(0.18), Blend::Alpha);
+            let fc_lbl = format!("{rank_tag}  ·  PERFECT FC");
+            draw_ink_centered(list, assets, assets.bold, true, &fc_lbl, [rkcx, fc_py], 10.2 * v, rank_text_col, None);
+        } else {
+            // Split right column: Miss/SB card (115*v) + Rank card (91*v)
+            let miss_w = 115.0 * v;
+            let sub_gap = 10.0 * v;
+            let rank_w = right_w - miss_w - sub_gap;
+            let mcx = rx0 + miss_w * 0.5 + r_dx;
+            let rkcx = rx0 + miss_w + sub_gap + rank_w * 0.5 + r_dx * 1.15;
+
+            if misses > 0 {
+                // Red MISS card + small amber SliderBreak pill if sb > 0
+                let red = Colour::from_hex(0xFF606C);
+                draw_card_frame(
+                    list,
+                    mcx,
+                    rcy,
+                    miss_w,
+                    row2_h,
+                    16.0 * v,
+                    v,
+                    Colour::from_hex(0x2A0E16).opacity(0.92),
+                    Colour::from_hex(0x1B0A10).opacity(0.94),
+                    red.opacity(0.90),
+                    1.5 * v,
+                );
+                draw_ink_centered(list, assets, assets.bold, true, "MISS", [mcx, row2_y0 + 21.0 * v], 10.5 * v, Colour::from_hex(0xFFA8AE), None);
+                draw_ink_centered(
+                    list,
+                    assets,
+                    assets.bold,
+                    true,
+                    &misses.to_string(),
+                    [mcx, row2_y0 + 92.0 * v],
+                    68.0 * v,
+                    Colour::from_hex(0xFF6670),
+                    Some((Colour::from_hex(0xFF142D).opacity(0.65), [0.0, 3.0 * v])),
+                );
+                if slider_breaks > 0 {
+                    let pw = miss_w - 18.0 * v;
+                    let ph = 24.0 * v;
+                    let py = row2_y0 + 158.0 * v;
+                    let amb = Colour::from_hex(0xFFB248);
+                    list.rounded_rect([mcx, py], [pw + 2.0 * v, ph + 2.0 * v], ph * 0.5 + 1.0 * v, amb.opacity(0.60), amb.opacity(0.60), Blend::Alpha);
+                    list.rounded_rect([mcx, py], [pw, ph], ph * 0.5, amb.opacity(0.16), amb.opacity(0.16), Blend::Alpha);
+                    let sb_s = format!("{slider_breaks} SLIDER BREAK");
+                    let (sb_fit, sb_sz) = fit_text_ellipsis(assets.bold, &sb_s, 9.2 * v, 7.5 * v, pw - 10.0 * v);
+                    draw_ink_centered(list, assets, assets.bold, true, &sb_fit, [mcx, py], sb_sz, Colour::from_hex(0xFFD080), None);
+                } else {
+                    draw_ink_centered(list, assets, assets.bold, true, "CHOKE", [mcx, row2_y0 + 158.0 * v], 10.0 * v, Colour::from_hex(0xFFAEB4).opacity(0.85), None);
+                }
+            } else {
+                // 0 miss & slider_breaks > 0: Amber SLIDER BREAK card + green "0 MISS"
+                let amb = Colour::from_hex(0xFFB644);
+                draw_card_frame(
+                    list,
+                    mcx,
+                    rcy,
+                    miss_w,
+                    row2_h,
+                    16.0 * v,
+                    v,
+                    Colour::from_hex(0x2C1C0C).opacity(0.92),
+                    Colour::from_hex(0x1C1208).opacity(0.94),
+                    amb.opacity(0.92),
+                    1.5 * v,
+                );
+                draw_ink_centered(list, assets, assets.bold, true, "SLIDER BREAK", [mcx, row2_y0 + 21.0 * v], 10.0 * v, Colour::from_hex(0xFFD68C), None);
+                draw_ink_centered(
+                    list,
+                    assets,
+                    assets.bold,
+                    true,
+                    &slider_breaks.to_string(),
+                    [mcx, row2_y0 + 92.0 * v],
+                    68.0 * v,
+                    Colour::from_hex(0xFFBC48),
+                    Some((Colour::from_hex(0xD26E0A).opacity(0.65), [0.0, 3.0 * v])),
+                );
+                draw_ink_centered(list, assets, assets.bold, true, "0 MISS", [mcx, row2_y0 + 158.0 * v], 10.0 * v, Colour::from_hex(0x92EEB0), None);
+            }
+
+            // Compact Rank card
+            draw_card_frame(
+                list,
+                rkcx,
+                rcy,
+                rank_w,
+                row2_h,
+                16.0 * v,
+                v,
+                Colour::lerp(Colour::from_hex(0x0E1620), rank_col, 0.16).opacity(0.92),
+                Colour::from_hex(0x0B111A).opacity(0.94),
+                rank_col.opacity(0.90),
+                1.5 * v,
+            );
+            draw_ink_centered(list, assets, assets.bold, true, "RANK", [rkcx, row2_y0 + 21.0 * v], 11.0 * v, rank_text_col.opacity(0.9), None);
+            draw_ink_centered(
+                list,
+                assets,
+                assets.venera,
+                true,
+                rank_letter,
+                [rkcx, row2_y0 + 95.0 * v],
+                if rank_letter.len() > 1 { 44.0 * v } else { 58.0 * v },
+                rank_text_col,
+                Some((rank_col.opacity(0.65), [0.0, 3.0 * v])),
+            );
+            draw_ink_centered(list, assets, assets.bold, true, rank_tag, [rkcx, row2_y0 + 160.0 * v], 9.5 * v, rank_text_col.opacity(0.82), None);
+        }
+    }
+
+    // =========================================================================
+    // STAGE 3: DOWNWARD-EXPANDING BEATMAP SPECS DRAWER
+    // =========================================================================
+    let exp_p = if spec.static_poster {
+        if spec.expanded { 1.0f32 } else { 0.0f32 }
+    } else {
+        value_at(t, 0.70, 1.18, 0.0, 1.0, Easing::OutQuint) as f32
+    };
+
+    if exp_p > 0.01 {
+        let drw_a = exp_p * exit_a;
+        list.global_alpha = prev_alpha * drw_a;
+        let exp_h = 60.0 * v;
+        let dy_slide = (-16.0 * v) * (1.0 - exp_p);
+        let exp_y0 = row2_y0 + row2_h + 10.0 * v + dy_slide;
+        let exp_cy = exp_y0 + exp_h * 0.5;
+
+        draw_card_frame(
+            list,
+            mid_x,
+            exp_cy,
+            cluster_w,
+            exp_h,
+            13.0 * v,
+            v,
+            Colour::from_hex(0x0B0F19).opacity(0.92),
+            Colour::from_hex(0x090D16).opacity(0.94),
+            Colour::from_hex(0x66CCFF).opacity(0.45),
+            1.0 * v,
+        );
+        // Top drawer handle accent
+        list.rounded_rect(
+            [mid_x, exp_y0 + 4.5 * v],
+            [60.0 * v, 2.3 * v],
+            1.2 * v,
+            Colour::from_hex(0x66CCFF).opacity(0.65),
+            Colour::from_hex(0x66CCFF).opacity(0.65),
+            Blend::Alpha,
+        );
+
+        // Left: Status + Beatmap ID + Mapper
+        let status_dot_col = match status_str.to_ascii_uppercase().as_str() {
+            "LOVED" => Colour::from_hex(0xFF66AA),
+            "QUALIFIED" => Colour::from_hex(0x66CCFF),
+            "PENDING" | "WIP" => Colour::from_hex(0xFFCC22),
+            _ => Colour::from_hex(0xB2FF66),
+        };
+        list.disc([cx0 + 20.5 * v, exp_y0 + 21.5 * v], 3.5 * v, status_dot_col, status_dot_col, Blend::Alpha);
+        let st_line = format!("{status_str}{map_id_str}");
+        let st_w = ttf_measure(assets.bold, &st_line, 11.5 * v, 0.0).0;
+        draw_ink_centered(list, assets, assets.bold, true, &st_line, [cx0 + 30.0 * v + st_w * 0.5, exp_y0 + 21.5 * v], 11.5 * v, Colour::from_hex(0xEBF5FF), None);
+        let map_by = format!("mapped by {creator}");
+        let (mb_fit, mb_sz) = fit_text_ellipsis(assets.semibold, &map_by, 11.5 * v, 9.5 * v, 175.0 * v);
+        let mb_w = ttf_measure(assets.semibold, &mb_fit, mb_sz, 0.0).0;
+        draw_ink_centered(list, assets, assets.semibold, false, &mb_fit, [cx0 + 17.0 * v + mb_w * 0.5, exp_y0 + 41.5 * v], mb_sz, Colour::from_hex(0xA6C0E0).opacity(0.9), None);
+
+        // Middle: CS / AR / OD / HP / BPM / LEN chips
+        let mut specs: Vec<(&str, String)> = Vec::new();
+        if let Some(cs) = spec.cs { specs.push(("CS", format!("{cs:.1}"))); }
+        if let Some(ar) = spec.ar { specs.push(("AR", format!("{ar:.1}"))); }
+        if let Some(od) = spec.od { specs.push(("OD", format!("{od:.1}"))); }
+        if let Some(hp) = spec.hp { specs.push(("HP", format!("{hp:.1}"))); }
+        if let Some(bpm) = spec.bpm { specs.push(("BPM", format!("{}", bpm.round() as i64))); }
+        if let Some(len) = spec.length_sec { specs.push(("LEN", format!("{:02}:{:02}", len / 60, len % 60))); }
+
+        let mut sx = cx0 + 206.0 * v;
+        let chip_cy = exp_y0 + 29.5 * v;
+        let chip_h = 27.0 * v;
+        for (k, val) in &specs {
+            let kw = ttf_measure(assets.bold, k, 10.0 * v, 0.0).0;
+            let vw = ttf_measure(assets.bold, val, 12.8 * v, 0.0).0;
+            let cw_chip = 11.0 * v + kw + 5.0 * v + vw + 11.0 * v;
+            list.rounded_rect(
+                [sx + cw_chip * 0.5, chip_cy],
+                [cw_chip + 1.5 * v, chip_h + 1.5 * v],
+                7.5 * v,
+                Colour::WHITE.opacity(0.14),
+                Colour::WHITE.opacity(0.14),
+                Blend::Alpha,
+            );
+            list.rounded_rect(
+                [sx + cw_chip * 0.5, chip_cy],
+                [cw_chip, chip_h],
+                7.0 * v,
+                Colour::from_hex(0x161E2E).opacity(0.85),
+                Colour::from_hex(0x161E2E).opacity(0.85),
+                Blend::Alpha,
+            );
+            draw_ink_centered(list, assets, assets.bold, true, k, [sx + 11.0 * v + kw * 0.5, chip_cy], 10.0 * v, Colour::from_hex(0x7ABAF0), None);
+            draw_ink_centered(list, assets, assets.bold, true, val, [sx + 11.0 * v + kw + 5.0 * v + vw * 0.5, chip_cy], 12.8 * v, Colour::from_hex(0xF6FAFF), None);
+            sx += cw_chip + 7.0 * v;
+        }
+
+        // Right: 300 / 100 / 50 hits
+        let hits_s = format!("300: {count_300}   100: {count_100}   50: {count_50}");
+        let hw = ttf_measure(assets.semibold, &hits_s, 11.5 * v, 0.0).0;
+        draw_ink_centered(list, assets, assets.semibold, false, &hits_s, [cx1 - 17.0 * v - hw * 0.5, exp_y0 + 21.5 * v], 11.5 * v, Colour::from_hex(0xD6E4F6), None);
+        let bs_w = ttf_measure(assets.bold, "BEATMAP SPECS", 9.5 * v, 0.0).0;
+        draw_ink_centered(list, assets, assets.bold, true, "BEATMAP SPECS", [cx1 - 17.0 * v - bs_w * 0.5, exp_y0 + 41.5 * v], 9.5 * v, Colour::from_hex(0x66CCFF).opacity(0.82), None);
+
+        // Bottom lead-in progress bar
+        let bar_y = exp_y0 + exp_h - 3.5 * v;
+        let bar_w = cluster_w - 26.0 * v;
+        list.rounded_rect([mid_x, bar_y], [bar_w, 2.5 * v], 1.2 * v, Colour::WHITE.opacity(0.12), Colour::WHITE.opacity(0.12), Blend::Alpha);
+        let prog = if spec.static_poster { 0.65 } else { (t / (dur - 0.5).max(0.5)).clamp(0.0, 1.0) as f32 };
+        if prog > 0.005 {
+            let pw = bar_w * prog;
+            list.rounded_rect([cx0 + 13.0 * v + pw * 0.5, bar_y], [pw, 2.5 * v], 1.2 * v, Colour::from_hex(0x66CCFF).opacity(0.88), Colour::from_hex(0x66CCFF).opacity(0.88), Blend::Alpha);
+        }
+    }
+
+    list.global_alpha = prev_alpha;
+}

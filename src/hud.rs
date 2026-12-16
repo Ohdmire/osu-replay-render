@@ -1017,6 +1017,13 @@ pub struct HudState {
     /// Argon Pro wavy difficulty/strain-graph progress overlay with Miss/SB markers.
     /// Default on.
     pub strain_graph: bool,
+    /// Vertical-stacked osu!lazer style player avatar + single-line username on
+    /// the upper-left margin (enabled by `--showcase` or `--hud-avatar on`).
+    /// Auto-positions below `DIFFICULTY` (`strain_graph`) when active so there
+    /// is never an overlap with either `DIFFICULTY` or `ArgonJudgementCounterDisplay`.
+    pub show_player_avatar: bool,
+    /// Optional player name override for the HUD avatar badge (defaults to `game.player`).
+    pub player_name_override: Option<String>,
     song_progress_display: f64,
     song_progress_last_rt: f64,
     song_progress_cache: Option<SongProgressCache>,
@@ -1115,6 +1122,8 @@ impl HudState {
             slider_break_counter: SbCounterMode::Auto,
             song_progress: true,
             strain_graph: true,
+            show_player_avatar: false,
+            player_name_override: None,
             song_progress_display: 0.0,
             song_progress_last_rt: f64::NEG_INFINITY,
             song_progress_cache: None,
@@ -1666,6 +1675,11 @@ impl HudState {
         // --- Argon Pro difficulty wave progress overlay (`StrainGraph`) --------
         if self.strain_graph && !game.objects.is_empty() {
             self.draw_strain_graph(game, assets, list, m, t, rt, rate);
+        }
+
+        // --- Lazer vertical-stacked player avatar + single-line username -------
+        if self.show_player_avatar {
+            self.draw_player_avatar(game, assets, list, m);
         }
 
         // --- Key overlay (Z/X/C tap display) ---------------------------------------
@@ -3074,6 +3088,117 @@ fn draw_venera_suffixed_count(
 }
 
 impl HudState {
+    /// Draws osu!lazer's vertical-stacked avatar + single-line username on the
+    /// upper-left margin (`x = 36 * v`, aligned with `DIFFICULTY`,
+    /// `ArgonJudgementCounterDisplay`, and `COMBO`).
+    ///
+    /// Conflict avoidance:
+    /// - When `self.strain_graph` ("DIFFICULTY" wave graph, `y = 104..167`) is
+    ///   active, places a compact `58x58` avatar at `y = 178..236` with the
+    ///   username at `y = 250`, clearing both `DIFFICULTY` (`167`) and 5-row
+    ///   `ArgonJudgementCounterDisplay` (`274.4`).
+    /// - When `self.strain_graph` is off, uses the full `82x82` lazer avatar at
+    ///   `y = 106..188` with a `21`-unit username at `y = 207`.
+    fn draw_player_avatar(
+        &self,
+        game: &GameData,
+        assets: &Assets,
+        list: &mut DrawList,
+        m: &Mapper,
+    ) {
+        let v = m.virt;
+        let has_strain = self.strain_graph && !game.objects.is_empty();
+        let (av_s, av_y0, name_sz, name_gap) = if has_strain {
+            (58.0 * v, 178.0 * v, 15.5 * v, 14.0 * v)
+        } else {
+            (82.0 * v, 106.0 * v, 21.0 * v, 19.0 * v)
+        };
+        let av_x0 = 36.0 * v;
+        let cx = av_x0 + av_s * 0.5;
+        let av_c = [cx, av_y0 + av_s * 0.5];
+
+        // Soft drop shadow + subtle lazer frame
+        list.rounded_rect(
+            [cx, av_c[1] + 3.0 * v],
+            [av_s + 4.0 * v, av_s + 6.0 * v],
+            av_s * 0.27,
+            Colour::from_hex(0x000000).opacity(0.42),
+            Colour::from_hex(0x000000).opacity(0.42),
+            Blend::Alpha,
+        );
+        list.rounded_rect(
+            av_c,
+            [av_s + 3.6 * v, av_s + 3.6 * v],
+            av_s * 0.27,
+            Colour::WHITE.opacity(0.40),
+            Colour::WHITE.opacity(0.40),
+            Blend::Alpha,
+        );
+
+        let user = self
+            .player_name_override
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if game.player.is_empty() { "Player" } else { game.player.as_str() });
+
+        if assets.atlas.has(Region::Avatar) {
+            list.image(assets.atlas, Region::Avatar, av_c, [av_s, av_s], 0.0, Colour::WHITE, Blend::Alpha);
+        } else {
+            list.rounded_rect(
+                av_c,
+                [av_s, av_s],
+                av_s * 0.25,
+                Colour::from_hex(0x6B6B7A),
+                Colour::from_hex(0x3A3A44),
+                Blend::Alpha,
+            );
+            let ch = user
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".into());
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.bold,
+                true,
+                &ch,
+                av_c,
+                av_s * 0.45,
+                Colour::WHITE.opacity(0.88),
+                0.0,
+                Blend::Alpha,
+            );
+        }
+
+        // Separated single-line username centered directly below the avatar
+        let name_cy = av_y0 + av_s + name_gap;
+        draw_ttf_text(
+            list,
+            assets.atlas,
+            assets.bold,
+            true,
+            user,
+            [cx, name_cy + 1.8 * v],
+            name_sz,
+            Colour::from_hex(0x000000).opacity(0.82),
+            0.0,
+            Blend::Alpha,
+        );
+        draw_ttf_text(
+            list,
+            assets.atlas,
+            assets.bold,
+            true,
+            user,
+            [cx, name_cy],
+            name_sz,
+            Colour::WHITE.opacity(0.98),
+            0.0,
+            Blend::Alpha,
+        );
+    }
+
     /// Draws osu!lazer's `ArgonJudgementCounterDisplay` (`Simple` mode:
     /// GREAT / OK / MEH / MISS) vertically on the centre-left margin.
     fn draw_argon_judgement_counter(
