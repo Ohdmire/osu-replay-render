@@ -1917,8 +1917,8 @@ impl HudState {
         let pad_x = 5.0 * v;
         let plot_x0 = card_x + pad_x;
         let plot_w = (card_w - 2.0 * pad_x).max(1.0);
-        let y_base = plot_y0 + plot_h - 8.0 * v;
-        let wave_h = (plot_h - 12.0 * v).max(4.0);
+        let y_base = plot_y0 + plot_h - 4.0 * v;
+        let wave_h = (plot_h - 9.0 * v).max(4.0);
         let samples = &cache.samples;
         let n = samples.len();
         let sample_at = |u: f32| -> f32 {
@@ -2018,84 +2018,31 @@ impl HudState {
             );
         }
 
-        // 4. Miss (red #ED1121 x) & SB (amber #FFAA33 diamond) markers across the
-        //    entire timeline from t=0: subtle dimmed dashed markers ahead of the
-        //    playhead, brightening with a 250ms pop once reached.
+        // 4. Miss (red #ED1121) & SB (amber #FFAA33) crest dots across the
+        //    entire timeline from t=0 (dimmed ahead of playhead, glowing pop once reached).
         let rate_safe = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
-        let marker_y = y_base + 3.8 * v;
-        let draw_dashed_vline = |list: &mut DrawList, mx: f32, y_top: f32, y_bot: f32, col: Colour| {
-            let r = 0.55 * v;
-            let dash = 2.8 * v;
-            let gap = 2.4 * v;
-            let mut y = y_top + r;
-            let limit = y_bot - r;
-            while y <= limit {
-                let y2 = (y + dash).min(limit);
-                if y2 > y {
-                    list.capsule([mx, y], [mx, y2], r, col, Blend::Alpha);
+        let draw_marker_dots = |list: &mut DrawList, times: &[f64], col: Colour, halo_a: f32| {
+            if end_t <= start_t {
+                return;
+            }
+            for &ev_t in times {
+                let u = ((ev_t - start_t) / span).clamp(0.0, 1.0) as f32;
+                let mx = plot_x0 + u * plot_w;
+                let cy = y_at(u);
+                if ev_t <= t {
+                    let dt_rt = ((t - ev_t) / rate_safe).max(0.0);
+                    let pop = value_at(dt_rt, 0.0, 250.0, 1.6, 1.0, Easing::OutQuint) as f32;
+                    let halo = col.opacity(halo_a);
+                    list.disc([mx, cy], 3.8 * v * pop, halo, halo, Blend::Additive);
+                    list.disc([mx, cy], 2.3 * v * pop, col, col, Blend::Alpha);
+                } else {
+                    let dim = col.opacity(0.45);
+                    list.disc([mx, cy], 2.0 * v, dim, dim, Blend::Alpha);
                 }
-                y += dash + gap;
             }
         };
-
-        let sb_col = Colour::from_hex(0xFFAA33);
-        for &st in &game.slider_break_times {
-            if end_t <= start_t {
-                continue;
-            }
-            let reached = st <= t;
-            let pop = if reached {
-                let dt_rt = ((t - st) / rate_safe).max(0.0);
-                value_at(dt_rt, 0.0, 250.0, 1.6, 1.0, Easing::OutQuint) as f32
-            } else {
-                1.0
-            };
-            let (line_a, dot_a, mark_a) = if reached { (0.58, 0.95, 1.0) } else { (0.24, 0.35, 0.42) };
-            let u = ((st - start_t) / span).clamp(0.0, 1.0) as f32;
-            let mx = plot_x0 + u * plot_w;
-            let cy = y_at(u);
-            draw_dashed_vline(list, mx, cy, y_base, sb_col.opacity(line_a));
-            list.disc([mx, cy], 1.8 * v * pop, sb_col.opacity(dot_a), sb_col.opacity(dot_a), Blend::Alpha);
-            let r = 2.6 * v * pop;
-            let mc = sb_col.opacity(mark_a);
-            list.quad_gradient(
-                &[[mx, marker_y - r], [mx + r, marker_y], [mx, marker_y + r], [mx - r, marker_y]],
-                [mc; 4],
-                Blend::Alpha,
-            );
-        }
-
-        let miss_col = Colour::from_hex(0xED1121);
-        for &mt in &game.full_miss_times {
-            if end_t <= start_t {
-                continue;
-            }
-            let reached = mt <= t;
-            let pop = if reached {
-                let dt_rt = ((t - mt) / rate_safe).max(0.0);
-                value_at(dt_rt, 0.0, 250.0, 1.6, 1.0, Easing::OutQuint) as f32
-            } else {
-                1.0
-            };
-            let (line_a, dot_a, mark_a) = if reached { (0.58, 0.95, 1.0) } else { (0.24, 0.35, 0.42) };
-            let u = ((mt - start_t) / span).clamp(0.0, 1.0) as f32;
-            let mx = plot_x0 + u * plot_w;
-            let cy = y_at(u);
-            draw_dashed_vline(list, mx, cy, y_base, miss_col.opacity(line_a));
-            list.disc([mx, cy], 1.8 * v * pop, miss_col.opacity(dot_a), miss_col.opacity(dot_a), Blend::Alpha);
-            let e = 2.4 * v * pop;
-            let mc = miss_col.opacity(mark_a);
-            for rot in [45.0f32, -45.0] {
-                let (sn, cs) = rot.to_radians().sin_cos();
-                list.capsule(
-                    [mx - cs * e, marker_y - sn * e],
-                    [mx + cs * e, marker_y + sn * e],
-                    0.75 * v * pop,
-                    mc,
-                    Blend::Alpha,
-                );
-            }
-        }
+        draw_marker_dots(list, &game.slider_break_times, Colour::from_hex(0xFFAA33), 0.28);
+        draw_marker_dots(list, &game.full_miss_times, Colour::from_hex(0xED1121), 0.30);
 
         // 5. Live playhead needle & glowing crest dot.
         let y_crest = y_at(p);
