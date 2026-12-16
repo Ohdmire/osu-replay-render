@@ -2667,20 +2667,9 @@ struct DigitFont {
 }
 
 impl DigitFont {
-    /// Full font or nothing (`LegacySkinExtensions.HasFont` requires at
-    /// least `{prefix}-0`): the score/accuracy/combo counters demand all
-    /// ten digits so big numbers never grow gaps. `partial` fonts (the
-    /// key-overlay `scoreentry` counts) skip missing glyphs instead -
-    /// plenty of skins ship only a handful of entry digits.
+    /// Full font or nothing (`LegacySkinExtensions.HasFont` requires all ten
+    /// `0..=9` digits; missing `scoreentry` digits fall back cleanly to TTF).
     fn resolve(skin: &crate::skin::ResolvedSkin, font: LegacyFont) -> Option<DigitFont> {
-        Self::resolve_inner(skin, font, true)
-    }
-
-    fn resolve_partial(skin: &crate::skin::ResolvedSkin, font: LegacyFont) -> Option<DigitFont> {
-        Self::resolve_inner(skin, font, false)
-    }
-
-    fn resolve_inner(skin: &crate::skin::ResolvedSkin, font: LegacyFont, require_full: bool) -> Option<DigitFont> {
         let prefix = crate::skin::get_font_prefix(skin, font);
         let mut digits: [Option<SkinTexture>; 10] = Default::default();
         let mut any = false;
@@ -2688,7 +2677,7 @@ impl DigitFont {
             *slot = skin.legacy_texture(&format!("{}-{}", prefix, i));
             any |= slot.is_some();
         }
-        if !any || (require_full && digits.iter().any(|d| d.is_none())) {
+        if !any || digits.iter().any(|d| d.is_none()) {
             return None;
         }
         let punct = |name: &str| skin.legacy_texture(&format!("{}-{}", prefix, name));
@@ -2844,7 +2833,7 @@ impl LegacyHud {
         LegacyHud {
             score: DigitFont::resolve(skin, LegacyFont::Score),
             combo: DigitFont::resolve(skin, LegacyFont::Combo),
-            entry: DigitFont::resolve_partial(skin, LegacyFont::ScoreEntry),
+            entry: DigitFont::resolve(skin, LegacyFont::ScoreEntry),
             health_bg,
             health_fill: if health_bg.is_some() { anim("scorebar-colour") } else { None },
             health_marker: tex("scorebar-marker"),
@@ -3628,9 +3617,23 @@ impl HudState {
         // Key flow (`LegacyKeyCounterDisplay.cs`): X = 0, Y = 7.35, spacing = 1.2.
         let flow_tr = [tr[0], tr[1] + 7.35 * v];
 
+        let rate_safe = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+        let rt = t / rate_safe;
+
         for k in 0..3 {
-            let (pressed, press_s, _raw_count, name_alpha, count_alpha) = rows[k];
+            let (pressed, press_s, _raw_count, row_name_a, row_count_a) = rows[k];
             let count = counts[k];
+            // Trigger the 160ms Out name->count crossfade on the first COUNTED
+            // press (`key_events`, ignoring lead-in/break presses where count==0).
+            let (name_alpha, count_alpha) = if count == 0 {
+                (1.0f32, 0.0f32)
+            } else if let Some(first_ev) = game.key_events.iter().find(|e| e.counts[k] > 0) {
+                let ft = first_ev.time / rate_safe;
+                let na = value_at(rt, ft, ft + 160.0, 1.0, 0.0, Easing::Out) as f32;
+                (na, 1.0 - na)
+            } else {
+                (row_name_a, row_count_a)
+            };
             let row_top = flow_tr[1] + (k as f32) * (BOX + SPACING) * v;
             let centre = [flow_tr[0] - BOX * 0.5 * v, row_top + BOX * 0.5 * v];
 
@@ -3645,26 +3648,27 @@ impl HudState {
             }
 
             // Overlay text (`LegacyKeyCounter.cs:111-116`): key name cross-fades
-            // out over 160ms Out into the cumulative count (`ScoreEntry` digits)
-            // starting at the first press; both ride `press_s`.
-            if let Some(font) = hud.entry.as_ref() {
-                if name_alpha > 0.004 {
-                    let size = 20.0 * v * press_s;
-                    draw_ttf_text(
-                        list,
-                        assets.atlas,
-                        assets.semibold,
-                        false,
-                        KEY_ACTIONS[k],
-                        [centre[0], centre[1]],
-                        size,
-                        text_colour.opacity(name_alpha),
-                        0.0,
-                        Blend::Alpha,
-                    );
-                }
-                if count_alpha > 0.004 {
-                    let text = format!("{}", count);
+            // out over 160ms Out into the cumulative count starting at the first
+            // counted press; uses `ScoreEntry` digits when complete, else TTF
+            // fitted cleanly inside the 46-unit key box. Both ride `press_s`.
+            if name_alpha > 0.004 {
+                let size = 20.0 * v * press_s;
+                draw_ttf_text(
+                    list,
+                    assets.atlas,
+                    assets.semibold,
+                    false,
+                    KEY_ACTIONS[k],
+                    [centre[0], centre[1]],
+                    size,
+                    text_colour.opacity(name_alpha),
+                    0.0,
+                    Blend::Alpha,
+                );
+            }
+            if count_alpha > 0.004 {
+                let text = format!("{}", count);
+                if let Some(font) = hud.entry.as_ref() {
                     let tk = v * press_s;
                     let run_w = font.run_width(&text, false) * tk;
                     let baseline = centre[1] + font.max_digit_h() * 0.5 * tk;
@@ -3679,21 +3683,28 @@ impl HudState {
                         Blend::Alpha,
                         false,
                     );
+                } else {
+                    let base_sz = 17.5 * v * press_s;
+                    let max_w = 36.0 * v * press_s;
+                    let raw_w = ttf_measure(assets.semibold, &text, base_sz, 0.0).0;
+                    let size = if raw_w > max_w && raw_w > 1e-4 {
+                        base_sz * (max_w / raw_w)
+                    } else {
+                        base_sz
+                    };
+                    draw_ttf_text(
+                        list,
+                        assets.atlas,
+                        assets.semibold,
+                        false,
+                        &text,
+                        [centre[0], centre[1]],
+                        size,
+                        text_colour.opacity(count_alpha),
+                        0.0,
+                        Blend::Alpha,
+                    );
                 }
-            } else {
-                let size = 20.0 * v * press_s;
-                draw_ttf_text(
-                    list,
-                    assets.atlas,
-                    assets.semibold,
-                    false,
-                    KEY_ACTIONS[k],
-                    [centre[0], centre[1]],
-                    size,
-                    text_colour,
-                    0.0,
-                    Blend::Alpha,
-                );
             }
         }
     }
@@ -4796,5 +4807,132 @@ SliderTickRate:1
         // 4. FontOverrides::from_dir validation (missing dir returns Err).
         assert!(crate::FontOverrides::from_dir(std::path::Path::new("/nonexistent_torus_dir_xyz")).is_err());
         let _ = (Atlas::region_rect, Region::CounterDot, Region::CounterWireframe);
+    }
+
+    #[test]
+    fn legacy_key_counter_counts_without_scoreentry_and_ignores_leadin_fade() {
+        use super::HudState;
+        use crate::draw::{DrawList, MODE_TEXTURED};
+        use crate::game::{KeyCountEvent, KeyTransition};
+        use crate::scene::{Assets, Mapper};
+
+        let dir = std::env::temp_dir().join(format!("orr_legacy_kc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("skin.ini"),
+            "[General]\nName: test_kc\nVersion: 2.7\n[Colours]\nInputOverlayText: 255, 255, 255\n",
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.join("inputoverlay-key.png")).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 46, 46);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&vec![255u8; 46 * 46 * 4]).unwrap();
+
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).expect("load");
+        // Lead-in press at t = -500 (uncounted), then real counted presses at t = 1000..=1500.
+        game.key_transitions[0] = vec![
+            KeyTransition { time: -500.0, pressed: true, position: [0.0, 0.0] },
+            KeyTransition { time: -450.0, pressed: false, position: [0.0, 0.0] },
+            KeyTransition { time: 1000.0, pressed: true, position: [0.0, 0.0] },
+            KeyTransition { time: 1050.0, pressed: false, position: [0.0, 0.0] },
+        ];
+        game.key_transitions[1] = vec![
+            KeyTransition { time: 1100.0, pressed: true, position: [0.0, 0.0] },
+            KeyTransition { time: 1150.0, pressed: false, position: [0.0, 0.0] },
+        ];
+        game.key_transitions[2].clear();
+        game.key_events = vec![
+            KeyCountEvent { time: 1000.0, counts: [12, 0, 0] },
+            KeyCountEvent { time: 1100.0, counts: [12, 1234, 0] },
+        ];
+
+        let mut skin = crate::skin::load_skin(Some(&dir)).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1920, 1080);
+        let v = mapper.virt;
+
+        let row_y = |k: usize| {
+            let top = mapper.screen_h * 0.5 - 64.0 * v + 7.35 * v + k as f32 * (46.0 + 1.2) * v;
+            (top, top + 46.0 * v)
+        };
+        let row_text_quads = |list: &DrawList, k: usize| -> Vec<[crate::draw::Vertex; 4]> {
+            let (y0, y1) = row_y(k);
+            list.vertices
+                .chunks_exact(4)
+                .filter(|q| {
+                    let cy = (q[0].pos[1] + q[2].pos[1]) * 0.5;
+                    let w = q[2].pos[0] - q[0].pos[0];
+                    (q[0].aux[0] - MODE_TEXTURED).abs() < 1e-3
+                        && q[0].pos[0] > mapper.screen_w - 60.0 * v
+                        && cy >= y0
+                        && cy <= y1
+                        && w < 40.0 * v
+                })
+                .map(|q| [q[0], q[1], q[2], q[3]])
+                .collect()
+        };
+
+        // At t = 200 (after lead-in tap at -500, before counted press at 1000):
+        // key 0 must stay on single-glyph name ("Z") at full alpha (count == 0).
+        let mut hud_leadin = HudState::new();
+        let mut list_leadin = DrawList::new();
+        hud_leadin.draw(&game, &assets, &mut list_leadin, &mapper, 200.0);
+        let lead_k0 = row_text_quads(&list_leadin, 0);
+        assert_eq!(lead_k0.len(), 1, "lead-in press must keep key name Z until count > 0");
+        assert!((lead_k0[0][0].color[3] - 1.0).abs() < 1e-3);
+
+        // At t = 2000 (well past 160ms crossfade): key 0 shows "12" (2 glyphs),
+        // key 1 shows "1234" (4 glyphs, all fitting inside the 46px key box),
+        // key 2 remains "C" (1 glyph).
+        let mut hud_late = HudState::new();
+        let mut list_late = DrawList::new();
+        hud_late.draw(&game, &assets, &mut list_late, &mapper, 2000.0);
+        let q0 = row_text_quads(&list_late, 0);
+        let q1 = row_text_quads(&list_late, 1);
+        let q2 = row_text_quads(&list_late, 2);
+        assert_eq!(q0.len(), 2, "key 0 must render 2 digits for count 12 without scoreentry");
+        assert_eq!(q1.len(), 4, "key 1 must render 4 digits for count 1234 without scoreentry");
+        assert_eq!(q2.len(), 1, "unpressed key 2 must remain on single-char name C");
+
+        let min_x1 = q1.iter().map(|q| q[0].pos[0]).fold(f32::INFINITY, f32::min);
+        let max_x1 = q1.iter().map(|q| q[2].pos[0]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_x1 - min_x1 <= 40.0 * v,
+            "4-digit count width {} must fit comfortably inside 46px box",
+            (max_x1 - min_x1) / v
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
