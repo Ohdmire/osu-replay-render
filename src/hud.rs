@@ -2018,49 +2018,80 @@ impl HudState {
             );
         }
 
-        // 4. Live Miss (red #ED1121 x) & SB (amber #FFAA33 diamond) markers.
+        // 4. Miss (red #ED1121 x) & SB (amber #FFAA33 diamond) markers across the
+        //    entire timeline from t=0: subtle dimmed dashed markers ahead of the
+        //    playhead, brightening with a 250ms pop once reached.
         let rate_safe = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
-        let sb_col = Colour::from_hex(0xFFAA33);
         let marker_y = y_base + 3.8 * v;
+        let draw_dashed_vline = |list: &mut DrawList, mx: f32, y_top: f32, y_bot: f32, col: Colour| {
+            let r = 0.55 * v;
+            let dash = 2.8 * v;
+            let gap = 2.4 * v;
+            let mut y = y_top + r;
+            let limit = y_bot - r;
+            while y <= limit {
+                let y2 = (y + dash).min(limit);
+                if y2 > y {
+                    list.capsule([mx, y], [mx, y2], r, col, Blend::Alpha);
+                }
+                y += dash + gap;
+            }
+        };
+
+        let sb_col = Colour::from_hex(0xFFAA33);
         for &st in &game.slider_break_times {
-            if st > t || end_t <= start_t {
+            if end_t <= start_t {
                 continue;
             }
-            let dt_rt = ((t - st) / rate_safe).max(0.0);
-            let pop = value_at(dt_rt, 0.0, 250.0, 1.6, 1.0, Easing::OutQuint) as f32;
+            let reached = st <= t;
+            let pop = if reached {
+                let dt_rt = ((t - st) / rate_safe).max(0.0);
+                value_at(dt_rt, 0.0, 250.0, 1.6, 1.0, Easing::OutQuint) as f32
+            } else {
+                1.0
+            };
+            let (line_a, dot_a, mark_a) = if reached { (0.58, 0.95, 1.0) } else { (0.24, 0.35, 0.42) };
             let u = ((st - start_t) / span).clamp(0.0, 1.0) as f32;
             let mx = plot_x0 + u * plot_w;
             let cy = y_at(u);
-            list.capsule([mx, cy], [mx, y_base], 0.65 * v, sb_col.opacity(0.60), Blend::Alpha);
-            list.disc([mx, cy], 1.8 * v * pop, sb_col, sb_col, Blend::Alpha);
+            draw_dashed_vline(list, mx, cy, y_base, sb_col.opacity(line_a));
+            list.disc([mx, cy], 1.8 * v * pop, sb_col.opacity(dot_a), sb_col.opacity(dot_a), Blend::Alpha);
             let r = 2.6 * v * pop;
+            let mc = sb_col.opacity(mark_a);
             list.quad_gradient(
                 &[[mx, marker_y - r], [mx + r, marker_y], [mx, marker_y + r], [mx - r, marker_y]],
-                [sb_col; 4],
+                [mc; 4],
                 Blend::Alpha,
             );
         }
 
         let miss_col = Colour::from_hex(0xED1121);
         for &mt in &game.full_miss_times {
-            if mt > t || end_t <= start_t {
+            if end_t <= start_t {
                 continue;
             }
-            let dt_rt = ((t - mt) / rate_safe).max(0.0);
-            let pop = value_at(dt_rt, 0.0, 250.0, 1.6, 1.0, Easing::OutQuint) as f32;
+            let reached = mt <= t;
+            let pop = if reached {
+                let dt_rt = ((t - mt) / rate_safe).max(0.0);
+                value_at(dt_rt, 0.0, 250.0, 1.6, 1.0, Easing::OutQuint) as f32
+            } else {
+                1.0
+            };
+            let (line_a, dot_a, mark_a) = if reached { (0.58, 0.95, 1.0) } else { (0.24, 0.35, 0.42) };
             let u = ((mt - start_t) / span).clamp(0.0, 1.0) as f32;
             let mx = plot_x0 + u * plot_w;
             let cy = y_at(u);
-            list.capsule([mx, cy], [mx, y_base], 0.65 * v, miss_col.opacity(0.65), Blend::Alpha);
-            list.disc([mx, cy], 1.8 * v * pop, miss_col, miss_col, Blend::Alpha);
+            draw_dashed_vline(list, mx, cy, y_base, miss_col.opacity(line_a));
+            list.disc([mx, cy], 1.8 * v * pop, miss_col.opacity(dot_a), miss_col.opacity(dot_a), Blend::Alpha);
             let e = 2.4 * v * pop;
+            let mc = miss_col.opacity(mark_a);
             for rot in [45.0f32, -45.0] {
                 let (sn, cs) = rot.to_radians().sin_cos();
                 list.capsule(
                     [mx - cs * e, marker_y - sn * e],
                     [mx + cs * e, marker_y + sn * e],
                     0.75 * v * pop,
-                    miss_col,
+                    mc,
                     Blend::Alpha,
                 );
             }
@@ -4106,29 +4137,36 @@ SliderTickRate:1
             let cy = (q[0].pos[1] + q[2].pos[1]) * 0.5;
             cx >= 34.0 * v && cx <= 270.0 * v && cy >= 102.0 * v && cy <= 172.0 * v
         };
-        let has_col = |list: &DrawList, hex: u32| -> bool {
+        let max_alpha_for = |list: &DrawList, hex: u32| -> f32 {
             let target = Colour::from_hex(hex);
-            list.vertices.chunks_exact(4).filter(|q| in_card(q)).any(|q| {
-                let c = q[0].color;
-                (c[0] - target.r).abs() < 0.03
-                    && (c[1] - target.g).abs() < 0.03
-                    && (c[2] - target.b).abs() < 0.03
-            })
+            list.vertices
+                .chunks_exact(4)
+                .filter(|q| in_card(q))
+                .filter(|q| {
+                    let c = q[0].color;
+                    (c[0] - target.r).abs() < 0.03
+                        && (c[1] - target.g).abs() < 0.03
+                        && (c[2] - target.b).abs() < 0.03
+                })
+                .map(|q| q[0].color[3])
+                .fold(0.0f32, f32::max)
         };
 
-        // At t=1500 neither miss nor SB has occurred yet.
+        // At t=1500 both upcoming markers already render in dimmed preview state.
         let mut hud = HudState::new();
         assert!(hud.strain_graph);
         let mut list_early = DrawList::new();
         hud.draw(&game, &assets, &mut list_early, &mapper, 1500.0);
-        assert!(!has_col(&list_early, 0xED1121), "miss marker must stay hidden before t=2000");
-        assert!(!has_col(&list_early, 0xFFAA33), "SB marker must stay hidden before t=3000");
+        let early_miss_a = max_alpha_for(&list_early, 0xED1121);
+        let early_sb_a = max_alpha_for(&list_early, 0xFFAA33);
+        assert!(early_miss_a > 0.15 && early_miss_a < 0.55, "upcoming Miss marker alpha={early_miss_a}");
+        assert!(early_sb_a > 0.15 && early_sb_a < 0.55, "upcoming SB marker alpha={early_sb_a}");
 
-        // At t=3500 both Miss (#ED1121) and SB (#FFAA33) markers must appear inside the card.
+        // At t=3500 both Miss (#ED1121) and SB (#FFAA33) brighten after being reached.
         let mut list_mid = DrawList::new();
         hud.draw(&game, &assets, &mut list_mid, &mapper, 3500.0);
-        assert!(has_col(&list_mid, 0xED1121), "Miss marker (#ED1121) missing");
-        assert!(has_col(&list_mid, 0xFFAA33), "SB marker (#FFAA33) missing");
+        assert!(max_alpha_for(&list_mid, 0xED1121) > 0.85, "reached Miss marker must brighten");
+        assert!(max_alpha_for(&list_mid, 0xFFAA33) > 0.85, "reached SB marker must brighten");
 
         // Disabling strain_graph clears the entire card region.
         hud.strain_graph = false;
