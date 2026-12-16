@@ -7,6 +7,7 @@ pub mod draw;
 pub mod game;
 pub mod hitsound;
 pub mod hud;
+pub mod intro;
 pub mod pp;
 pub mod render;
 pub mod results;
@@ -489,6 +490,69 @@ pub fn cover_crop(img: Image, aspect: f32) -> Image {
     Image { width: w, height: h, rgba }
 }
 
+/// Prepares a horizontal cover strip for the Showcase Intro: cover-crops to
+/// `target_aspect` (biased slightly upward at `center_y = 0.23` so character
+/// faces stay framed) and masks rounded corners.
+pub fn rounded_cover_strip(img: &Image, target_aspect: f32, corner_ratio_h: f32) -> Image {
+    let w = img.width;
+    let h = img.height;
+    let aspect = w as f32 / h.max(1) as f32;
+    let (cw, ch, x0, y0) = if aspect > target_aspect {
+        let cw = ((h as f32 * target_aspect).round() as u32).clamp(1, w);
+        (cw, h, (w - cw) / 2, 0)
+    } else {
+        let ch = ((w as f32 / target_aspect).round() as u32).clamp(1, h);
+        let y0 = (((h - ch) as f32 * 0.23).round() as u32).min(h - ch);
+        (w, ch, 0, y0)
+    };
+    let r = (ch as f32 * corner_ratio_h).max(1.0);
+    let mut rgba = Vec::with_capacity((cw * ch * 4) as usize);
+    for row in 0..ch {
+        let sy = y0 + row;
+        for col in 0..cw {
+            let sx = x0 + col;
+            let idx = ((sy * w + sx) * 4) as usize;
+            let px = col as f32 + 0.5;
+            let py = row as f32 + 0.5;
+            let dx = (r - px).max(px - (cw as f32 - r)).max(0.0);
+            let dy = (r - py).max(py - (ch as f32 - r)).max(0.0);
+            let dist = (dx * dx + dy * dy).sqrt() - r;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            let a = (img.rgba[idx + 3] as f32 * cov).round() as u8;
+            rgba.extend_from_slice(&[img.rgba[idx], img.rgba[idx + 1], img.rgba[idx + 2], a]);
+        }
+    }
+    Image { width: cw, height: ch, rgba }
+}
+
+/// Computes average perceptual luminance (0..1) of an image slice starting at
+/// `y_start_frac` (`0.0` = full image, `0.55` = bottom 45%).
+pub fn image_mean_luma(img: &Image, y_start_frac: f32) -> f32 {
+    if img.width == 0 || img.height == 0 {
+        return 0.35;
+    }
+    let y0 = ((img.height as f32 * y_start_frac).floor() as u32).min(img.height - 1);
+    let step_x = (img.width / 64).max(1);
+    let step_y = ((img.height - y0) / 36).max(1);
+    let mut sum = 0.0f64;
+    let mut count = 0u64;
+    let mut y = y0;
+    while y < img.height {
+        let mut x = 0;
+        while x < img.width {
+            let idx = ((y * img.width + x) * 4) as usize;
+            let r = img.rgba[idx] as f64 / 255.0;
+            let g = img.rgba[idx + 1] as f64 / 255.0;
+            let b = img.rgba[idx + 2] as f64 / 255.0;
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            count += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if count == 0 { 0.35 } else { (sum / count as f64) as f32 }
+}
+
 /// Builds the texture atlas: skin sprites, fonts, counters, `--bg`
 /// (pre-cropped to `bg_aspect`, see [cover_crop]),
 /// `Region::Avatar`: cover-cropped square, pre-masked rounded corners.
@@ -511,6 +575,22 @@ pub fn build_atlas_with_fonts(
     bg_image: Option<Image>,
     bg_aspect: Option<f32>,
     avatar_image: Option<Image>,
+    skin: &mut dyn skin::SkinTextureSource,
+    max_dim: u32,
+    storyboard: Option<StoryboardSlots>,
+    font_overrides: Option<&FontOverrides>,
+) -> (Atlas, Fonts) {
+    build_atlas_full(bg_image, bg_aspect, avatar_image, None, skin, max_dim, storyboard, font_overrides)
+}
+
+/// Same as [`build_atlas_with_fonts`], plus an optional Showcase Intro cover
+/// strip image (`Region::IntroCover`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_atlas_full(
+    bg_image: Option<Image>,
+    bg_aspect: Option<f32>,
+    avatar_image: Option<Image>,
+    intro_cover_image: Option<Image>,
     skin: &mut dyn skin::SkinTextureSource,
     max_dim: u32,
     storyboard: Option<StoryboardSlots>,
@@ -555,6 +635,9 @@ pub fn build_atlas_with_fonts(
     }
     if let Some(avatar) = avatar_image {
         images.push((Region::Avatar, rounded_avatar(&avatar, 0.25)));
+    }
+    if let Some(cover) = intro_cover_image {
+        images.push((Region::IntroCover, rounded_cover_strip(&cover, 820.0 / 148.0, 14.0 / 148.0)));
     }
     // Storyboard composite slots: transparent placeholders — the layer
     // overwrites them GPU-side every frame (copy_texture_to_texture).

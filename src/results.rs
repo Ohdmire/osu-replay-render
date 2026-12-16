@@ -221,7 +221,7 @@ pub(crate) fn star_colour(stars: f64) -> Colour {
 /// 75%; from 6.5 up to 9 it is `Orange1`; at 9 and above it walks
 /// `STAR_DIFFICULTY_TEXT_SPECTRUM`. The value is rounded to 2 decimals
 /// first, the same way the other ports compare the cutoffs.
-fn star_text_colour(stars: f64) -> Colour {
+pub(crate) fn star_text_colour(stars: f64) -> Colour {
     const TEXT_STOPS: [(f64, u32); 5] = [
         (9.0, 0xF6F05C),
         (9.9, 0xFF8068),
@@ -1489,7 +1489,7 @@ fn suffix_w(assets: &Assets, suffix: Option<&str>) -> f32 {
 }
 
 /// A filled five-point star (FontAwesome `star`, 8px at unit scale).
-fn draw_star(list: &mut DrawList, centre: [f32; 2], r: f32, colour: Colour) {
+pub(crate) fn draw_star(list: &mut DrawList, centre: [f32; 2], r: f32, colour: Colour) {
     let mut pts: Vec<[f32; 2]> = Vec::with_capacity(10);
     for i in 0..10 {
         let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
