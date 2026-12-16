@@ -1848,7 +1848,7 @@ impl HudState {
         m: &Mapper,
         t: f64,
         _rt: f64,
-        rate: f64,
+        _rate: f64,
     ) {
         let obj_ptr = game.objects.as_ptr() as usize;
         let obj_len = game.objects.len();
@@ -2033,30 +2033,21 @@ impl HudState {
         }
 
         // 4. Miss (red #ED1121) & SB (amber #FFAA33) crest dots across the
-        //    entire timeline from t=0 (dimmed ahead of playhead, glowing pop once reached).
-        let rate_safe = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
-        let draw_marker_dots = |list: &mut DrawList, times: &[f64], col: Colour, halo_a: f32| {
+        //    entire timeline uniformly at understated preview opacity.
+        let draw_marker_dots = |list: &mut DrawList, times: &[f64], col: Colour| {
             if end_t <= start_t {
                 return;
             }
+            let dim = col.opacity(0.45);
             for &ev_t in times {
                 let u = ((ev_t - start_t) / span).clamp(0.0, 1.0) as f32;
                 let mx = plot_x0 + u * plot_w;
                 let cy = y_at(u);
-                if ev_t <= t {
-                    let dt_rt = ((t - ev_t) / rate_safe).max(0.0);
-                    let pop = value_at(dt_rt, 0.0, 250.0, 1.6, 1.0, Easing::OutQuint) as f32;
-                    let halo = col.opacity(halo_a);
-                    list.disc([mx, cy], 3.8 * v * pop, halo, halo, Blend::Additive);
-                    list.disc([mx, cy], 2.3 * v * pop, col, col, Blend::Alpha);
-                } else {
-                    let dim = col.opacity(0.45);
-                    list.disc([mx, cy], 2.0 * v, dim, dim, Blend::Alpha);
-                }
+                list.disc([mx, cy], 2.0 * v, dim, dim, Blend::Alpha);
             }
         };
-        draw_marker_dots(list, &game.slider_break_times, Colour::from_hex(0xFFAA33), 0.28);
-        draw_marker_dots(list, &game.full_miss_times, Colour::from_hex(0xED1121), 0.30);
+        draw_marker_dots(list, &game.slider_break_times, Colour::from_hex(0xFFAA33));
+        draw_marker_dots(list, &game.full_miss_times, Colour::from_hex(0xED1121));
 
         // 5. Live playhead needle & glowing crest dot.
         let y_crest = y_at(p);
@@ -4235,21 +4226,23 @@ SliderTickRate:1
                 .fold(0.0f32, f32::max)
         };
 
-        // At t=1500 both upcoming markers already render in dimmed preview state.
+        // Both before (t=1500) and after (t=3500) Miss/SB timestamps, markers render
+        // uniformly at the understated 0.45 dot style (no bright pop/glow).
         let mut hud = HudState::new();
         assert!(hud.strain_graph);
         let mut list_early = DrawList::new();
         hud.draw(&game, &assets, &mut list_early, &mapper, 1500.0);
         let early_miss_a = max_alpha_for(&list_early, 0xED1121);
         let early_sb_a = max_alpha_for(&list_early, 0xFFAA33);
-        assert!(early_miss_a > 0.15 && early_miss_a < 0.55, "upcoming Miss marker alpha={early_miss_a}");
-        assert!(early_sb_a > 0.15 && early_sb_a < 0.55, "upcoming SB marker alpha={early_sb_a}");
+        assert!((early_miss_a - 0.45).abs() < 0.03, "early Miss marker alpha={early_miss_a}");
+        assert!((early_sb_a - 0.45).abs() < 0.03, "early SB marker alpha={early_sb_a}");
 
-        // At t=3500 both Miss (#ED1121) and SB (#FFAA33) brighten after being reached.
         let mut list_mid = DrawList::new();
         hud.draw(&game, &assets, &mut list_mid, &mapper, 3500.0);
-        assert!(max_alpha_for(&list_mid, 0xED1121) > 0.85, "reached Miss marker must brighten");
-        assert!(max_alpha_for(&list_mid, 0xFFAA33) > 0.85, "reached SB marker must brighten");
+        let mid_miss_a = max_alpha_for(&list_mid, 0xED1121);
+        let mid_sb_a = max_alpha_for(&list_mid, 0xFFAA33);
+        assert!((mid_miss_a - 0.45).abs() < 0.03, "reached Miss marker alpha={mid_miss_a}");
+        assert!((mid_sb_a - 0.45).abs() < 0.03, "reached SB marker alpha={mid_sb_a}");
 
         // Disabling strain_graph clears the entire card region.
         hud.strain_graph = false;
