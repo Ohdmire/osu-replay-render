@@ -829,7 +829,7 @@ pub fn draw_backdrop(style: ResultsStyle, view: &ResultsView, assets: &Assets, m
     }
     let (region, colour) = match style {
         ResultsStyle::Lazer => (crate::draw::Region::BackgroundBlurred, Colour::rgb(0.5, 0.5, 0.5)),
-        ResultsStyle::Stable => (crate::draw::Region::Background, Colour::WHITE),
+        ResultsStyle::Stable => (crate::draw::Region::Background, Colour::rgb(0.75, 0.75, 0.75)),
     };
     let rect = assets.atlas.region_rect(region);
     let (rw, rh) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
@@ -2028,16 +2028,9 @@ fn draw_statistics(game: &GameData, assets: &Assets, m: &Mapper, list: &mut Draw
             Blend::Alpha,
         );
 
-        // Miss markers (`miss_times`: Miss / slider-break judgement
-        // times): a vertical DASHED line through the plot at the miss
-        // time, with the red x sitting BELOW the axis.
-        let miss_colour = Colour::from_hex(0xED1121);
-        for &t in &game.miss_times {
-            if t < t0 || t > last_end {
-                continue;
-            }
-            let mx = (gx0 + x_at(t)) * s;
-            // Gray dashed vertical line: plot top to the baseline.
+        // Miss & SB markers: vertical dashed lines + bottom markers
+        // (`#ED1121` x for `full_miss_times`, `#FFAA33` diamond for `slider_break_times`).
+        let draw_marker_line = |list: &mut DrawList, mx: f32, line_col: Colour| {
             let (dash, gap) = (5.0 * s, 4.0 * s);
             let mut y = (base_y - plot_h) * s;
             let base_px = base_y * s;
@@ -2047,12 +2040,36 @@ fn draw_statistics(game: &GameData, assets: &Assets, m: &Mapper, list: &mut Draw
                     [mx, y + dash * 0.5],
                     [mx, y2 - dash * 0.5],
                     0.8 * s,
-                    Colour::from_hex(0x9E9E9E).opacity(0.75),
+                    line_col,
                     Blend::Alpha,
                 );
                 y += dash + gap;
             }
-            // The x below the axis.
+        };
+
+        let sb_colour = Colour::from_hex(0xFFAA33);
+        for &t in &game.slider_break_times {
+            if t < t0 || t > last_end {
+                continue;
+            }
+            let mx = (gx0 + x_at(t)) * s;
+            draw_marker_line(list, mx, sb_colour.opacity(0.45));
+            let my = base_y * s + 7.5 * s;
+            let r = 4.2 * s;
+            list.quad_gradient(
+                &[[mx, my - r], [mx + r, my], [mx, my + r], [mx - r, my]],
+                [sb_colour; 4],
+                Blend::Alpha,
+            );
+        }
+
+        let miss_colour = Colour::from_hex(0xED1121);
+        for &t in &game.full_miss_times {
+            if t < t0 || t > last_end {
+                continue;
+            }
+            let mx = (gx0 + x_at(t)) * s;
+            draw_marker_line(list, mx, Colour::from_hex(0x9E9E9E).opacity(0.75));
             let my = base_y * s + 7.5 * s;
             for rot in [45.0f32, -45.0] {
                 let (sn, cs) = rot.to_radians().sin_cos();
@@ -2365,9 +2382,9 @@ fn sprite_center(list: &mut DrawList, atlas: &Atlas, tex: SkinTexture, cx: f32, 
 
 /// Score-font run (`score-0`..`score-9`, skin `ScoreOverlap`). `None` when
 /// the skin has no score font — the caller draws TTF instead.
-/// Skin `score` digits. `glyph_scale` is 1 at the sprite's authored
-/// size. `x`/`y` is the centre of the run when `center` is set, otherwise
-/// the left edge and, if `y_is_top`, the top of the glyphs.
+/// `monospaced` aligns ASCII digits to `{prefix}-5`'s width (`danser-go`
+/// score font `monospaced=true` for score / `false` for combo/acc/hits).
+#[allow(clippy::too_many_arguments)]
 fn draw_score_font(
     list: &mut DrawList,
     assets: &Assets,
@@ -2379,12 +2396,13 @@ fn draw_score_font(
     overlap_override: Option<f32>,
     center: bool,
     y_is_top: bool,
+    monospaced: bool,
 ) -> Option<f32> {
     let skin = assets.skin;
     let prefix = crate::skin::get_font_prefix(skin, crate::skin::texture::LegacyFont::Score);
     let overlap = overlap_override
         .unwrap_or_else(|| crate::skin::get_font_overlap(skin, crate::skin::texture::LegacyFont::Score));
-    let mut glyphs = Vec::with_capacity(text.len());
+    let mut glyphs: Vec<(char, SkinTexture)> = Vec::with_capacity(text.len());
     for c in text.chars() {
         let name = match c {
             '0'..='9' => format!("{prefix}-{c}"),
@@ -2394,35 +2412,51 @@ fn draw_score_font(
             ',' => continue,
             _ => return None,
         };
-        glyphs.push(skin.legacy_texture(&name)?);
+        glyphs.push((c, skin.legacy_texture(&name)?));
     }
     if glyphs.is_empty() {
         return Some(0.0);
     }
     let scale = glyph_scale.max(0.01);
+    let mono_w = skin
+        .legacy_texture(&format!("{prefix}-5"))
+        .map(|t| t.display_width());
+    let slot_width = |(c, tex): (char, &SkinTexture)| -> f32 {
+        if monospaced && c.is_ascii_digit() {
+            mono_w.unwrap_or_else(|| tex.display_width()) * scale
+        } else {
+            tex.display_width() * scale
+        }
+    };
     let mut width = 0.0;
-    for (i, tex) in glyphs.iter().enumerate() {
-        width += tex.display_width() * scale;
+    for (i, &(c, ref tex)) in glyphs.iter().enumerate() {
+        width += slot_width((c, tex));
         if i + 1 != glyphs.len() {
             width -= overlap * scale;
         }
     }
     let mut pen = if center { x - width * 0.5 } else { x };
-    let h0 = glyphs[0].display_height() * scale;
-    let cy = if y_is_top { y + h0 * 0.5 } else { y };
-    for (i, tex) in glyphs.iter().enumerate() {
+    let h0 = glyphs[0].1.display_height() * scale;
+    for (i, &(c, ref tex)) in glyphs.iter().enumerate() {
         let w = tex.display_width() * scale;
         let h = tex.display_height() * scale;
+        let slot = slot_width((c, tex));
+        let draw_x = if monospaced && c.is_ascii_digit() {
+            pen + (slot - w) * 0.5
+        } else {
+            pen
+        };
+        let cy = if y_is_top { y + h * 0.5 } else { y - (h0 - h) * 0.5 };
         list.image(
             assets.atlas,
             tex.region,
-            [vx(pen + w * 0.5, s), vx(cy, s)],
+            [vx(draw_x + w * 0.5, s), vx(cy, s)],
             [w * s, h * s],
             0.0,
             Colour::WHITE,
             Blend::Alpha,
         );
-        pen += w;
+        pen += slot;
         if i + 1 != glyphs.len() {
             pen -= overlap * scale;
         }
@@ -2430,17 +2464,128 @@ fn draw_score_font(
     Some(width)
 }
 
+/// Computes osu!stable `CountGeki` and `CountKatu` from combo-grouped object
+/// judgements (`danser-go/app/rulesets/osu/ruleset.go:601-636`).
+pub fn compute_geki_katu(game: &GameData) -> (u32, u32) {
+    let n = game.objects.len();
+    let mut geki = 0u32;
+    let mut katu = 0u32;
+    let mut current_katu = 0u32;
+    let mut current_bad = 0u32;
+    let mut all_clicked = true;
+
+    for (i, obj) in game.objects.iter().enumerate() {
+        let res = obj.body_judged.map(|(_, r)| r);
+        match res {
+            Some(HitResult::Great | HitResult::Perfect) => {}
+            Some(HitResult::Ok | HitResult::Good) => current_katu += 1,
+            Some(HitResult::Meh) => current_bad += 1,
+            _ => {
+                all_clicked = false;
+                current_bad += 1;
+            }
+        }
+        let combo_ends = i + 1 == n || game.objects[i + 1].new_combo;
+        if combo_ends {
+            if all_clicked && matches!(res, Some(HitResult::Great | HitResult::Perfect | HitResult::Ok | HitResult::Good)) {
+                if current_katu == 0 && current_bad == 0 {
+                    geki += 1;
+                } else if current_bad == 0 {
+                    katu += 1;
+                }
+            }
+            current_katu = 0;
+            current_bad = 0;
+            all_clicked = true;
+        }
+    }
+    (geki, katu)
+}
+
+/// Renders danser-go's translucent stats box next to `ranking-graph` when
+/// there is horizontal clearance before the bottom-right PP display.
+fn draw_stable_stats_box(
+    list: &mut DrawList,
+    assets: &Assets,
+    game: &GameData,
+    gx: f32,
+    gy: f32,
+    cw: f32,
+    s: f32,
+) {
+    let ticks_hit = stat_count(&game.final_statistics, HitResult::LargeTickHit);
+    let ticks_max = stat_count(&game.final_maximum_statistics, HitResult::LargeTickHit);
+    let ends_hit = stat_count(&game.final_statistics, HitResult::SliderTailHit);
+    let ends_max = stat_count(&game.final_maximum_statistics, HitResult::SliderTailHit);
+
+    let rate = if game.rate.is_finite() && game.rate > 0.0 { game.rate } else { 1.0 };
+    let (mut neg_sum, mut neg_n, mut pos_sum, mut pos_n) = (0.0f64, 0u64, 0.0f64, 0u64);
+    for ev in &game.ur_events {
+        let raw_off = ev.offset * rate;
+        if raw_off < 0.0 {
+            neg_sum += raw_off;
+            neg_n += 1;
+        } else if raw_off > 0.0 {
+            pos_sum += raw_off;
+            pos_n += 1;
+        }
+    }
+    let avg_neg = if neg_n > 0 { neg_sum / neg_n as f64 } else { 0.0 };
+    let avg_pos = if pos_n > 0 { pos_sum / pos_n as f64 } else { 0.0 };
+    let (_, ur_opt) = hit_error_stats_from_ur(&game.ur_events, rate);
+
+    let mut lines: Vec<String> = Vec::with_capacity(6);
+    if ticks_max > 0 {
+        lines.push(format!("Slider ticks: {ticks_hit}/{ticks_max}"));
+    }
+    if ends_max > 0 {
+        lines.push(format!("Slider ends: {ends_hit}/{ends_max}"));
+    }
+    lines.push("Accuracy:".to_string());
+    lines.push(format!("Error: {avg_neg:.2}ms - +{avg_pos:.2}ms avg"));
+    if (rate - 1.0).abs() > 1e-4 {
+        lines.push(format!(
+            "           ({:.2}ms - +{:.2}ms)",
+            avg_neg / rate,
+            avg_pos / rate
+        ));
+    }
+    if let Some(ur) = ur_opt {
+        lines.push(format!("Unstable Rate: {ur:.2}"));
+    }
+
+    let font_sz = 12.0;
+    let mut box_w = 0.0f32;
+    for line in &lines {
+        box_w = box_w.max(ttf_measure(assets.regular, line, font_sz, 0.0).0 + 14.0);
+    }
+    let sx = gx + 28.0 + 298.0;
+    if sx + box_w >= cw - 295.0 || lines.is_empty() {
+        return;
+    }
+    let box_h = lines.len() as f32 * 14.0 + 10.0;
+    let sy = (gy + 8.0 + 137.6 * 0.5) - box_h * 0.5;
+
+    solid(list, s, sx, sy, box_w, box_h, Colour::from_hex(0x000000).opacity(0.8));
+    let bw = 1.5;
+    solid(list, s, sx, sy, box_w, bw, Colour::WHITE);
+    solid(list, s, sx, sy + box_h - bw, box_w, bw, Colour::WHITE);
+    solid(list, s, sx, sy, bw, box_h, Colour::WHITE);
+    solid(list, s, sx + box_w - bw, sy, bw, box_h, Colour::WHITE);
+
+    for (i, line) in lines.iter().enumerate() {
+        text_left(list, assets, assets.regular, line, sx + 6.0, sy + 5.0 + i as f32 * 14.0, font_sz, Colour::WHITE, s);
+    }
+}
+
 
 /// osu!stable ranking screen.
 ///
 /// Positions follow stable's 640×480 osu!pixels scaled by g0v0
 /// `LegacySkin.STABLE_MAGIC_SCALE_FACTOR` (1.6) into this renderer's
-/// 768-tall virtual space, matching the skinning-wiki anchors
-/// (panel at y=102, grade 192px from the right edge, graph at
-/// (256, 608)). Sprites are the user skin's `ranking-*` / `hit*` /
-/// `score-*` / `selection-mod-*` elements; a missing sprite is drawn
-/// in place. Mod badges use the user skin's `selection-mod-*` when that
-/// file exists, and the osu-resources hex glyph otherwise.
+/// 768-tall virtual space, matching danser-go `RankingPanel` & wiki anchors
+/// (`ranking-panel` at y=102 v2 / 74 v1, `ranking-grade` 192px from right edge,
+/// `ranking-graph` at (256, 608 v2 / 576 v1)). Top header bar draws last on top.
 pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList) {
     /// stable osu!pixel → virtual unit (`STABLE_MAGIC_SCALE_FACTOR`).
     const K: f32 = 1.6;
@@ -2448,7 +2593,7 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
     let s = m.virt;
     let cw = m.screen_w / s;
     let skin = assets.skin;
-    let v2 = crate::skin::Skin::configuration(skin).effective_legacy_version() > 1.0;
+    let v2 = crate::skin::Skin::configuration(skin).effective_legacy_version() >= 2.0;
     let score_scale = if v2 { 1.3 } else { 1.05 };
     let big_h = 20.0 * score_scale * K;
     let small_h = 17.0 * score_scale * K;
@@ -2460,6 +2605,7 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
     let ok = stat_count(&game.final_statistics, HitResult::Ok);
     let meh = stat_count(&game.final_statistics, HitResult::Meh);
     let miss = stat_count(&game.final_statistics, HitResult::Miss);
+    let (geki, katu) = compute_geki_katu(game);
 
     draw_backdrop(ResultsStyle::Stable, view, assets, m, list);
 
@@ -2484,25 +2630,226 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
         [w, h]
     };
 
-    // Top black bar, then the "ranking" wordmark at its authored size
-    // (SD pixels = virtual pixels; @2x is already halved). 20 osu!px
-    // in from the right.
-    let title_h = skin
-        .legacy_texture("ranking-title")
-        .map(|t| t.display_height())
-        .unwrap_or(75.0 * K);
-    let bar_h = title_h * 0.785;
-    solid(list, s, 0.0, 0.0, cw, bar_h, Colour::from_hex(0x000000));
+    // Panel at authored display size (`v2`: (0, 102), `v1`: (0, 74)).
+    let panel = [0.0_f32, if v2 { 102.0 } else { 74.0 }];
+    if let Some(tex) = skin.legacy_texture("ranking-panel") {
+        fit(list, tex, panel[0], panel[1], 0.0, false);
+    } else {
+        solid(list, s, panel[0], panel[1], 622.0, 505.0, Colour::from_hex(0x1C2430).opacity(0.9));
+    }
+
+    // danser ranking.go: score is centred, skin digits at 1.3×, monospaced, overlap -2.
+    let pad = if view.classic_score { 8 } else { 6 };
+    let score_text = format!("{:0width$}", score.abs(), width = pad);
+    if draw_score_font(list, assets, &score_text, 220.0 / 0.625, 94.0 / 0.625, s, 1.3, Some(-2.0), true, false, true).is_none() {
+        text_center(list, assets, assets.light, &score_text, 220.0 / 0.625, 94.0 / 0.625, big_h, Colour::WHITE, s);
+    }
+
+    let score_prefix = crate::skin::get_font_prefix(skin, crate::skin::texture::LegacyFont::Score);
+    let use_x_suffix = skin
+        .legacy_texture(&format!("{score_prefix}-x"))
+        .is_some_and(|t| t.display_width() > 2.0 && t.display_width() <= t.display_height() * 1.35);
+
+    // Hit icons at half authored size, centred. Counts use the skin score
+    // font at 1.12×, top-left, 64px to the right of the icon.
+    let img1 = 40.0 / 0.625;
+    let img2 = 240.0 / 0.625;
+    let row_y = [160.0 / 0.625, 220.0 / 0.625, 280.0 / 0.625];
+    let num_dx = 40.0 / 0.625;
+    let num_dy = if v2 { -16.0 / 0.625 } else { -25.0 / 0.625 };
+    let rows = [
+        ("hit300", great, img1, row_y[0]),
+        ("hit100", ok, img1, row_y[1]),
+        ("hit50", meh, img1, row_y[2]),
+        ("hit300g", geki as i32, img2, row_y[0]),
+        ("hit100k", katu as i32, img2, row_y[1]),
+        ("hit0", miss, img2, row_y[2]),
+    ];
+    for (name, count, x, y) in rows {
+        if let Some(tex) = skin
+            .legacy_texture(name)
+            .or_else(|| skin.legacy_texture(&format!("{name}-0")))
+        {
+            let h = tex.display_height() * 0.5;
+            fit(list, tex, x, y, h, true);
+        } else {
+            solid(list, s, x - 16.0, y - 12.0, 32.0, 24.0, Colour::from_hex(0xFFFFFF).opacity(0.15));
+        }
+        let digits = if use_x_suffix { format!("{count}x") } else { count.to_string() };
+        let nx = x + num_dx;
+        let ny = y + num_dy;
+        if draw_score_font(list, assets, &digits, nx, ny, s, 1.12, None, false, true, false).is_none()
+            && (!use_x_suffix
+                || draw_score_font(list, assets, &count.to_string(), nx, ny, s, 1.12, None, false, true, false).is_none())
+        {
+            text_left(list, assets, assets.semibold, &digits, nx, ny, small_h, Colour::WHITE, s);
+        }
+    }
+
+    let row4 = 320.0 / 0.625;
+    let combo_x = 80.0 / 0.625 - 65.0 / 0.625;
+    let combo_y = row4 + 10.0 / 0.625;
+    let combo_num = format!("{}x", game.final_max_combo);
+    if draw_score_font(list, assets, &combo_num, combo_x, combo_y, s, 1.12, None, false, true, false).is_none()
+        && draw_score_font(list, assets, &game.final_max_combo.to_string(), combo_x, combo_y, s, 1.12, None, false, true, false).is_none()
+    {
+        text_left(list, assets, assets.semibold, &combo_num, combo_x, combo_y, small_h, Colour::WHITE, s);
+    }
+    let (combo_label, acc_label) = if v2 { ((8.0, 480.0), (291.0, 480.0)) } else { ((8.0, 500.0), (291.0, 500.0)) };
+    if let Some(tex) = skin.legacy_texture("ranking-maxcombo") {
+        if tex.display_width() > 2.0 && tex.display_height() > 2.0 {
+            fit(list, tex, combo_label.0, combo_label.1, 0.0, false);
+        }
+    } else {
+        text_left(list, assets, assets.regular, "max combo", combo_label.0, combo_label.1, 14.0, Colour::WHITE, s);
+    }
+
+    let acc = fmt_accuracy(game.final_accuracy);
+    let acc_x = 280.0 / 0.625 - 86.0 / 0.625;
+    if draw_score_font(list, assets, &acc, acc_x, combo_y, s, 1.12, None, false, true, false).is_none()
+        && draw_score_font(list, assets, acc.trim_end_matches('%'), acc_x, combo_y, s, 1.12, None, false, true, false).is_none()
+    {
+        text_left(list, assets, assets.semibold, &acc, acc_x, combo_y, small_h, Colour::WHITE, s);
+    }
+    if let Some(tex) = skin.legacy_texture("ranking-accuracy") {
+        if tex.display_width() > 2.0 && tex.display_height() > 2.0 {
+            fit(list, tex, acc_label.0, acc_label.1, 0.0, false);
+        }
+    } else {
+        text_left(list, assets, assets.regular, "accuracy", acc_label.0, acc_label.1, 14.0, Colour::WHITE, s);
+    }
+
+    let (gx, gy) = (256.0, if v2 { 608.0 } else { 576.0 });
+    let (gw, gh) = if let Some(tex) = skin.legacy_texture("ranking-graph") {
+        let size = fit(list, tex, gx, gy, 0.0, false);
+        (size[0], size[1])
+    } else {
+        solid(list, s, gx, gy, 308.0, 148.0, Colour::from_hex(0x101418).opacity(0.85));
+        (308.0, 148.0)
+    };
+    let _ = (gw, gh);
+    let info = &game.health;
+    let t0 = info.drain_start;
+    let t1 = info.drain_end.max(info.events.last().map(|e| e.0).unwrap_or(t0));
+    if t1 > t0 {
+        let buckets = 48;
+        let mut samples: Vec<(f64, f64)> = Vec::with_capacity(buckets + 1);
+        for i in 0..=buckets {
+            let t = t0 + (t1 - t0) * (i as f64) / buckets as f64;
+            samples.push((t, crate::game::health_at(game, t).clamp(0.0, 1.0)));
+        }
+
+        let danger = 0.5;
+        let mut draw_seg = |ax: f32, ay: f32, bx: f32, by: f32, col: Colour| {
+            let (dx, dy) = (bx - ax, by - ay);
+            let len = (dx * dx + dy * dy).sqrt().max(0.001);
+            let (nx, ny) = (-dy / len * 1.4, dx / len * 1.4);
+            let p = |x: f32, y: f32| [vx(x, s), vx(y, s)];
+            list.quad_gradient(
+                &[
+                    p(ax + nx, ay + ny),
+                    p(bx + nx, by + ny),
+                    p(bx - nx, by - ny),
+                    p(ax - nx, ay - ny),
+                ],
+                [col, col, col, col],
+                Blend::Alpha,
+            );
+        };
+        let xy = |t: f64, hp: f64| -> (f32, f32) {
+            let u = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32;
+            let x = gx + 8.0 + 298.0 * u;
+            let y = gy + 8.0 + 137.6 * (1.0 - hp.clamp(0.0, 1.0) as f32);
+            (x, y)
+        };
+        let green = Colour::from_hex(0x33FF33);
+        let red = Colour::from_hex(0xFF3333);
+        for w in samples.windows(2) {
+            let (t_a, hp_a) = w[0];
+            let (t_b, hp_b) = w[1];
+            let (ax, ay) = xy(t_a, hp_a);
+            let (bx, by) = xy(t_b, hp_b);
+            let low_a = hp_a <= danger;
+            let low_b = hp_b <= danger;
+            if low_a == low_b {
+                draw_seg(ax, ay, bx, by, if low_a { red } else { green });
+            } else {
+                let denom = hp_b - hp_a;
+                let f = if denom.abs() < 1e-6 { 0.5 } else { (danger - hp_a) / denom };
+                let f = f.clamp(0.0, 1.0) as f32;
+                let mx = ax + (bx - ax) * f;
+                let my = ay + (by - ay) * f;
+                if low_a {
+                    draw_seg(ax, ay, mx, my, red);
+                    draw_seg(mx, my, bx, by, green);
+                } else {
+                    draw_seg(ax, ay, mx, my, green);
+                    draw_seg(mx, my, bx, by, red);
+                }
+            }
+        }
+    }
+
+    draw_stable_stats_box(list, assets, game, gx, gy, cw, s);
+
+    // danser PP: centred at (screenWidth - 204, 638), size 61, with a 1px shadow.
+    if game.pp.is_finite() {
+        let pp = format!("{}pp", game.pp.round() as i64);
+        text_center(list, assets, assets.semibold, &pp, cw - 203.0, 639.0, 61.0, Colour::from_hex(0x000000).opacity(0.5), s);
+        text_center(list, assets, assets.semibold, &pp, cw - 204.0, 638.0, 61.0, Colour::WHITE, s);
+    }
+
+    let is_perfect = misses == 0
+        && game.max_combo_achievable > 0
+        && game.final_max_combo >= game.max_combo_achievable;
+    if is_perfect {
+        if let Some(tex) = skin.legacy_texture("ranking-perfect") {
+            if tex.display_width() > 2.0 && tex.display_height() > 2.0 {
+                let (px_perf, py_perf) = if v2 { (416.0, 688.0) } else { (320.0, 688.0) };
+                fit(list, tex, px_perf, py_perf, 0.0, true);
+            }
+        }
+    }
+
+    let rank_name = match rank {
+        Rank::XH => "ranking-XH",
+        Rank::SH => "ranking-SH",
+        Rank::X => "ranking-X",
+        Rank::S => "ranking-S",
+        Rank::A => "ranking-A",
+        Rank::B => "ranking-B",
+        Rank::C => "ranking-C",
+        Rank::D => "ranking-D",
+    };
+    let (rcx, rcy) = (cw - 120.0 * K, if v2 { 320.0 } else { 272.0 });
+    let rank_h = if let Some(tex) = skin.legacy_texture(rank_name) {
+        fit(list, tex, rcx, rcy, 0.0, true)[1]
+    } else {
+        text_center(list, assets, assets.venera, rank.letter(), rcx, rcy, 140.0, rank.colour(), s);
+        140.0
+    };
+
+    let mut mx = cw - 64.0;
+    let my = 416.0;
+    for chip in active_mods(&game.mods) {
+        draw_mod_icon(list, assets, [mx, my], ModIconFit::Native { scale: s, fallback: 80.0 }, &chip);
+        mx -= 32.0;
+    }
+    let _ = rank_h;
+
+    // Top black header bar + "ranking-title" + 3 beatmap/player lines drawn ON TOP
+    // (`danser-go/ranking.go:142-158`: depth 999/1000 above panel/grade).
+    solid(list, s, 0.0, 0.0, cw, 96.0, Colour::from_hex(0x000000).opacity(0.8));
     if let Some(tex) = skin.legacy_texture("ranking-title") {
-        let w = tex.display_width();
-        fit(list, tex, cw - 20.0 * K - w, 0.0, 0.0, false);
+        if tex.display_width() > 2.0 && tex.display_height() > 2.0 {
+            let w = tex.display_width();
+            fit(list, tex, cw - 32.0 - w, 0.0, 0.0, false);
+        }
     } else {
         let (w, _, _) = ttf_measure(assets.semibold, "ranking", 32.0, 0.0);
         text_left(list, assets, assets.semibold, "ranking", cw - 32.0 - w, 16.0, 32.0, Colour::WHITE, s);
     }
 
-    // danser `ranking.go`: Ubuntu/SBFont sizes 30 / 22 / 22 at y = 27, 52, 74.
-    // Font family stays the renderer's Exo 2.
     let header_w = (cw - 420.0).max(200.0);
     let beatmap_name = {
         let diff = if game.map_meta.version.is_empty() {
@@ -2537,217 +2884,6 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
         let played = trunc(assets.regular, &played, 22.0, 0.0, header_w);
         text_left(list, assets, assets.regular, &played, 5.0, 60.0, 22.0, Colour::WHITE, s);
     }
-
-    // Panel at authored display size. Wiki anchor (0, 102); a 667px-tall
-    // panel then ends on the 768 line. Forcing it to 317 osu!px shrinks
-    // custom panels and slides every number out of its box.
-    let panel = [0.0_f32, 102.0];
-    if let Some(tex) = skin.legacy_texture("ranking-panel") {
-        fit(list, tex, panel[0], panel[1], 0.0, false);
-    } else {
-        solid(list, s, panel[0], panel[1], 622.0, 505.0, Colour::from_hex(0x1C2430).opacity(0.9));
-    }
-
-    // danser ranking.go: score is centred, skin digits at 1.3×, overlap forced to -2.
-    let pad = if view.classic_score { 8 } else { 6 };
-    let score_text = format!("{:0width$}", score.abs(), width = pad);
-    if draw_score_font(list, assets, &score_text, 220.0 / 0.625, 94.0 / 0.625, s, 1.3, Some(-2.0), true, false).is_none() {
-        text_center(list, assets, assets.light, &score_text, 220.0 / 0.625, 94.0 / 0.625, big_h, Colour::WHITE, s);
-    }
-
-    // Hit icons at half authored size, centred. Counts use the skin score
-    // font at 1.12×, top-left, 64px to the right of the icon.
-    let img1 = 40.0 / 0.625;
-    let img2 = 240.0 / 0.625;
-    let row_y = [160.0 / 0.625, 220.0 / 0.625, 280.0 / 0.625];
-    let num_dx = 40.0 / 0.625;
-    let num_dy = if v2 { -16.0 / 0.625 } else { -25.0 / 0.625 };
-    let rows = [
-        ("hit300", great, img1, row_y[0]),
-        ("hit100", ok, img1, row_y[1]),
-        ("hit50", meh, img1, row_y[2]),
-        ("hit300g", 0, img2, row_y[0]),
-        ("hit100k", 0, img2, row_y[1]),
-        ("hit0", miss, img2, row_y[2]),
-    ];
-    for (name, count, x, y) in rows {
-        if let Some(tex) = skin
-            .legacy_texture(name)
-            .or_else(|| skin.legacy_texture(&format!("{name}-0")))
-        {
-            let h = tex.display_height() * 0.5;
-            fit(list, tex, x, y, h, true);
-        } else {
-            solid(list, s, x - 16.0, y - 12.0, 32.0, 24.0, Colour::from_hex(0xFFFFFF).opacity(0.15));
-        }
-        // Hit counts are bare skin digits. `score-x` is the combo mark
-        // (this skin draws it as コンボ) and belongs on the combo line only.
-        let digits = count.to_string();
-        let nx = x + num_dx;
-        let ny = y + num_dy;
-        if draw_score_font(list, assets, &digits, nx, ny, s, 1.12, None, false, true).is_none() {
-            text_left(list, assets, assets.semibold, &digits, nx, ny, small_h, Colour::WHITE, s);
-        }
-    }
-
-    let row4 = 320.0 / 0.625;
-    let combo_x = 80.0 / 0.625 - 65.0 / 0.625;
-    let combo_y = row4 + 10.0 / 0.625;
-    let combo_num = format!("{}x", game.final_max_combo);
-    if draw_score_font(list, assets, &combo_num, combo_x, combo_y, s, 1.12, None, false, true).is_none() {
-        text_left(list, assets, assets.semibold, &combo_num, combo_x, combo_y, small_h, Colour::WHITE, s);
-    }
-    let (combo_label, acc_label) = if v2 { ((8.0, 480.0), (291.0, 480.0)) } else { ((8.0, 500.0), (291.0, 500.0)) };
-    if let Some(tex) = skin.legacy_texture("ranking-maxcombo") {
-        if tex.display_width() > 2.0 && tex.display_height() > 2.0 {
-            fit(list, tex, combo_label.0, combo_label.1, 0.0, false);
-        }
-    } else {
-        text_left(list, assets, assets.regular, "max combo", combo_label.0, combo_label.1, 14.0, Colour::WHITE, s);
-    }
-
-    let acc = fmt_accuracy(game.final_accuracy);
-    let acc_x = 280.0 / 0.625 - 86.0 / 0.625;
-    if draw_score_font(list, assets, &acc, acc_x, combo_y, s, 1.12, None, false, true).is_none()
-        && draw_score_font(list, assets, acc.trim_end_matches('%'), acc_x, combo_y, s, 1.12, None, false, true).is_none()
-    {
-        text_left(list, assets, assets.semibold, &acc, acc_x, combo_y, small_h, Colour::WHITE, s);
-    }
-    if let Some(tex) = skin.legacy_texture("ranking-accuracy") {
-        if tex.display_width() > 2.0 && tex.display_height() > 2.0 {
-            fit(list, tex, acc_label.0, acc_label.1, 0.0, false);
-        }
-    } else {
-        text_left(list, assets, assets.regular, "accuracy", acc_label.0, acc_label.1, 14.0, Colour::WHITE, s);
-    }
-
-    let (gx, gy) = (256.0, 608.0);
-    let (gw, gh) = if let Some(tex) = skin.legacy_texture("ranking-graph") {
-        let size = fit(list, tex, gx, gy, 0.0, false); // authored size
-        (size[0], size[1])
-    } else {
-        solid(list, s, gx, gy, 308.0, 148.0, Colour::from_hex(0x101418).opacity(0.85));
-        (308.0, 148.0)
-    };
-    // HP over the map, inside ranking-graph. danser thins the curve to
-    // about 100 points so it reads as a wave, not a spike per hit.
-    // A bucket whose lowest point is at or below half health keeps that
-    // dip, and the stretch through it is drawn red.
-    let _ = (gw, gh);
-    let info = &game.health;
-    let t0 = info.drain_start;
-    let t1 = info.drain_end.max(info.events.last().map(|e| e.0).unwrap_or(t0));
-    if t1 > t0 {
-        // Evenly spaced, same order of magnitude as danser's 100-point cap.
-        // One sample per slice: no per-hit spike.
-        let buckets = 48;
-        let mut samples: Vec<(f64, f64)> = Vec::with_capacity(buckets + 1);
-        for i in 0..=buckets {
-            let t = t0 + (t1 - t0) * (i as f64) / buckets as f64;
-            samples.push((t, crate::game::health_at(game, t).clamp(0.0, 1.0)));
-        }
-
-        let danger = 0.5;
-        let mut draw_seg = |ax: f32, ay: f32, bx: f32, by: f32, col: Colour| {
-            let (dx, dy) = (bx - ax, by - ay);
-            let len = (dx * dx + dy * dy).sqrt().max(0.001);
-            let (nx, ny) = (-dy / len * 1.4, dx / len * 1.4);
-            let p = |x: f32, y: f32| [vx(x, s), vx(y, s)];
-            list.quad_gradient(
-                &[
-                    p(ax + nx, ay + ny),
-                    p(bx + nx, by + ny),
-                    p(bx - nx, by - ny),
-                    p(ax - nx, ay - ny),
-                ],
-                [col, col, col, col],
-                Blend::Alpha,
-            );
-        };
-        let xy = |t: f64, hp: f64| -> (f32, f32) {
-            let u = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32;
-            let x = 256.0 + 8.0 + 298.0 * u;
-            let y = 608.0 + 8.0 + 137.6 * (1.0 - hp.clamp(0.0, 1.0) as f32);
-            (x, y)
-        };
-        let green = Colour::from_hex(0x33FF33);
-        let red = Colour::from_hex(0xFF3333);
-        for w in samples.windows(2) {
-            let (t_a, hp_a) = w[0];
-            let (t_b, hp_b) = w[1];
-            let (ax, ay) = xy(t_a, hp_a);
-            let (bx, by) = xy(t_b, hp_b);
-            let low_a = hp_a <= danger;
-            let low_b = hp_b <= danger;
-            if low_a == low_b {
-                draw_seg(ax, ay, bx, by, if low_a { red } else { green });
-            } else {
-                // Crosses the danger line: split so the low side stays one red segment.
-                let denom = hp_b - hp_a;
-                let f = if denom.abs() < 1e-6 { 0.5 } else { (danger - hp_a) / denom };
-                let f = f.clamp(0.0, 1.0) as f32;
-                let mx = ax + (bx - ax) * f;
-                let my = ay + (by - ay) * f;
-                if low_a {
-                    draw_seg(ax, ay, mx, my, red);
-                    draw_seg(mx, my, bx, by, green);
-                } else {
-                    draw_seg(ax, ay, mx, my, green);
-                    draw_seg(mx, my, bx, by, red);
-                }
-            }
-        }
-    }
-
-    // danser PP: centred at (screenWidth - 204, 638), size 61, with a
-    // 1px shadow. Bottom-right of the results screen.
-    if game.pp.is_finite() {
-        let pp = format!("{}pp", game.pp.round() as i64);
-        text_center(list, assets, assets.semibold, &pp, cw - 203.0, 639.0, 61.0, Colour::from_hex(0x000000).opacity(0.5), s);
-        text_center(list, assets, assets.semibold, &pp, cw - 204.0, 638.0, 61.0, Colour::WHITE, s);
-    }
-
-    let is_perfect = misses == 0
-        && game.max_combo_achievable > 0
-        && game.final_max_combo >= game.max_combo_achievable;
-    if is_perfect {
-        if let Some(tex) = skin.legacy_texture("ranking-perfect") {
-            fit(list, tex, 416.0, 688.0, 0.0, true);
-        }
-    }
-
-    let rank_name = match rank {
-        Rank::XH => "ranking-XH",
-        Rank::SH => "ranking-SH",
-        Rank::X => "ranking-X",
-        Rank::S => "ranking-S",
-        Rank::A => "ranking-A",
-        Rank::B => "ranking-B",
-        Rank::C => "ranking-C",
-        Rank::D => "ranking-D",
-    };
-    let (rcx, rcy) = (cw - 120.0 * K, 320.0);
-    let rank_h = if let Some(tex) = skin.legacy_texture(rank_name) {
-        fit(list, tex, rcx, rcy, 0.0, true)[1]
-    } else {
-        text_center(list, assets, assets.venera, rank.letter(), rcx, rcy, 140.0, rank.colour(), s);
-        140.0
-    };
-
-    // Mods overlap in a row grown leftward from the right edge.
-    // danser `RankingPanel.loadMods`: centre of the first icon at
-    // (screenWidth - 64, 416), then 32 virtual units (20 osu!px) left.
-    // The first mod in lazer order sits on the right, same as danser's
-    // first `StringFull` entry. A skin sprite draws at its authored
-    // size; anything the skin omits (including Classic) uses the
-    // osu-resources hex at a similar 80-unit box.
-    let mut mx = cw - 64.0;
-    let my = 416.0;
-    for chip in active_mods(&game.mods) {
-        draw_mod_icon(list, assets, [mx, my], ModIconFit::Native { scale: s, fallback: 80.0 }, &chip);
-        mx -= 32.0;
-    }
-    let _ = rank_h;
 }
 
 #[cfg(test)]
@@ -2822,6 +2958,46 @@ mod tests {
         let (avg, ur) = super::hit_error_stats_from_ur(&ur_events, rate);
         assert!((avg.unwrap() - 7.5).abs() < 1e-9, "avg hit error should be raw 7.5ms, got {:?}", avg);
         assert!((ur.unwrap() - 150.0).abs() < 1e-9, "DT UR should be converted 150, got {:?}", ur);
+    }
+
+    #[test]
+    fn compute_geki_katu_follows_combo_end_rules() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,100,1000,5,0,0:0:0:0:
+150,100,1500,1,0,0:0:0:0:
+200,100,2000,5,0,0:0:0:0:
+250,100,2500,1,0,0:0:0:0:
+300,100,3000,5,0,0:0:0:0:
+350,100,3500,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).expect("load");
+        // Group 1 (0..=1): all Great -> Geki
+        game.objects[0].body_judged = Some((1000.0, osu_replay_judge::score::HitResult::Great));
+        game.objects[1].body_judged = Some((1500.0, osu_replay_judge::score::HitResult::Great));
+        // Group 2 (2..=3): Ok + Great -> Katu
+        game.objects[2].body_judged = Some((2000.0, osu_replay_judge::score::HitResult::Ok));
+        game.objects[3].body_judged = Some((2500.0, osu_replay_judge::score::HitResult::Great));
+        // Group 3 (4..=5): Meh + Great -> neither
+        game.objects[4].body_judged = Some((3000.0, osu_replay_judge::score::HitResult::Meh));
+        game.objects[5].body_judged = Some((3500.0, osu_replay_judge::score::HitResult::Great));
+        assert_eq!(super::compute_geki_katu(&game), (1, 1));
     }
 
     #[test]
