@@ -24,7 +24,7 @@
 //! Rank math: `ScoreProcessor.RankFromScore` cutoffs, osu!'s S/X miss
 //! downgrade and `ModHidden.AdjustRank` (silver SH/XH).
 
-use crate::draw::{ttf_measure, draw_ttf_text, Atlas, Blend, Colour, DrawList, TtfFont};
+use crate::draw::{draw_ttf_text, draw_ttf_text_alt, ttf_measure, ttf_measure_alt, Atlas, Blend, Colour, DrawList, TtfFont};
 use crate::game::GameData;
 use crate::scene::{Assets, Mapper};
 use crate::skin::SkinTexture;
@@ -444,32 +444,49 @@ fn fmt_stars(s: f64) -> String {
 // -- Text helpers ----------------------------------------------------------------
 
 /// Ink height of a string (px at the given size).
-fn text_h(font: &TtfFont, text: &str, size: f32, spacing: f32) -> f32 {
-    let (_, top, bottom) = ttf_measure(font, text, size, spacing);
+fn text_h_with(font: &TtfFont, alt: bool, text: &str, size: f32, spacing: f32) -> f32 {
+    let (_, top, bottom) = if alt {
+        ttf_measure_alt(font, text, size, spacing)
+    } else {
+        ttf_measure(font, text, size, spacing)
+    };
     (bottom - top).max(0.0)
 }
 
 /// Sprite line-box height: ink plus a little leading (framework SpriteText
 /// reserves the full glyph line box).
 fn line_h(font: &TtfFont, text: &str, size: f32) -> f32 {
-    text_h(font, text, size, 0.0) + size * 0.2
+    text_h_with(font, false, text, size, 0.0) + size * 0.2
+}
+
+fn line_h_alt(font: &TtfFont, text: &str, size: f32) -> f32 {
+    text_h_with(font, true, text, size, 0.0) + size * 0.2
 }
 
 /// Hard-truncates to `max_w` px (TruncatingSpriteText; no ellipsis).
-fn trunc(font: &TtfFont, text: &str, size: f32, spacing: f32, max_w: f32) -> String {
-    let (w, _, _) = ttf_measure(font, text, size, spacing);
-    if w <= max_w {
+fn trunc_with(font: &TtfFont, alt: bool, text: &str, size: f32, spacing: f32, max_w: f32) -> String {
+    let measure = |s: &str| {
+        if alt {
+            ttf_measure_alt(font, s, size, spacing).0
+        } else {
+            ttf_measure(font, s, size, spacing).0
+        }
+    };
+    if measure(text) <= max_w {
         return text.to_string();
     }
     let mut s = text.to_string();
     while !s.is_empty() {
         s.pop();
-        let (w, _, _) = ttf_measure(font, &s, size, spacing);
-        if w <= max_w {
+        if measure(&s) <= max_w {
             break;
         }
     }
     s
+}
+
+fn trunc(font: &TtfFont, text: &str, size: f32, spacing: f32, max_w: f32) -> String {
+    trunc_with(font, false, text, size, spacing, max_w)
 }
 
 /// Draws a string whose ink colour blends vertically from `top` to
@@ -995,9 +1012,9 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
     let mut y = body_c[1] - EXPANDED_HEIGHT * 0.5 + MIDDLE_PADDING;
 
     // Measure the fixed-height blocks for the fit pass.
-    let title = trunc(assets.semibold, &game.map_meta.title, 20.0, 0.0, inner_w);
+    let title = trunc_with(assets.semibold, true, &game.map_meta.title, 20.0, 0.0, inner_w);
     let artist = trunc(assets.semibold, &game.map_meta.artist, 14.0, 0.0, inner_w);
-    let title_h = line_h(assets.semibold, &title, 20.0);
+    let title_h = line_h_alt(assets.semibold, &title, 20.0);
     let artist_h = line_h(assets.semibold, &artist, 14.0);
     let score_text = fmt_thousands(score);
     let score_h = line_h(assets.semibold, &score_text, 60.0) + 5.0;
@@ -1037,8 +1054,8 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
     let circle_margin = slack.min(40.0).max(6.0);
     let flow_gap = (slack - circle_margin).min(20.0).max(4.0);
 
-    // Metadata.
-    draw_ttf_text(
+    // Metadata (`title` uses `OsuFont.TorusAlternate`).
+    draw_ttf_text_alt(
         list,
         assets.atlas,
         assets.semibold,
@@ -1191,9 +1208,9 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
 
     y += CIRCLE_SIZE;
 
-    // Total score (lazer `TotalScoreCounter`: Exo 2 60 LIGHT fixedWidth).
+    // Total score (lazer `TotalScoreCounter`: TorusAlternate 60 LIGHT fixedWidth).
     let score_font = assets.light;
-    draw_ttf_text(
+    draw_ttf_text_alt(
         list,
         assets.atlas,
         score_font,

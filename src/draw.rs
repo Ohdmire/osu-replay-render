@@ -1436,95 +1436,295 @@ pub struct TtfGlyph {
 pub struct TtfFont {
     /// (char, em) -> glyph.
     pub glyphs: HashMap<(char, u32), TtfGlyph>,
+    /// Optional OpenType `ss01` / `TorusAlternate` overrides for (char, em).
+    pub alt_glyphs: HashMap<(char, u32), TtfGlyph>,
     /// (ascent, descent) at em 100.
     pub metrics: (f32, f32),
 }
 
+fn read_be_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    let b: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_be_bytes(b))
+}
+
+fn read_be_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let b: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(b))
+}
+
+fn parse_gsub_coverage(bytes: &[u8], cov_off: usize) -> Vec<u16> {
+    let mut out = Vec::new();
+    match read_be_u16(bytes, cov_off) {
+        Some(1) => {
+            let count = read_be_u16(bytes, cov_off + 2).unwrap_or(0) as usize;
+            for i in 0..count {
+                if let Some(gid) = read_be_u16(bytes, cov_off + 4 + i * 2) {
+                    out.push(gid);
+                }
+            }
+        }
+        Some(2) => {
+            let count = read_be_u16(bytes, cov_off + 2).unwrap_or(0) as usize;
+            for i in 0..count {
+                let rec = cov_off + 4 + i * 6;
+                let (Some(start), Some(end)) = (read_be_u16(bytes, rec), read_be_u16(bytes, rec + 2)) else {
+                    break;
+                };
+                if end >= start {
+                    for gid in start..=end {
+                        out.push(gid);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Parses OpenType `GSUB` `ss01` (falling back to `salt`) single-glyph
+/// substitutions from an OTF/TTF binary (`base_gid -> alt_gid`).
+pub fn parse_gsub_ss01(bytes: &[u8]) -> HashMap<u16, u16> {
+    let mut map = HashMap::new();
+    let Some(sfnt) = read_be_u32(bytes, 0) else { return map };
+    if sfnt != 0x0001_0000 && sfnt != u32::from_be_bytes(*b"OTTO") && sfnt != u32::from_be_bytes(*b"true") {
+        return map;
+    }
+    let Some(num_tables) = read_be_u16(bytes, 4) else { return map };
+    let mut gsub_off = None;
+    for i in 0..num_tables as usize {
+        let rec = 12 + i * 16;
+        if bytes.get(rec..rec + 4) == Some(b"GSUB") {
+            gsub_off = read_be_u32(bytes, rec + 8).map(|v| v as usize);
+            break;
+        }
+    }
+    let Some(gsub) = gsub_off else { return map };
+    let (Some(fl_rel), Some(ll_rel)) = (read_be_u16(bytes, gsub + 6), read_be_u16(bytes, gsub + 8)) else {
+        return map;
+    };
+    let fl = gsub + fl_rel as usize;
+    let ll = gsub + ll_rel as usize;
+    let Some(feat_count) = read_be_u16(bytes, fl) else { return map };
+
+    let collect_tag = |tag: &[u8; 4]| -> Vec<u16> {
+        let mut lookups = Vec::new();
+        for i in 0..feat_count as usize {
+            let rec = fl + 2 + i * 6;
+            if bytes.get(rec..rec + 4) != Some(tag.as_slice()) {
+                continue;
+            }
+            let Some(ft_rel) = read_be_u16(bytes, rec + 4) else { continue };
+            let ft = fl + ft_rel as usize;
+            let count = read_be_u16(bytes, ft + 2).unwrap_or(0) as usize;
+            for j in 0..count {
+                if let Some(idx) = read_be_u16(bytes, ft + 4 + j * 2) {
+                    lookups.push(idx);
+                }
+            }
+        }
+        lookups
+    };
+
+    let mut lookup_indices = collect_tag(b"ss01");
+    if lookup_indices.is_empty() {
+        lookup_indices = collect_tag(b"salt");
+    }
+    if lookup_indices.is_empty() {
+        return map;
+    }
+
+    let Some(lookup_count) = read_be_u16(bytes, ll) else { return map };
+    for idx in lookup_indices {
+        if idx >= lookup_count {
+            continue;
+        }
+        let Some(lk_rel) = read_be_u16(bytes, ll + 2 + idx as usize * 2) else { continue };
+        let lk = ll + lk_rel as usize;
+        let Some(lk_type) = read_be_u16(bytes, lk) else { continue };
+        let Some(sub_count) = read_be_u16(bytes, lk + 4) else { continue };
+        for s in 0..sub_count as usize {
+            let Some(st_rel) = read_be_u16(bytes, lk + 6 + s * 2) else { continue };
+            let mut st = lk + st_rel as usize;
+            let mut eff_type = lk_type;
+            if eff_type == 7 && read_be_u16(bytes, st) == Some(1) {
+                let (Some(ext_type), Some(ext_rel)) = (read_be_u16(bytes, st + 2), read_be_u32(bytes, st + 4)) else {
+                    continue;
+                };
+                eff_type = ext_type;
+                st += ext_rel as usize;
+            }
+            if eff_type != 1 {
+                continue;
+            }
+            let (Some(fmt), Some(cov_rel)) = (read_be_u16(bytes, st), read_be_u16(bytes, st + 2)) else {
+                continue;
+            };
+            let covered = parse_gsub_coverage(bytes, st + cov_rel as usize);
+            match fmt {
+                1 => {
+                    let Some(delta_u) = read_be_u16(bytes, st + 4) else { continue };
+                    let delta = delta_u as i16 as i32;
+                    for gid in covered {
+                        let alt = (gid as i32 + delta).clamp(0, u16::MAX as i32) as u16;
+                        if alt != 0 && alt != gid {
+                            map.insert(gid, alt);
+                        }
+                    }
+                }
+                2 => {
+                    let count = read_be_u16(bytes, st + 4).unwrap_or(0) as usize;
+                    for (i, &gid) in covered.iter().enumerate() {
+                        if i >= count {
+                            break;
+                        }
+                        if let Some(alt) = read_be_u16(bytes, st + 6 + i * 2) {
+                            if alt != 0 && alt != gid {
+                                map.insert(gid, alt);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    map
+}
+
+fn rasterize_glyph(
+    font: &ab_glyph::FontArc,
+    scale: ab_glyph::PxScale,
+    scaled: ab_glyph::PxScaleFont<&ab_glyph::FontArc>,
+    gid: ab_glyph::GlyphId,
+) -> Option<(TtfGlyph, Option<Image>)> {
+    let glyph = gid.with_scale_and_position(scale, ab_glyph::Point { x: 0.0, y: 0.0 });
+    let advance = scaled.h_advance(gid);
+    let Some(outlined) = font.outline_glyph(glyph) else {
+        return Some((
+            TtfGlyph {
+                rect: Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 },
+                w: 0.0,
+                h: 0.0,
+                xoff: 0.0,
+                yoff: 0.0,
+                advance,
+            },
+            None,
+        ));
+    };
+
+    // NOTE: ab_glyph bounds are y-up around the baseline, so min.y is NEGATIVE
+    // for glyphs above it. Casts to u32 happen only after positive extents.
+    let bounds = outlined.px_bounds();
+    let w = (bounds.max.x - bounds.min.x).ceil().max(1.0) as u32;
+    let h = (bounds.max.y - bounds.min.y).ceil().max(1.0) as u32;
+    if w > 512 || h > 512 {
+        return None;
+    }
+
+    let mut coverage = vec![0f32; (w * h) as usize];
+    outlined.draw(|x, y, v| {
+        let idx = y as usize * w as usize + x as usize;
+        if idx < coverage.len() {
+            coverage[idx] = v;
+        }
+    });
+
+    let mut rgba = Vec::with_capacity(coverage.len() * 4);
+    for v in coverage {
+        let a = v.clamp(0.0, 1.0);
+        rgba.extend_from_slice(&[255, 255, 255, (a * 255.0) as u8]);
+    }
+
+    Some((
+        TtfGlyph {
+            rect: Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 },
+            w: w as f32,
+            h: h as f32,
+            xoff: bounds.min.x,
+            yoff: bounds.min.y,
+            advance,
+        },
+        Some(Image { width: w, height: h, rgba }),
+    ))
+}
+
 impl TtfFont {
     pub fn rasterize(bytes: &[u8], weight: u8) -> (TtfFont, Vec<(Region, Image)>) {
+        Self::rasterize_with_alt(bytes, None, weight)
+    }
+
+    /// Rasterizes base glyphs plus `OsuFont.TorusAlternate` overrides (either from
+    /// explicit `alt_bytes` or `GSUB` `ss01` inside `bytes`).
+    pub fn rasterize_with_alt(
+        bytes: &[u8],
+        alt_bytes: Option<&[u8]>,
+        weight: u8,
+    ) -> (TtfFont, Vec<(Region, Image)>) {
         let font = ab_glyph::FontArc::try_from_vec(bytes.to_vec()).expect("load ttf");
+        let alt_font = alt_bytes.and_then(|ab| ab_glyph::FontArc::try_from_vec(ab.to_vec()).ok());
+        let ss01 = if alt_font.is_none() { parse_gsub_ss01(bytes) } else { HashMap::new() };
 
         let mut glyphs = HashMap::new();
+        let mut alt_glyphs = HashMap::new();
         let mut images = Vec::new();
         let m100 = font.as_scaled(100.0f32);
         let metrics = (m100.ascent(), m100.descent());
+        let alt_weight = weight.saturating_add(10);
 
         for &em in &TTF_CLASSES {
             let scale = ab_glyph::PxScale::from(em as f32);
             let scaled = font.as_scaled(scale);
+            let alt_scaled = alt_font.as_ref().map(|af| af.as_scaled(scale));
             for &c in TTF_CHARS {
                 let gid = match font.glyph_id(c) {
                     g if g.0 != 0 => g,
                     _ => continue,
                 };
-                let glyph = gid.with_scale_and_position(scale, ab_glyph::Point { x: 0.0, y: 0.0 });
-                let advance = scaled.h_advance(gid);
-                let Some(outlined) = font.outline_glyph(glyph) else {
-                    // Whitespace: no outline to raster, but the advance
-                    // must survive so words keep their spacing.
-                    glyphs.insert(
-                        (c, em),
-                        TtfGlyph {
-                            rect: Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 },
-                            w: 0.0,
-                            h: 0.0,
-                            xoff: 0.0,
-                            yoff: 0.0,
-                            advance,
-                        },
-                    );
+                let Some((g, img)) = rasterize_glyph(&font, scale, scaled, gid) else {
                     continue;
                 };
-
-                // NOTE: ab_glyph bounds are y-up around the baseline, so
-                // min.y is NEGATIVE for glyphs above it. Casts to u32 must
-                // happen only after the (positive) extents are computed.
-                let bounds = outlined.px_bounds();
-                let w = (bounds.max.x - bounds.min.x).ceil().max(1.0) as u32;
-                let h = (bounds.max.y - bounds.min.y).ceil().max(1.0) as u32;
-                if w > 512 || h > 512 {
-                    continue;
+                glyphs.insert((c, em), g);
+                if let Some(im) = img {
+                    images.push((Region::Glyph { weight, c, em }, im));
                 }
 
-                let mut coverage = vec![0f32; (w * h) as usize];
-                outlined.draw(|x, y, v| {
-                    let idx = y as usize * w as usize + x as usize;
-                    if idx < coverage.len() {
-                        coverage[idx] = v;
+                if let (Some(af), Some(ascaled)) = (alt_font.as_ref(), alt_scaled) {
+                    let agid = af.glyph_id(c);
+                    if agid.0 != 0 {
+                        if let Some((ag, aimg)) = rasterize_glyph(af, scale, ascaled, agid) {
+                            alt_glyphs.insert((c, em), ag);
+                            if let Some(aim) = aimg {
+                                images.push((Region::Glyph { weight: alt_weight, c, em }, aim));
+                            }
+                        }
                     }
-                });
-
-                let mut rgba = Vec::with_capacity(coverage.len() * 4);
-                for v in coverage {
-                    let a = v.clamp(0.0, 1.0);
-                    rgba.extend_from_slice(&[255, 255, 255, (a * 255.0) as u8]);
+                } else if let Some(&alt_gid_u16) = ss01.get(&gid.0) {
+                    if let Some((ag, aimg)) = rasterize_glyph(&font, scale, scaled, ab_glyph::GlyphId(alt_gid_u16)) {
+                        alt_glyphs.insert((c, em), ag);
+                        if let Some(aim) = aimg {
+                            images.push((Region::Glyph { weight: alt_weight, c, em }, aim));
+                        }
+                    }
                 }
-
-                glyphs.insert(
-                    (c, em),
-                    TtfGlyph {
-                        rect: Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 },
-                        w: w as f32,
-                        h: h as f32,
-                        xoff: bounds.min.x as f32,
-                        yoff: bounds.min.y as f32,
-                        advance: scaled.h_advance(gid),
-                    },
-                );
-                images.push((
-                    Region::Glyph { weight, c, em },
-                    Image { width: w, height: h, rgba },
-                ));
             }
         }
 
-        (TtfFont { glyphs, metrics }, images)
+        (TtfFont { glyphs, alt_glyphs, metrics }, images)
     }
 
     /// Patches glyph uv rects after the atlas is built.
     pub fn patch_rects(&mut self, atlas: &Atlas, weight: u8) {
+        let alt_weight = weight.saturating_add(10);
         for ((c, em), g) in self.glyphs.iter_mut() {
             let region = Region::Glyph { weight, c: *c, em: *em };
+            if let Some(r) = atlas.rects.get(&region) {
+                g.rect = *r;
+            }
+        }
+        for ((c, em), g) in self.alt_glyphs.iter_mut() {
+            let region = Region::Glyph { weight: alt_weight, c: *c, em: *em };
             if let Some(r) = atlas.rects.get(&region) {
                 g.rect = *r;
             }
@@ -1544,78 +1744,277 @@ impl TtfFont {
     }
 }
 
-/// Renders the HUD counter digit textures straight from a font at startup:
-/// every glyph lives on a 240×240 box with the digit ink height scaled to
-/// 178 px and vertically centred (the TEX_BOX/DIGIT_INK metrics the
-/// `CounterDraw` layout in hud.rs assumes), '.'/'%'/'x' sharing the
-/// digits' baseline. Order: '0'..='9', '.', '%', 'x'. This replaces the
-/// CC-BY-NC `argon-counter-*` sprites from osu-resources with glyphs from
-/// the embedded OFL font itself.
-pub fn counter_digit_images(font_bytes: &[u8]) -> Vec<Image> {
-    const BOX: u32 = 240;
-    const INK: f32 = 178.0;
-    // Digits sit centred in the box, so their baseline lands at 209.
-    const BASELINE: f32 = (BOX as f32 - INK) / 2.0 + INK;
+/// Expands a polyline with circular corner fillets of radius `corner_r`
+/// into fine sub-segments for crisp rounded-segment SDF rendering.
+fn expand_rounded_poly(pts: &[[f32; 2]], closed: bool, corner_r: f32) -> Vec<([f32; 2], [f32; 2])> {
+    let mut segs = Vec::new();
+    let n = pts.len();
+    if n < 2 {
+        return segs;
+    }
 
-    let font = ab_glyph::FontArc::try_from_vec(font_bytes.to_vec()).expect("load counter font");
+    let corner_arc = |prev: [f32; 2], cur: [f32; 2], next: [f32; 2]| -> ([f32; 2], [f32; 2], Vec<[f32; 2]>) {
+        let v1 = [prev[0] - cur[0], prev[1] - cur[1]];
+        let v2 = [next[0] - cur[0], next[1] - cur[1]];
+        let l1 = v1[0].hypot(v1[1]);
+        let l2 = v2[0].hypot(v2[1]);
+        if l1 < 1e-4 || l2 < 1e-4 || corner_r <= 0.5 {
+            return (cur, cur, vec![cur]);
+        }
+        let u1 = [v1[0] / l1, v1[1] / l1];
+        let u2 = [v2[0] / l2, v2[1] / l2];
+        let dot = (u1[0] * u2[0] + u1[1] * u2[1]).clamp(-1.0, 1.0);
+        let theta = dot.acos();
+        if theta < 0.08 || (std::f32::consts::PI - theta).abs() < 0.08 {
+            return (cur, cur, vec![cur]);
+        }
+        let tan_half = (theta * 0.5).tan().max(1e-4);
+        let max_trim = (l1.min(l2) * 0.45).max(0.0);
+        let trim = (corner_r / tan_half).min(max_trim);
+        let r = trim * tan_half;
+        let t1 = [cur[0] + u1[0] * trim, cur[1] + u1[1] * trim];
+        let t2 = [cur[0] + u2[0] * trim, cur[1] + u2[1] * trim];
 
-    // Outline size scales linearly with px size: pick the size whose '0'
-    // is exactly INK tall.
-    let gid0 = font.glyph_id('0');
-    let ink_at = |s: f32| -> f32 {
-        let b = font.outline_glyph(gid0.with_scale(ab_glyph::PxScale::from(s))).expect("'0' outline").px_bounds();
-        b.max.y - b.min.y
+        let bis_x = u1[0] + u2[0];
+        let bis_y = u1[1] + u2[1];
+        let bis_l = bis_x.hypot(bis_y).max(1e-5);
+        let dist_c = (r * r + trim * trim).sqrt();
+        let center = [cur[0] + (bis_x / bis_l) * dist_c, cur[1] + (bis_y / bis_l) * dist_c];
+
+        let a1 = (t1[1] - center[1]).atan2(t1[0] - center[0]);
+        let mut a2 = (t2[1] - center[1]).atan2(t2[0] - center[0]);
+        let mut da = a2 - a1;
+        while da > std::f32::consts::PI {
+            da -= 2.0 * std::f32::consts::PI;
+        }
+        while da < -std::f32::consts::PI {
+            da += 2.0 * std::f32::consts::PI;
+        }
+        a2 = a1 + da;
+        const STEPS: usize = 8;
+        let mut arc = Vec::with_capacity(STEPS + 1);
+        for s in 0..=STEPS {
+            let a = a1 + (a2 - a1) * (s as f32 / STEPS as f32);
+            arc.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
+        }
+        (t1, t2, arc)
     };
-    let base_s = 100.0 * INK / ink_at(100.0);
 
-    let render = |c: char| -> Image {
-        // Match osu!lazer `argon-counter-*` sprite dimensions: `240x240` for
-        // digits/`%`/`x`, `52x240` for `.` (`argon-counter-dot`).
-        let box_w: u32 = if c == '.' { 52 } else { BOX };
-        let gid = font.glyph_id(c);
-        let mut s = base_s;
-        let outlined0 = font
-            .outline_glyph(gid.with_scale(ab_glyph::PxScale::from(s)))
-            .expect("glyph outline");
-        let b0 = outlined0.px_bounds();
-        let ink_w0 = b0.max.x - b0.min.x;
-        let max_ink_w = (box_w as f32 - 8.0).max(16.0);
-        let (outlined, bounds) = if ink_w0 > max_ink_w {
-            s *= max_ink_w / ink_w0;
-            let o = font
-                .outline_glyph(gid.with_scale(ab_glyph::PxScale::from(s)))
-                .expect("glyph outline");
-            let b = o.px_bounds();
-            (o, b)
+    let mut anchors: Vec<([f32; 2], [f32; 2])> = Vec::with_capacity(n);
+    for i in 0..n {
+        if !closed && (i == 0 || i + 1 == n) {
+            anchors.push((pts[i], pts[i]));
         } else {
-            (outlined0, b0)
-        };
-        let scale = ab_glyph::PxScale::from(s);
-        let scaled = font.as_scaled(scale);
-        let mut rgba = vec![0u8; (box_w * BOX * 4) as usize];
-        let ink_w = bounds.max.x - bounds.min.x;
-        // Centre '.' horizontally by ink inside its 52px box; keep standard
-        // advance-box centring for digits/'%'/'x'.
-        let x_off = if c == '.' || c == '%' || c == 'x' {
-            ((box_w as f32 - ink_w) * 0.5).round() as i64
-        } else {
-            ((box_w as f32 - scaled.h_advance(gid)) / 2.0 + bounds.min.x).round() as i64
-        };
-        let y_off = (BASELINE + bounds.min.y).round() as i64;
-        outlined.draw(|x, y, v| {
-            let (px, py) = (x_off + x as i64, y_off + y as i64);
-            if px >= 0 && px < box_w as i64 && py >= 0 && py < BOX as i64 {
-                let idx = ((py as u32 * box_w + px as u32) * 4) as usize;
-                rgba[idx] = 255;
-                rgba[idx + 1] = 255;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = rgba[idx + 3].max((v.clamp(0.0, 1.0) * 255.0) as u8);
+            let prev = pts[(i + n - 1) % n];
+            let next = pts[(i + 1) % n];
+            let (t1, t2, arc) = corner_arc(prev, pts[i], next);
+            for w in arc.windows(2) {
+                segs.push((w[0], w[1]));
             }
-        });
-        Image { width: box_w, height: BOX, rgba }
-    };
+            anchors.push((t1, t2));
+        }
+    }
 
-    ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '%', 'x'].iter().map(|&c| render(c)).collect()
+    let edge_count = if closed { n } else { n - 1 };
+    for i in 0..edge_count {
+        let a = anchors[i].1;
+        let b = anchors[(i + 1) % n].0;
+        if (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-4 {
+            segs.push((a, b));
+        }
+    }
+    segs
+}
+
+fn sdf_segments_mask(w: u32, h: u32, segs: &[([f32; 2], [f32; 2])], radius: f32) -> Image {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let p = [x as f32 + 0.5, y as f32 + 0.5];
+            let mut d = f32::MAX;
+            for &(a, b) in segs {
+                d = d.min(dist_seg(p, a, b));
+            }
+            let a = (0.5 - (d - radius)).clamp(0.0, 1.0);
+            rgba.extend_from_slice(&[255, 255, 255, (a * 255.0).round() as u8]);
+        }
+    }
+    Image { width: w, height: h, rgba }
+}
+
+fn argon_wireframe_image() -> Image {
+    const BOX: u32 = 240;
+    let outer = expand_rounded_poly(
+        &[[41.0, 41.0], [199.0, 41.0], [199.0, 199.0], [41.0, 199.0]],
+        true,
+        16.0,
+    );
+    let h_bar = ([44.0, 120.0], [196.0, 120.0]);
+    let v_bar = ([120.0, 44.0], [120.0, 196.0]);
+    let d1 = ([44.0, 70.0], [196.0, 170.0]);
+    let d2 = ([44.0, 170.0], [196.0, 70.0]);
+
+    let mut rgba = Vec::with_capacity((BOX * BOX * 4) as usize);
+    for y in 0..BOX {
+        for x in 0..BOX {
+            let p = [x as f32 + 0.5, y as f32 + 0.5];
+            let mut d_frame = f32::MAX;
+            for &(a, b) in &outer {
+                d_frame = d_frame.min(dist_seg(p, a, b));
+            }
+            let frame_cov = (0.5 - (d_frame - 5.0)).clamp(0.0, 1.0) * 0.90;
+            let frame_glow = ((-((d_frame - 5.0).max(0.0)) * 0.14).exp() * 0.18).clamp(0.0, 0.18);
+            let mut alpha = frame_cov.max(frame_glow);
+
+            // Inner 16-segment wireframe strokes clipped inside the outer frame.
+            let inside = p[0] >= 42.0 && p[0] <= 198.0 && p[1] >= 42.0 && p[1] <= 198.0;
+            if inside {
+                let d_h = dist_seg(p, h_bar.0, h_bar.1);
+                let d_v = dist_seg(p, v_bar.0, v_bar.1);
+                let d_diag = dist_seg(p, d1.0, d1.1).min(dist_seg(p, d2.0, d2.1));
+                let cov_h = (0.5 - (d_h - 5.0)).clamp(0.0, 1.0) * 0.68;
+                let cov_v = (0.5 - (d_v - 5.0)).clamp(0.0, 1.0) * 0.25;
+                let cov_d = (0.5 - (d_diag - 4.5)).clamp(0.0, 1.0) * 0.56;
+                alpha = alpha.max(cov_h).max(cov_v).max(cov_d);
+            }
+            rgba.extend_from_slice(&[255, 255, 255, (alpha * 255.0).round() as u8]);
+        }
+    }
+    Image { width: BOX, height: BOX, rgba }
+}
+
+/// Generates all 14 osu!lazer `argon-counter-*` segmented-display sprites
+/// (`0..=9`, `52x240` `.`, `%`, `x`, and `wireframes`) cleanly via SDF paths.
+/// Avoids distributing CC-BY-NC `osu-resources` bitmaps while preserving
+/// exact 240x240 / 52x240 geometry and 178px digit ink metrics.
+pub fn counter_digit_images(_font_bytes: &[u8]) -> Vec<Image> {
+    const BOX: u32 = 240;
+    const L: f32 = 41.0;
+    const R: f32 = 199.0;
+    const T: f32 = 41.0;
+    const B: f32 = 199.0;
+    const RAD: f32 = 10.0;
+
+    let mut out = Vec::with_capacity(14);
+    // 0
+    out.push(sdf_segments_mask(
+        BOX,
+        BOX,
+        &expand_rounded_poly(&[[L, T], [R, T], [R, B], [L, B]], true, 16.0),
+        RAD,
+    ));
+    // 1
+    out.push(sdf_segments_mask(
+        BOX,
+        BOX,
+        &expand_rounded_poly(&[[97.0, T], [120.0, T], [120.0, B], [142.0, B]], false, 14.0),
+        RAD,
+    ));
+    // 2
+    out.push(sdf_segments_mask(
+        BOX,
+        BOX,
+        &expand_rounded_poly(&[[L, T], [R, T], [R, 88.0], [L, B], [R, B]], false, 16.0),
+        RAD,
+    ));
+    // 3
+    out.push(sdf_segments_mask(
+        BOX,
+        BOX,
+        &expand_rounded_poly(
+            &[[L, T], [R, T], [R, 74.0], [136.0, 118.0], [R, 162.0], [R, B], [L, B], [L, 182.0]],
+            false,
+            14.0,
+        ),
+        RAD,
+    ));
+    // 4
+    let mut s4 = expand_rounded_poly(&[[L, 50.0], [L, 125.0], [174.0, 125.0]], false, 14.0);
+    s4.push(([R, 50.0], [R, 189.0]));
+    out.push(sdf_segments_mask(BOX, BOX, &s4, RAD));
+    // 5
+    out.push(sdf_segments_mask(
+        BOX,
+        BOX,
+        &expand_rounded_poly(
+            &[[R, T], [L, T], [L, 112.0], [R, 112.0], [R, B], [L, B], [L, 182.0]],
+            false,
+            14.0,
+        ),
+        RAD,
+    ));
+    // 6
+    out.push(sdf_segments_mask(
+        BOX,
+        BOX,
+        &expand_rounded_poly(
+            &[[R, T], [L, T], [L, B], [R, B], [R, 120.0], [74.0, 120.0]],
+            false,
+            14.0,
+        ),
+        RAD,
+    ));
+    // 7
+    out.push(sdf_segments_mask(
+        BOX,
+        BOX,
+        &expand_rounded_poly(&[[L, T], [R, T], [R, 72.0], [74.0, 160.0], [74.0, 189.0]], false, 14.0),
+        RAD,
+    ));
+    // 8
+    out.push(sdf_segments_mask(
+        BOX,
+        BOX,
+        &expand_rounded_poly(
+            &[
+                [164.0, 94.0],
+                [R, 70.0],
+                [R, T],
+                [L, T],
+                [L, 70.0],
+                [R, 170.0],
+                [R, B],
+                [L, B],
+                [L, 170.0],
+                [76.0, 146.0],
+            ],
+            false,
+            14.0,
+        ),
+        RAD,
+    ));
+    // 9
+    out.push(sdf_segments_mask(
+        BOX,
+        BOX,
+        &expand_rounded_poly(
+            &[[L, B], [R, B], [R, T], [L, T], [L, 120.0], [166.0, 120.0]],
+            false,
+            14.0,
+        ),
+        RAD,
+    ));
+    // . (52x240)
+    out.push(sdf_segments_mask(52, BOX, &[([26.0, 172.0], [26.0, 188.0])], RAD));
+    // % (240x240)
+    out.push(sdf_segments_mask(
+        BOX,
+        BOX,
+        &[
+            ([L, 189.0], [R, 51.0]),
+            ([L, 51.0], [L, 74.0]),
+            ([R, 166.0], [R, 189.0]),
+        ],
+        RAD,
+    ));
+    // x (240x240)
+    let mut sx = expand_rounded_poly(&[[46.0, 179.0], [46.0, 162.0], [194.0, 82.0], [194.0, 60.0]], false, 12.0);
+    sx.push(([64.0, 76.0], [178.0, 160.0]));
+    out.push(sdf_segments_mask(BOX, BOX, &sx, RAD));
+    // # = argon-counter-wireframes (240x240)
+    out.push(argon_wireframe_image());
+
+    out
 }
 
 fn dist_seg(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -1736,11 +2135,15 @@ pub fn break_arrow_images() -> (Image, Image) {
     (glow_img, blur_img)
 }
 
-/// Draws a string with a TTF font, centred at `center`.
-/// Measures a string with the same glyph classes `draw_ttf_text` rasterises
-/// at: `(advance width, ink top, ink bottom)` in scaled pixels. The ink
-/// extents are relative to the baseline, top negative.
-pub fn ttf_measure(font: &TtfFont, text: &str, size_px: f32, spacing: f32) -> (f32, f32, f32) {
+fn ttf_lookup(font: &TtfFont, alternate: bool, c: char, em: u32) -> Option<&TtfGlyph> {
+    if alternate {
+        font.alt_glyphs.get(&(c, em)).or_else(|| font.glyphs.get(&(c, em)))
+    } else {
+        font.glyphs.get(&(c, em))
+    }
+}
+
+fn ttf_measure_internal(font: &TtfFont, alternate: bool, text: &str, size_px: f32, spacing: f32) -> (f32, f32, f32) {
     let em = TtfFont::class_for(size_px);
     let scale = size_px / em as f32;
     let mut width = 0.0f32;
@@ -1748,7 +2151,7 @@ pub fn ttf_measure(font: &TtfFont, text: &str, size_px: f32, spacing: f32) -> (f
     let mut bottom = f32::MIN;
     let mut n = 0;
     for c in text.chars() {
-        if let Some(g) = font.glyphs.get(&(c, em)) {
+        if let Some(g) = ttf_lookup(font, alternate, c, em) {
             width += g.advance * scale + spacing;
             top = top.min(g.yoff);
             bottom = bottom.max(g.yoff + g.h);
@@ -1766,6 +2169,19 @@ pub fn ttf_measure(font: &TtfFont, text: &str, size_px: f32, spacing: f32) -> (f
     }
 }
 
+/// Draws a string with a TTF font, centred at `center`.
+/// Measures a string with the same glyph classes `draw_ttf_text` rasterises
+/// at: `(advance width, ink top, ink bottom)` in scaled pixels. The ink
+/// extents are relative to the baseline, top negative.
+pub fn ttf_measure(font: &TtfFont, text: &str, size_px: f32, spacing: f32) -> (f32, f32, f32) {
+    ttf_measure_internal(font, false, text, size_px, spacing)
+}
+
+/// Same as [`ttf_measure`], resolving `OsuFont.TorusAlternate` (`ss01`) glyphs first.
+pub fn ttf_measure_alt(font: &TtfFont, text: &str, size_px: f32, spacing: f32) -> (f32, f32, f32) {
+    ttf_measure_internal(font, true, text, size_px, spacing)
+}
+
 pub fn draw_ttf_text(
     list: &mut DrawList,
     atlas: &Atlas,
@@ -1778,10 +2194,42 @@ pub fn draw_ttf_text(
     spacing: f32,
     blend: Blend,
 ) {
-    draw_ttf_text_rotated(list, atlas, font, bold, text, center, size_px, colour, spacing, blend, 0.0);
+    draw_ttf_text_internal(list, atlas, font, bold, text, center, size_px, colour, spacing, blend, 0.0, false);
+}
+
+/// Same as [`draw_ttf_text`], using `OsuFont.TorusAlternate` (`ss01`) glyphs where available.
+pub fn draw_ttf_text_alt(
+    list: &mut DrawList,
+    atlas: &Atlas,
+    font: &TtfFont,
+    bold: bool,
+    text: &str,
+    center: [f32; 2],
+    size_px: f32,
+    colour: Colour,
+    spacing: f32,
+    blend: Blend,
+) {
+    draw_ttf_text_internal(list, atlas, font, bold, text, center, size_px, colour, spacing, blend, 0.0, true);
 }
 
 pub fn draw_ttf_text_rotated(
+    list: &mut DrawList,
+    atlas: &Atlas,
+    font: &TtfFont,
+    bold: bool,
+    text: &str,
+    center: [f32; 2],
+    size_px: f32,
+    colour: Colour,
+    spacing: f32,
+    blend: Blend,
+    rotation_deg: f32,
+) {
+    draw_ttf_text_internal(list, atlas, font, bold, text, center, size_px, colour, spacing, blend, rotation_deg, false);
+}
+
+fn draw_ttf_text_internal(
     list: &mut DrawList,
     atlas: &Atlas,
     font: &TtfFont,
@@ -1793,6 +2241,7 @@ pub fn draw_ttf_text_rotated(
     spacing: f32,
     blend: Blend,
     rotation_deg: f32,
+    alternate: bool,
 ) {
     let em = TtfFont::class_for(size_px);
     let scale = size_px / em as f32;
@@ -1800,12 +2249,11 @@ pub fn draw_ttf_text_rotated(
     let ascent = ascent100 * em as f32 / 100.0;
     let descent = descent100 * em as f32 / 100.0;
 
-    let key = |c: char| (c, em);
     let mut width = 0.0f32;
     let mut chars: Vec<char> = Vec::new();
     for c in text.chars() {
         chars.push(c);
-        if let Some(g) = font.glyphs.get(&key(c)) {
+        if let Some(g) = ttf_lookup(font, alternate, c, em) {
             width += g.advance * scale + spacing;
         }
     }
@@ -1817,7 +2265,7 @@ pub fn draw_ttf_text_rotated(
     let mut top = f32::MAX;
     let mut bottom = f32::MIN;
     for c in &chars {
-        if let Some(g) = font.glyphs.get(&key(*c)) {
+        if let Some(g) = ttf_lookup(font, alternate, *c, em) {
             top = top.min(g.yoff);
             bottom = bottom.max(g.yoff + g.h);
         }
@@ -1844,7 +2292,7 @@ pub fn draw_ttf_text_rotated(
     };
 
     for c in chars {
-        let g = match font.glyphs.get(&key(c)) {
+        let g = match ttf_lookup(font, alternate, c, em) {
             Some(g) => g,
             None => continue,
         };
@@ -1896,6 +2344,7 @@ pub enum Region {
     CounterDot,
     CounterPercent,
     CounterX,
+    CounterWireframe,
     CursorTrail,
     CursorSmoke,
     BreakArrowGlow,
@@ -2144,5 +2593,57 @@ mod atlas_tests {
     fn reports_overflow_at_max_width() {
         let images = vec![solid(Region::Skin(0), 9000, 9000)];
         assert!(Atlas::try_build(&images, 8192).is_none());
+    }
+
+    #[test]
+    fn parses_gsub_ss01_single_subst_and_argon_wireframes() {
+        // Minimal SFNT ("OTTO") with one "GSUB" table containing an `ss01`
+        // SingleSubst Format 1 (+200) lookup.
+        let mut gsub = Vec::new();
+        // GSUB header: version 1.0 (4), scriptList=10, featureList=12, lookupList=26
+        gsub.extend_from_slice(&[0, 1, 0, 0, 0, 10, 0, 12, 0, 26]);
+        // scriptList (at +10): count=0
+        gsub.extend_from_slice(&[0, 0]);
+        // featureList (at +12, 14 bytes -> ends +26): count=1, tag="ss01", offset=8 (+20),
+        // FeatureTable at +20: featureParams=0, lookupCount=1, lookup[0]=0.
+        gsub.extend_from_slice(&[0, 1]);
+        gsub.extend_from_slice(b"ss01");
+        gsub.extend_from_slice(&[0, 8, 0, 0, 0, 1, 0, 0]);
+        // lookupList (at +26): count=1, lookup[0]=4 (+30)
+        gsub.extend_from_slice(&[0, 1, 0, 4]);
+        // LookupTable at +30: type=1, flag=0, subCount=1, sub[0]=8 (+38)
+        gsub.extend_from_slice(&[0, 1, 0, 0, 0, 1, 0, 8]);
+        // SingleSubstFmt1 at +38: fmt=1, covOff=6 (+44), delta=200
+        gsub.extend_from_slice(&[0, 1, 0, 6]);
+        gsub.extend_from_slice(&200i16.to_be_bytes());
+        // CoverageFmt1 at +44: fmt=1, count=2, gids=[5, 9]
+        gsub.extend_from_slice(&[0, 1, 0, 2, 0, 5, 0, 9]);
+
+        let mut sfnt = Vec::new();
+        sfnt.extend_from_slice(b"OTTO");
+        sfnt.extend_from_slice(&1u16.to_be_bytes());
+        sfnt.extend_from_slice(&[0; 6]); // searchRange/entrySelector/rangeShift
+        let gsub_off = 12u32 + 16;
+        sfnt.extend_from_slice(b"GSUB");
+        sfnt.extend_from_slice(&0u32.to_be_bytes());
+        sfnt.extend_from_slice(&gsub_off.to_be_bytes());
+        sfnt.extend_from_slice(&(gsub.len() as u32).to_be_bytes());
+        sfnt.extend_from_slice(&gsub);
+
+        let map = parse_gsub_ss01(&sfnt);
+        assert_eq!(map.get(&5), Some(&205));
+        assert_eq!(map.get(&9), Some(&209));
+        assert_eq!(map.len(), 2);
+
+        // Wireframe sprite (index 13) must be 240x240 with non-zero centre & border alpha.
+        let sprites = counter_digit_images(b"unused");
+        assert_eq!(sprites.len(), 14);
+        assert_eq!((sprites[10].width, sprites[10].height), (52, 240));
+        assert_eq!((sprites[13].width, sprites[13].height), (240, 240));
+        let wf = &sprites[13].rgba;
+        let top_border_a = wf[(41 * 240 + 120) * 4 + 3];
+        let mid_bar_a = wf[(120 * 240 + 80) * 4 + 3];
+        assert!(top_border_a > 200, "top wireframe border alpha={top_border_a}");
+        assert!(mid_bar_a > 120, "wireframe horizontal bar alpha={mid_bar_a}");
     }
 }

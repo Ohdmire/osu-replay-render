@@ -453,12 +453,16 @@ const COUNTER_SPACING: f32 = -2.0;
 const COUNTER_BOX: f32 = 30.0;
 const COUNTER_INK: f32 = COUNTER_BOX * (DIGIT_INK / TEX_BOX);
 
+/// `ArgonCounterTextComponent.WireframeOpacity = 0.25f`.
+const WIREFRAME_OPACITY: f32 = 0.25;
+
 impl<'a> CounterDraw<'a> {
     fn region_for(c: char) -> Region {
         match c {
             '.' => Region::CounterDot,
             '%' => Region::CounterPercent,
             'x' | 'X' => Region::CounterX,
+            '#' => Region::CounterWireframe,
             _ => Region::CounterDigit(c as u8),
         }
     }
@@ -480,10 +484,10 @@ impl<'a> CounterDraw<'a> {
         COUNTER_SPACING * (TEX_BOX / COUNTER_BOX) * self.k() * scale
     }
 
-    /// Individual glyph slot width without inter-glyph spacing: digits are
-    /// monospaced to `'5'`'s texture width (`FixedWidthReferenceCharacter = '5'`).
+    /// Individual glyph slot width without inter-glyph spacing: digits and
+    /// wireframe boxes are monospaced to `'5'`'s texture width.
     fn glyph_w(&self, c: char, scale: f32) -> f32 {
-        let base = if c.is_ascii_digit() { self.tex_w('5') } else { self.tex_w(c) };
+        let base = if c == '#' || c.is_ascii_digit() { self.tex_w('5') } else { self.tex_w(c) };
         base * self.k() * scale
     }
 
@@ -545,19 +549,44 @@ impl<'a> CounterDraw<'a> {
         let mut pen = right_x - total;
         for c in text.chars() {
             let region = Self::region_for(c);
-            let is_digit = c.is_ascii_digit();
-            pen += self.place_top(list, region, pen, top_y, scale, colour, blend, is_digit) + sp;
+            let is_fixed = c == '#' || c.is_ascii_digit();
+            pen += self.place_top(list, region, pen, top_y, scale, colour, blend, is_fixed) + sp;
         }
         total
     }
 
-    /// Draw right-aligned so the run's slot box ends at `right_x`, texture
-    /// box vertically centred at `cy` (score / combo counters). Returns
-    /// the total width.
-    fn draw_right(
+    /// Draws `wire` (`#` wireframe boxes) at `WIREFRAME_OPACITY` behind `text`,
+    /// both right-aligned to `right_x` with top at `top_y`.
+    fn draw_top_with_wireframe(
         &self,
         list: &mut DrawList,
         text: &str,
+        wire: &str,
+        right_x: f32,
+        top_y: f32,
+        scale: f32,
+        colour: Colour,
+        blend: Blend,
+    ) -> f32 {
+        if !wire.is_empty() {
+            let wire_col = Colour {
+                r: colour.r,
+                g: colour.g,
+                b: colour.b,
+                a: colour.a * WIREFRAME_OPACITY,
+            };
+            self.draw_top(list, wire, right_x, top_y, scale, wire_col, blend);
+        }
+        self.draw_top(list, text, right_x, top_y, scale, colour, blend)
+    }
+
+    /// Draw right-aligned with `wire` at `WIREFRAME_OPACITY` behind `text`,
+    /// vertically centred at `cy` (`ArgonScoreCounter`).
+    fn draw_right_with_wireframe(
+        &self,
+        list: &mut DrawList,
+        text: &str,
+        wire: &str,
         right_x: f32,
         cy: f32,
         scale: f32,
@@ -565,7 +594,7 @@ impl<'a> CounterDraw<'a> {
         blend: Blend,
     ) -> f32 {
         let top_y = cy - self.k() * scale * TEX_BOX * 0.5;
-        self.draw_top(list, text, right_x, top_y, scale, colour, blend)
+        self.draw_top_with_wireframe(list, text, wire, right_x, top_y, scale, colour, blend)
     }
 }
 
@@ -1058,12 +1087,13 @@ impl HudState {
             // right edge on 250.
             let right = m.virt([250.0, 0.0])[0] + 32.0 * cd.k();
             let cy = m.virt([0.0, 50.0 + COUNTER_BOX * 0.5])[1];
-            // `FormatCount` renders through `formatString` ("000000"
-            // standardised / "00000000" classic): zero-padded to the digit
-            // count.
+            // `ArgonScoreCounter` (`ArgonScoreCounter.cs:20-73`): NO leading zero digits;
+            // minimum 6 slots (standardised) or 8 slots (classic) filled by
+            // `argon-counter-wireframes` at 0.25 opacity behind active digits.
             let digits = if self.classic_score { 8 } else { 6 };
-            let score_text = format!("{:0width$}", self.score.display.round() as i64, width = digits);
-            cd.draw_right(list, &score_text, right, cy, 1.0, Colour::WHITE, Blend::Alpha);
+            let score_text = format!("{}", self.score.display.round().max(0.0) as i64);
+            let wire = "#".repeat(score_text.len().max(digits));
+            cd.draw_right_with_wireframe(list, &score_text, &wire, right, cy, 1.0, Colour::WHITE, Blend::Alpha);
         }
 
         // --- Accuracy counter --------------------------------------------------
@@ -1086,8 +1116,8 @@ impl HudState {
             let (whole_s, frac_s) = format_argon_accuracy(self.acc.display);
 
             let w_pct = acc_cd.run_width("%", 1.0);
-            let w_frac = acc_cd.run_width(&frac_s, 0.5);
-            let w_whole = acc_cd.run_width(&whole_s, 1.0);
+            let w_frac = acc_cd.run_width(".##", 0.5).max(acc_cd.run_width(&frac_s, 0.5));
+            let w_whole = acc_cd.run_width("###", 1.0).max(acc_cd.run_width(&whole_s, 1.0));
 
             let label_size = 12.0 * m.virt;
             let (lw, ltop, lbot) = ttf_measure(assets.bold, "ACCURACY", label_size, 0.0);
@@ -1114,9 +1144,27 @@ impl HudState {
                 Blend::Alpha,
             );
 
-            acc_cd.draw_top(list, "%", pct_right, digits_top, 1.0, Colour::WHITE, Blend::Alpha);
-            acc_cd.draw_top(list, &frac_s, frac_right, digits_top + 2.0 * m.virt, 0.5, Colour::WHITE, Blend::Alpha);
-            acc_cd.draw_top(list, &whole_s, whole_right, digits_top, 1.0, Colour::WHITE, Blend::Alpha);
+            acc_cd.draw_top_with_wireframe(list, "%", "#", pct_right, digits_top, 1.0, Colour::WHITE, Blend::Alpha);
+            acc_cd.draw_top_with_wireframe(
+                list,
+                &frac_s,
+                ".##",
+                frac_right,
+                digits_top + 2.0 * m.virt,
+                0.5,
+                Colour::WHITE,
+                Blend::Alpha,
+            );
+            acc_cd.draw_top_with_wireframe(
+                list,
+                &whole_s,
+                "###",
+                whole_right,
+                digits_top,
+                1.0,
+                Colour::WHITE,
+                Blend::Alpha,
+            );
         }
 
         // --- BPM counter (osu!lazer `BPMCounter`, right below Accuracy) --------
@@ -1212,7 +1260,8 @@ impl HudState {
                 0.0,
                 Blend::Alpha,
             );
-            cd.draw_top(list, &text, right, top + 12.0 * 0.8 * m.virt, 1.0, Colour::WHITE, Blend::Alpha);
+            let pp_wire = "#".repeat(text.len().max(3));
+            cd.draw_top_with_wireframe(list, &text, &pp_wire, right, top + 12.0 * 0.8 * m.virt, 1.0, Colour::WHITE, Blend::Alpha);
         }
 
         // --- Combo counter (bottom-left, scale 1.3) --------------------------------
@@ -1318,8 +1367,18 @@ impl HudState {
                 Blend::Alpha,
             );
             // Left- and top-anchored (`NumberContainer` Anchor/Origin = TopLeft).
+            let combo_wire = "#".repeat(text.chars().count());
             let width = combo_cd.run_width(&text, combo_scale as f32);
-            combo_cd.draw_top(list, &text, base_x + width, num_top_y, combo_scale as f32, col, Blend::Alpha);
+            combo_cd.draw_top_with_wireframe(
+                list,
+                &text,
+                &combo_wire,
+                base_x + width,
+                num_top_y,
+                combo_scale as f32,
+                col,
+                Blend::Alpha,
+            );
         }
 
         // --- Song progress circle (`LegacySongProgress`) ------------------------
@@ -2684,7 +2743,8 @@ impl HudState {
 
             let text = count.to_string();
             let active_w = cd.run_width(&text, 1.0);
-            cd.draw_top(list, &text, base_x + active_w, num_top_y, 1.0, Colour::WHITE, Blend::Alpha);
+            let wire = "#".repeat(text.len().max(1));
+            cd.draw_top_with_wireframe(list, &text, &wire, base_x + active_w, num_top_y, 1.0, Colour::WHITE, Blend::Alpha);
         }
     }
 
@@ -3820,8 +3880,8 @@ SliderTickRate:1
         assert!(has_colour(0xFFCC22, &extra), "MEH label colour missing");
         assert!(has_colour(0xED1121, &extra), "MISS label colour missing");
 
-        let has_wireframe = extra.iter().any(|q| (q[0].color[3] - 0.25).abs() < 0.02);
-        assert!(!has_wireframe, "leading 0.25 wireframe placeholder should be removed");
+        let wire_quads = extra.iter().filter(|q| (q[0].color[3] - 0.25).abs() < 0.02).count();
+        assert_eq!(wire_quads, 4, "expected 1 wireframe behind each of the 4 single-digit counts");
         assert!(!has_colour(0xED7787, &extra), "SB row should stay hidden by default on non-classic replays");
 
         // `SbCounterMode::On` forces SB visible even on non-classic replays.
@@ -4014,9 +4074,9 @@ SliderTickRate:1
         use crate::game::{ScoreEvent};
         use crate::scene::{Assets, Mapper};
 
-        // 1. `argon-counter-*` exact dimensions: 240x240 for digits/%/x, 52x240 for '.'.
+        // 1. `argon-counter-*` exact dimensions: 240x240 for digits/%/x/wireframe, 52x240 for '.'.
         let imgs = counter_digit_images(crate::EXO2_SEMIBOLD_FONT);
-        assert_eq!(imgs.len(), 13);
+        assert_eq!(imgs.len(), 14);
         for (i, img) in imgs.iter().enumerate() {
             if i == 10 {
                 assert_eq!((img.width, img.height), (52, 240), "dot sprite must be 52x240");
@@ -4109,8 +4169,22 @@ SliderTickRate:1
         };
         assert!(min_label_y(&l_pop) < min_label_y(&l_rest) - 2.0 * v, "COMBO label must bounce upward with digits");
 
-        // 3. FontOverrides::from_dir validation (missing dir returns Err).
+        // 3. Score counter renders 6 wireframe slots (at 0.25 opacity) when score is 0,
+        //    with NO padded `'000000'` digits (only active `'0'` over rightmost slot).
+        let score_wires = l_rest
+            .vertices
+            .chunks_exact(4)
+            .filter(|q| {
+                (q[0].aux[0] - crate::draw::MODE_TEXTURED).abs() < 1e-3
+                    && q[0].pos[0] < 320.0 * v
+                    && q[0].pos[1] < 120.0 * v
+                    && (q[0].color[3] - 0.25).abs() < 0.02
+            })
+            .count();
+        assert_eq!(score_wires, 6, "ArgonScoreCounter should draw 6 wireframe slots");
+
+        // 4. FontOverrides::from_dir validation (missing dir returns Err).
         assert!(crate::FontOverrides::from_dir(std::path::Path::new("/nonexistent_torus_dir_xyz")).is_err());
-        let _ = (Atlas::region_rect, Region::CounterDot);
+        let _ = (Atlas::region_rect, Region::CounterDot, Region::CounterWireframe);
     }
 }
