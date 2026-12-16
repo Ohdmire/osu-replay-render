@@ -173,6 +173,8 @@ struct Options {
     sb_counter: osu_replay_render::SbCounterMode,
     /// Whether the Argon Pro bottom song progress bar renders. Default on.
     song_progress: bool,
+    /// Whether the Argon Pro difficulty/strain wave progress overlay renders. Default on.
+    strain_graph: bool,
     /// Flowing key press waterfall bars aligned above the key counter
     /// (`FlowKeyCounterDisplay`, lazer PR #38760). Default off; `--key-flow` enables it.
     key_flow: bool,
@@ -325,6 +327,7 @@ struct ConfigJson {
     #[serde(alias = "slider_break_counter")]
     sb_counter: Option<serde_json::Value>,
     song_progress: Option<bool>,
+    strain_graph: Option<bool>,
     #[serde(alias = "flow_key_counter")]
     key_flow: Option<bool>,
     #[serde(alias = "flow_duration")]
@@ -483,6 +486,7 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
         };
     }
     if let Some(v) = c.song_progress { opts.song_progress = v; }
+    if let Some(v) = c.strain_graph { opts.strain_graph = v; }
     if let Some(v) = c.key_flow { opts.key_flow = v; }
     if let Some(v) = c.key_flow_duration {
         if !(250.0..=4000.0).contains(&v) {
@@ -630,6 +634,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         judgement_counter: true,
         sb_counter: osu_replay_render::SbCounterMode::Auto,
         song_progress: true,
+        strain_graph: true,
         key_flow: false,
         key_flow_duration: 500.0,
         audio: None,
@@ -850,6 +855,12 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             }
             "--no-song-progress" => {
                 opts.song_progress = false;
+            }
+            "--strain-graph" => {
+                opts.strain_graph = parse_on_off(&args, &mut i, "strain-graph")?;
+            }
+            "--no-strain-graph" => {
+                opts.strain_graph = false;
             }
             "--key-flow" | "--flow-key-counter" => {
                 opts.key_flow = parse_on_off(&args, &mut i, "key-flow")?;
@@ -1532,6 +1543,7 @@ fn main() {
     state.hud.judgement_counter = opts.judgement_counter;
     state.hud.slider_break_counter = opts.sb_counter;
     state.hud.song_progress = opts.song_progress;
+    state.hud.strain_graph = opts.strain_graph;
     state.hud.key_flow = opts.key_flow;
     state.hud.key_flow_duration_ms = opts.key_flow_duration;
     state.hud.argon_hud = opts.argon_hud;

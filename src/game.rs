@@ -787,6 +787,13 @@ pub struct GameData {
     /// `onNewJudgement` miss condition; `IgnoreMiss` carries no health
     /// delta and is excluded). Feeds the health bar's red miss display.
     pub miss_times: Vec<f64>,
+    /// Judgement times of full object misses (`HitResult::Miss`: circle,
+    /// slider, spinner). Feeds difficulty/progress overlay miss markers.
+    pub full_miss_times: Vec<f64>,
+    /// Judgement times of slider breaks (`LargeTickMiss` on a slider whose
+    /// body did not end in full `Miss`, at most once per slider). Feeds
+    /// difficulty/progress overlay SB markers.
+    pub slider_break_times: Vec<f64>,
     /// Judgement times of every successful non-`IgnoreHit` judgement
     /// (`HealthDisplay.onNewJudgement`: `judgement.IsHit && judgement.Type !=
     /// HitResult.IgnoreHit`). Feeds `ArgonHealthDisplay.Flash()` and
@@ -1213,20 +1220,21 @@ pub fn build(
     }
 
     // Full score state timeline.
-    // Match `osu_replay_judge::engine::Engine::stable_slider_breaks`: in classic
-    // (stable) mode, a combo-breaking `LargeTickMiss` (head/tick/repeat) on a
-    // slider whose body did NOT end in full `Miss` counts once per slider.
-    let slider_missed_body: std::collections::HashSet<usize> = if classic {
-        engine
-            .timeline
-            .iter()
-            .filter(|e| e.label == "slider" && e.result == HitResult::Miss)
-            .map(|e| e.object_index)
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
+    // Match `osu_replay_judge::engine::Engine::stable_slider_breaks`: a
+    // combo-breaking `LargeTickMiss` (head/tick/repeat) on a slider whose body
+    // did NOT end in full `Miss` counts once per slider (`slider_break_times`
+    // records both classic & lazer sliders for progress overlay markers;
+    // `running_sb` stays classic-only for `SbCounterMode::Auto`).
+    let slider_missed_body: std::collections::HashSet<usize> = engine
+        .timeline
+        .iter()
+        .filter(|e| e.label == "slider" && e.result == HitResult::Miss)
+        .map(|e| e.object_index)
+        .collect();
     let mut sb_counted: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut sb_marker_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut full_miss_times: Vec<f64> = Vec::new();
+    let mut slider_break_times: Vec<f64> = Vec::new();
     let mut running_sb = 0u32;
     let mut running_counts = [0u32; 4];
     let score_events: Vec<ScoreEvent> = engine
@@ -1237,13 +1245,17 @@ pub fn build(
                 HitResult::Great | HitResult::Perfect => running_counts[0] += 1,
                 HitResult::Ok => running_counts[1] += 1,
                 HitResult::Meh => running_counts[2] += 1,
-                HitResult::Miss => running_counts[3] += 1,
-                HitResult::LargeTickMiss
-                    if classic
-                        && !slider_missed_body.contains(&e.object_index)
-                        && sb_counted.insert(e.object_index) =>
-                {
-                    running_sb += 1;
+                HitResult::Miss => {
+                    running_counts[3] += 1;
+                    full_miss_times.push(e.time);
+                }
+                HitResult::LargeTickMiss if !slider_missed_body.contains(&e.object_index) => {
+                    if sb_marker_seen.insert(e.object_index) {
+                        slider_break_times.push(e.time);
+                    }
+                    if classic && sb_counted.insert(e.object_index) {
+                        running_sb += 1;
+                    }
                 }
                 _ => {}
             }
@@ -1258,6 +1270,8 @@ pub fn build(
             }
         })
         .collect();
+    full_miss_times.sort_by(|a, b| a.total_cmp(b));
+    slider_break_times.sort_by(|a, b| a.total_cmp(b));
 
     // The timeline is in judgement APPLICATION order, and a hit applied
     // late (a slow slider tail judged after the next object's miss) keeps
@@ -1644,6 +1658,8 @@ pub fn build(
         results_hit_events,
         pp_events: Vec::new(),
         miss_times,
+        full_miss_times,
+        slider_break_times,
         hit_times,
         hidden: mods.hidden,
         hd_first_object,

@@ -775,6 +775,157 @@ pub(crate) struct SongProgressCache {
     pub(crate) classic_tiers: [u8; SONG_PROGRESS_BUCKETS],
 }
 
+const STRAIN_GRAPH_SECTIONS: usize = 32;
+const STRAIN_GRAPH_SAMPLES: usize = 128;
+
+pub(crate) struct StrainGraphCache {
+    objects_ptr: usize,
+    objects_len: usize,
+    pub(crate) start_time: f64,
+    pub(crate) end_time: f64,
+    /// Smoothed normalized difficulty wave heights in `[0.06, 1.0]`.
+    pub(crate) samples: Vec<f32>,
+}
+
+fn eval_monotone_cubic(xs: &[f32], ys: &[f32], x: f32) -> f32 {
+    let n = xs.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 || x <= xs[0] {
+        return ys[0];
+    }
+    if x >= xs[n - 1] {
+        return ys[n - 1];
+    }
+
+    // Secant slopes + Fritsch-Carlson tangent clamps.
+    let mut d = Vec::with_capacity(n - 1);
+    for i in 0..n - 1 {
+        let dx = (xs[i + 1] - xs[i]).max(1e-6);
+        d.push((ys[i + 1] - ys[i]) / dx);
+    }
+    let mut m = vec![0.0f32; n];
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for i in 1..n - 1 {
+        if d[i - 1] * d[i] <= 0.0 {
+            m[i] = 0.0;
+        } else {
+            m[i] = (d[i - 1] + d[i]) * 0.5;
+        }
+    }
+    for i in 0..n - 1 {
+        if d[i].abs() < 1e-6 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+        } else {
+            let a = m[i] / d[i];
+            let b = m[i + 1] / d[i];
+            let s = a * a + b * b;
+            if s > 9.0 {
+                let t = 3.0 / s.sqrt();
+                m[i] = t * a * d[i];
+                m[i + 1] = t * b * d[i];
+            }
+        }
+    }
+
+    let idx = xs.partition_point(|&xk| xk <= x).saturating_sub(1).min(n - 2);
+    let h = (xs[idx + 1] - xs[idx]).max(1e-6);
+    let t = ((x - xs[idx]) / h).clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    (h00 * ys[idx] + h10 * h * m[idx] + h01 * ys[idx + 1] + h11 * h * m[idx + 1]).max(0.0)
+}
+
+pub(crate) fn build_strain_graph_cache(game: &GameData) -> StrainGraphCache {
+    let first_hit = game.objects.first().map(|o| o.start_time).unwrap_or(0.0);
+    let last_hit = game
+        .objects
+        .iter()
+        .map(|o| o.end_time)
+        .fold(first_hit, f64::max);
+    let span = (last_hit - first_hit).max(1.0);
+
+    let has_strains = !game.strain_aim_pts.is_empty()
+        || !game.strain_speed_pts.is_empty()
+        || !game.strain_reading_pts.is_empty();
+
+    let mut bucket_peaks = [0.0f32; STRAIN_GRAPH_SECTIONS];
+    if has_strains {
+        let accumulate = |pts: &[(f64, f64)], weight: f32, out: &mut [f32], w_out: &mut [f32]| {
+            let max_v = pts.iter().map(|p| p.1).fold(0.0f64, f64::max);
+            if max_v <= 1e-9 {
+                return;
+            }
+            let mut local = [0.0f32; STRAIN_GRAPH_SECTIONS];
+            for &(t, v) in pts {
+                let u = ((t - first_hit) / span).clamp(0.0, 1.0);
+                let b = ((u * STRAIN_GRAPH_SECTIONS as f64) as usize).min(STRAIN_GRAPH_SECTIONS - 1);
+                local[b] = local[b].max((v / max_v) as f32);
+            }
+            for i in 0..STRAIN_GRAPH_SECTIONS {
+                if local[i] > 0.0 {
+                    out[i] += local[i] * weight;
+                    w_out[i] += weight;
+                }
+            }
+        };
+        let mut weighted = [0.0f32; STRAIN_GRAPH_SECTIONS];
+        let mut weights = [0.0f32; STRAIN_GRAPH_SECTIONS];
+        accumulate(&game.strain_aim_pts, 0.55, &mut weighted, &mut weights);
+        accumulate(&game.strain_speed_pts, 0.45, &mut weighted, &mut weights);
+        accumulate(&game.strain_reading_pts, 0.25, &mut weighted, &mut weights);
+        for i in 0..STRAIN_GRAPH_SECTIONS {
+            if weights[i] > 0.0 {
+                bucket_peaks[i] = weighted[i] / weights[i];
+            }
+        }
+    } else {
+        for o in &game.objects {
+            let s_b = (((o.start_time - first_hit) / span) * STRAIN_GRAPH_SECTIONS as f64)
+                .clamp(0.0, (STRAIN_GRAPH_SECTIONS - 1) as f64) as usize;
+            let e_b = (((o.end_time.max(o.start_time) - first_hit) / span) * STRAIN_GRAPH_SECTIONS as f64)
+                .clamp(s_b as f64, (STRAIN_GRAPH_SECTIONS - 1) as f64) as usize;
+            for b in &mut bucket_peaks[s_b..=e_b] {
+                *b += 1.0;
+            }
+        }
+    }
+
+    let max_b = bucket_peaks.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+    for b in &mut bucket_peaks {
+        *b = (*b / max_b).clamp(0.0, 1.0);
+    }
+
+    let xs: Vec<f32> = (0..STRAIN_GRAPH_SECTIONS)
+        .map(|i| i as f32 / (STRAIN_GRAPH_SECTIONS - 1) as f32)
+        .collect();
+    let mut raw_samples = Vec::with_capacity(STRAIN_GRAPH_SAMPLES);
+    for i in 0..STRAIN_GRAPH_SAMPLES {
+        let u = i as f32 / (STRAIN_GRAPH_SAMPLES - 1) as f32;
+        raw_samples.push(eval_monotone_cubic(&xs, &bucket_peaks, u));
+    }
+    let peak = raw_samples.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+    let samples = raw_samples
+        .into_iter()
+        .map(|v| 0.06 + 0.94 * (v / peak).clamp(0.0, 1.0).powf(1.7))
+        .collect();
+
+    StrainGraphCache {
+        objects_ptr: game.objects.as_ptr() as usize,
+        objects_len: game.objects.len(),
+        start_time: first_hit,
+        end_time: last_hit,
+        samples,
+    }
+}
+
 pub(crate) fn build_song_progress_cache(game: &GameData) -> SongProgressCache {
     let first_hit = game.objects.first().map(|o| o.start_time).unwrap_or(0.0);
     let last_hit = game
@@ -863,9 +1014,13 @@ pub struct HudState {
     /// Argon Pro bottom song progress bar (`ArgonSongProgress`). Default on
     /// when not using the legacy top-right song progress pie.
     pub song_progress: bool,
+    /// Argon Pro wavy difficulty/strain-graph progress overlay with Miss/SB markers.
+    /// Default on.
+    pub strain_graph: bool,
     song_progress_display: f64,
     song_progress_last_rt: f64,
     song_progress_cache: Option<SongProgressCache>,
+    strain_graph_cache: Option<StrainGraphCache>,
     ur_bar_y: f32,
     /// Displayed combo digits (`RollingCounter<int>`: 250ms OutQuad roll).
     combo_roll: Rolling,
@@ -959,9 +1114,11 @@ impl HudState {
             judgement_counter: true,
             slider_break_counter: SbCounterMode::Auto,
             song_progress: true,
+            strain_graph: true,
             song_progress_display: 0.0,
             song_progress_last_rt: f64::NEG_INFINITY,
             song_progress_cache: None,
+            strain_graph_cache: None,
             ur_bar_y: 736.0,
             combo_roll: Rolling::new(),
             combo_scale_anim: None,
@@ -1506,6 +1663,11 @@ impl HudState {
             self.draw_argon_judgement_counter(game, assets, list, m, t);
         }
 
+        // --- Argon Pro difficulty wave progress overlay (`StrainGraph`) --------
+        if self.strain_graph && !game.objects.is_empty() {
+            self.draw_strain_graph(game, assets, list, m, t, rt, rate);
+        }
+
         // --- Key overlay (Z/X/C tap display) ---------------------------------------
         if self.key_overlay && std::env::var("NO_KEYS").is_err() {
             if legacy_keys {
@@ -1659,6 +1821,256 @@ impl HudState {
             0.0,
             Blend::Alpha,
         );
+    }
+
+    /// Argon Pro wavy strain-graph progress overlay with live playhead and
+    /// Miss (`#ED1121` x) / SliderBreak (`#FFAA33` diamond) markers.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_strain_graph(
+        &mut self,
+        game: &GameData,
+        assets: &Assets,
+        list: &mut DrawList,
+        m: &Mapper,
+        t: f64,
+        _rt: f64,
+        rate: f64,
+    ) {
+        let obj_ptr = game.objects.as_ptr() as usize;
+        let obj_len = game.objects.len();
+        let needs_rebuild = match self.strain_graph_cache.as_ref() {
+            Some(c) => c.objects_ptr != obj_ptr || c.objects_len != obj_len,
+            None => true,
+        };
+        if needs_rebuild {
+            self.strain_graph_cache = Some(build_strain_graph_cache(game));
+        }
+
+        let cache = self.strain_graph_cache.as_ref().unwrap();
+        let start_t = cache.start_time;
+        let end_t = cache.end_time;
+        let span = (end_t - start_t).max(1.0);
+        let raw_p = if t < start_t || end_t <= start_t {
+            0.0
+        } else {
+            ((t - start_t) / span).clamp(0.0, 1.0)
+        };
+        let p = if self.song_progress && !game.objects.is_empty() {
+            self.song_progress_display.clamp(0.0, 1.0) as f32
+        } else {
+            raw_p as f32
+        };
+
+        let v = m.virt;
+        let card_x = 36.0 * v;
+        let card_y = 104.0 * v;
+        let card_w = 230.0 * v;
+        let hdr_h = 12.0 * v;
+        let plot_y0 = card_y + hdr_h + 3.0 * v;
+        let plot_h = 48.0 * v;
+
+        // 1. Header: "DIFFICULTY" (Argon Blue0 Bold) + star rating.
+        let label_sz = 10.0 * v;
+        let blue0 = Colour::from_hex(0x99DDFF);
+        let (lw, ltop, lbot) = ttf_measure(assets.bold, "DIFFICULTY", label_sz, 0.0);
+        let hdr_baseline = card_y + (assets.bold.metrics.0 / 100.0) * label_sz;
+        let hdr_cy = hdr_baseline + (ltop + lbot) * 0.5;
+        draw_ttf_text(
+            list,
+            assets.atlas,
+            assets.bold,
+            true,
+            "DIFFICULTY",
+            [card_x + 2.5 * v + lw * 0.5, hdr_cy],
+            label_sz,
+            blue0,
+            0.0,
+            Blend::Alpha,
+        );
+        if game.stars.is_finite() {
+            let star_s = format!("{:.2}*", game.stars);
+            let sw = ttf_measure(assets.semibold, &star_s, label_sz, 0.0).0;
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.semibold,
+                false,
+                &star_s,
+                [card_x + card_w - 2.5 * v - sw * 0.5, hdr_cy],
+                label_sz,
+                Colour::WHITE.opacity(0.78),
+                0.0,
+                Blend::Alpha,
+            );
+        }
+
+        // 2. Frosted Argon Pro card container.
+        list.rounded_rect(
+            [card_x + card_w * 0.5, plot_y0 + plot_h * 0.5],
+            [card_w, plot_h],
+            6.0 * v,
+            Colour::from_hex(0x0D1117).opacity(0.46),
+            Colour::from_hex(0x0D1117).opacity(0.58),
+            Blend::Alpha,
+        );
+
+        let pad_x = 5.0 * v;
+        let plot_x0 = card_x + pad_x;
+        let plot_w = (card_w - 2.0 * pad_x).max(1.0);
+        let y_base = plot_y0 + plot_h - 8.0 * v;
+        let wave_h = (plot_h - 12.0 * v).max(4.0);
+        let samples = &cache.samples;
+        let n = samples.len();
+        let sample_at = |u: f32| -> f32 {
+            if n == 0 {
+                return 0.06;
+            }
+            if n == 1 {
+                return samples[0];
+            }
+            let pos = (u.clamp(0.0, 1.0) * (n - 1) as f32).clamp(0.0, (n - 1) as f32);
+            let idx = (pos.floor() as usize).min(n - 2);
+            let f = pos - idx as f32;
+            samples[idx] + (samples[idx + 1] - samples[idx]) * f
+        };
+        let y_at = |u: f32| -> f32 { y_base - sample_at(u) * wave_h };
+
+        // 3. Wave fill strips split cleanly at exact live playhead `p`.
+        let steps = (n - 1).max(1);
+        let mut us: Vec<f32> = Vec::with_capacity(steps + 2);
+        let mut split_added = p <= 1e-4 || p >= 1.0 - 1e-4;
+        for i in 0..=steps {
+            let u = i as f32 / steps as f32;
+            if !split_added && u > p {
+                us.push(p);
+                split_added = true;
+            }
+            us.push(u);
+            if (u - p).abs() < 1e-4 {
+                split_added = true;
+            }
+        }
+        let cyan = Colour::from_hex(0x66CCFF);
+        let played_top = cyan.opacity(0.55);
+        let played_bot = cyan.opacity(0.10);
+        let unplayed_top = Colour::from_hex(0xD0E8FF).opacity(0.16);
+        let unplayed_bot = Colour::from_hex(0xD0E8FF).opacity(0.03);
+
+        let mut played_pts: Vec<[f32; 2]> = Vec::new();
+        let mut unplayed_pts: Vec<[f32; 2]> = Vec::new();
+        for w in us.windows(2) {
+            let (u0, u1) = (w[0], w[1]);
+            let x0 = plot_x0 + u0 * plot_w;
+            let x1 = plot_x0 + u1 * plot_w;
+            let y0 = y_at(u0);
+            let y1 = y_at(u1);
+            let mid = (u0 + u1) * 0.5;
+            let is_played = mid <= p;
+            let (top_col, bot_col) = if is_played {
+                (played_top, played_bot)
+            } else {
+                (unplayed_top, unplayed_bot)
+            };
+            list.quad_gradient(
+                &[[x0, y0], [x1, y1], [x1, y_base], [x0, y_base]],
+                [top_col, top_col, bot_col, bot_col],
+                Blend::Alpha,
+            );
+            if is_played {
+                if played_pts.is_empty() {
+                    played_pts.push([x0, y0]);
+                }
+                played_pts.push([x1, y1]);
+            } else {
+                if unplayed_pts.is_empty() {
+                    unplayed_pts.push([x0, y0]);
+                }
+                unplayed_pts.push([x1, y1]);
+            }
+        }
+
+        // Top wave contours.
+        if unplayed_pts.len() >= 2 {
+            let col = Colour::WHITE.opacity(0.28);
+            list.stroke_band(&unplayed_pts, 1.2 * v, 0.0, col, col, 1.0);
+        }
+        if played_pts.len() >= 2 {
+            let col = Colour::from_hex(0xCCEEFF).opacity(0.95);
+            list.stroke_band(&played_pts, 1.8 * v, 0.0, col, col, 1.0);
+        }
+
+        // Baseline rail: subtle cyan highlight along played progress.
+        let play_x = plot_x0 + p * plot_w;
+        list.capsule(
+            [plot_x0, y_base],
+            [plot_x0 + plot_w, y_base],
+            0.55 * v,
+            cyan.opacity(0.20),
+            Blend::Alpha,
+        );
+        if play_x > plot_x0 + 0.5 {
+            list.capsule(
+                [plot_x0, y_base],
+                [play_x, y_base],
+                0.7 * v,
+                cyan.opacity(0.75),
+                Blend::Alpha,
+            );
+        }
+
+        // 4. Live Miss (red #ED1121 x) & SB (amber #FFAA33 diamond) markers.
+        let rate_safe = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+        let sb_col = Colour::from_hex(0xFFAA33);
+        let marker_y = y_base + 3.8 * v;
+        for &st in &game.slider_break_times {
+            if st > t || end_t <= start_t {
+                continue;
+            }
+            let dt_rt = ((t - st) / rate_safe).max(0.0);
+            let pop = value_at(dt_rt, 0.0, 250.0, 1.6, 1.0, Easing::OutQuint) as f32;
+            let u = ((st - start_t) / span).clamp(0.0, 1.0) as f32;
+            let mx = plot_x0 + u * plot_w;
+            let cy = y_at(u);
+            list.capsule([mx, cy], [mx, y_base], 0.65 * v, sb_col.opacity(0.60), Blend::Alpha);
+            list.disc([mx, cy], 1.8 * v * pop, sb_col, sb_col, Blend::Alpha);
+            let r = 2.6 * v * pop;
+            list.quad_gradient(
+                &[[mx, marker_y - r], [mx + r, marker_y], [mx, marker_y + r], [mx - r, marker_y]],
+                [sb_col; 4],
+                Blend::Alpha,
+            );
+        }
+
+        let miss_col = Colour::from_hex(0xED1121);
+        for &mt in &game.full_miss_times {
+            if mt > t || end_t <= start_t {
+                continue;
+            }
+            let dt_rt = ((t - mt) / rate_safe).max(0.0);
+            let pop = value_at(dt_rt, 0.0, 250.0, 1.6, 1.0, Easing::OutQuint) as f32;
+            let u = ((mt - start_t) / span).clamp(0.0, 1.0) as f32;
+            let mx = plot_x0 + u * plot_w;
+            let cy = y_at(u);
+            list.capsule([mx, cy], [mx, y_base], 0.65 * v, miss_col.opacity(0.65), Blend::Alpha);
+            list.disc([mx, cy], 1.8 * v * pop, miss_col, miss_col, Blend::Alpha);
+            let e = 2.4 * v * pop;
+            for rot in [45.0f32, -45.0] {
+                let (sn, cs) = rot.to_radians().sin_cos();
+                list.capsule(
+                    [mx - cs * e, marker_y - sn * e],
+                    [mx + cs * e, marker_y + sn * e],
+                    0.75 * v * pop,
+                    miss_col,
+                    Blend::Alpha,
+                );
+            }
+        }
+
+        // 5. Live playhead needle & glowing crest dot.
+        let y_crest = y_at(p);
+        list.capsule([play_x, y_crest], [play_x, y_base], 0.65 * v, Colour::WHITE.opacity(0.82), Blend::Alpha);
+        list.disc([play_x, y_crest], 4.0 * v, cyan.opacity(0.35), cyan.opacity(0.35), Blend::Additive);
+        list.disc([play_x, y_crest], 2.3 * v, Colour::WHITE, Colour::WHITE, Blend::Alpha);
     }
 
     /// `ArgonKeyCounterDisplay` port: a horizontal row of key counters at
@@ -3635,6 +4047,94 @@ SliderTickRate:1
         assert_eq!(hud.ur_bar_y, 736.0);
         let bottom_no_bpm = hud.top_right_column_bottom(&game, &assets);
         assert!(bottom_with_bpm > bottom_no_bpm);
+    }
+
+    #[test]
+    fn argon_strain_graph_wave_split_and_miss_sb_markers() {
+        use super::{build_strain_graph_cache, HudState};
+        use crate::draw::{Colour, DrawList};
+        use crate::scene::{Assets, Mapper};
+
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,1,0,0:0:0:0:
+200,200,2000,1,0,0:0:0:0:
+300,200,3000,1,0,0:0:0:0:
+400,200,5000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        game.strain_aim_pts = vec![(1000.0, 1.0), (2000.0, 3.0), (3000.0, 0.5), (5000.0, 4.0)];
+        game.full_miss_times = vec![2000.0];
+        game.slider_break_times = vec![3000.0];
+
+        let cache = build_strain_graph_cache(&game);
+        assert_eq!(cache.samples.len(), 128);
+        assert!(cache.samples.iter().all(|&v| (0.059..=1.001).contains(&v)));
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1920, 1080);
+        let v = mapper.virt;
+
+        let in_card = |q: &[crate::draw::Vertex]| -> bool {
+            let cx = (q[0].pos[0] + q[2].pos[0]) * 0.5;
+            let cy = (q[0].pos[1] + q[2].pos[1]) * 0.5;
+            cx >= 34.0 * v && cx <= 270.0 * v && cy >= 102.0 * v && cy <= 172.0 * v
+        };
+        let has_col = |list: &DrawList, hex: u32| -> bool {
+            let target = Colour::from_hex(hex);
+            list.vertices.chunks_exact(4).filter(|q| in_card(q)).any(|q| {
+                let c = q[0].color;
+                (c[0] - target.r).abs() < 0.03
+                    && (c[1] - target.g).abs() < 0.03
+                    && (c[2] - target.b).abs() < 0.03
+            })
+        };
+
+        // At t=1500 neither miss nor SB has occurred yet.
+        let mut hud = HudState::new();
+        assert!(hud.strain_graph);
+        let mut list_early = DrawList::new();
+        hud.draw(&game, &assets, &mut list_early, &mapper, 1500.0);
+        assert!(!has_col(&list_early, 0xED1121), "miss marker must stay hidden before t=2000");
+        assert!(!has_col(&list_early, 0xFFAA33), "SB marker must stay hidden before t=3000");
+
+        // At t=3500 both Miss (#ED1121) and SB (#FFAA33) markers must appear inside the card.
+        let mut list_mid = DrawList::new();
+        hud.draw(&game, &assets, &mut list_mid, &mapper, 3500.0);
+        assert!(has_col(&list_mid, 0xED1121), "Miss marker (#ED1121) missing");
+        assert!(has_col(&list_mid, 0xFFAA33), "SB marker (#FFAA33) missing");
+
+        // Disabling strain_graph clears the entire card region.
+        hud.strain_graph = false;
+        let mut list_off = DrawList::new();
+        hud.draw(&game, &assets, &mut list_off, &mapper, 3600.0);
+        assert_eq!(list_off.vertices.chunks_exact(4).filter(|q| in_card(q)).count(), 0);
     }
 
     #[test]
