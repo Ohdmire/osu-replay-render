@@ -111,14 +111,20 @@ pub const CLEAR: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// Optional user-supplied font overrides (e.g. commercial Torus `.otf`/`.ttf`
 /// files loaded at runtime; never bundled in git). Any `None` slot falls back
-/// to the embedded SIL OFL Exo 2 font.
+/// to the embedded SIL OFL Exo 2 font. Explicit `alt_*` overrides populate
+/// `OsuFont.TorusAlternate`; when omitted, `GSUB` `ss01` alternates inside
+/// the base font files (as shipped by Torus `.otf`) are used automatically.
 #[derive(Clone, Default, Debug)]
 pub struct FontOverrides {
     pub bold: Option<Vec<u8>>,
     pub semibold: Option<Vec<u8>>,
     pub light: Option<Vec<u8>>,
     pub regular: Option<Vec<u8>>,
-    /// Counter digit font (`argon-counter-*`); defaults to `semibold` if set.
+    pub alt_bold: Option<Vec<u8>>,
+    pub alt_semibold: Option<Vec<u8>>,
+    pub alt_light: Option<Vec<u8>>,
+    pub alt_regular: Option<Vec<u8>>,
+    /// Counter digit font (retained for backwards API compatibility).
     pub counter: Option<Vec<u8>>,
 }
 
@@ -153,6 +159,9 @@ impl FontOverrides {
         let mut thin: Option<Vec<u8>> = None;
         let mut medium: Option<Vec<u8>> = None;
         let mut heavy: Option<Vec<u8>> = None;
+        let mut alt_thin: Option<Vec<u8>> = None;
+        let mut alt_medium: Option<Vec<u8>> = None;
+        let mut alt_heavy: Option<Vec<u8>> = None;
         let mut out = Self::default();
         let mut matched = 0usize;
 
@@ -173,9 +182,6 @@ impl FontOverrides {
                 .filter(|c| c.is_ascii_alphanumeric())
                 .map(|c| c.to_ascii_lowercase())
                 .collect();
-            if stem_norm.contains("alternate") {
-                continue;
-            }
             let load_checked = |p: &std::path::Path| -> Result<Vec<u8>, String> {
                 let bytes = std::fs::read(p)
                     .map_err(|e| format!("failed to read font {}: {}", p.display(), e))?;
@@ -183,6 +189,32 @@ impl FontOverrides {
                     .map_err(|e| format!("invalid font {}: {}", p.display(), e))?;
                 Ok(bytes)
             };
+
+            if stem_norm.contains("alternate") {
+                if stem_norm.ends_with("light") {
+                    out.alt_light = Some(load_checked(&path)?);
+                    matched += 1;
+                } else if stem_norm.ends_with("thin") {
+                    alt_thin = Some(load_checked(&path)?);
+                    matched += 1;
+                } else if stem_norm == "torusalternate" || stem_norm.ends_with("regular") {
+                    out.alt_regular = Some(load_checked(&path)?);
+                    matched += 1;
+                } else if stem_norm.ends_with("semibold") {
+                    out.alt_semibold = Some(load_checked(&path)?);
+                    matched += 1;
+                } else if stem_norm.ends_with("medium") {
+                    alt_medium = Some(load_checked(&path)?);
+                    matched += 1;
+                } else if stem_norm.ends_with("bold") {
+                    out.alt_bold = Some(load_checked(&path)?);
+                    matched += 1;
+                } else if stem_norm.ends_with("heavy") {
+                    alt_heavy = Some(load_checked(&path)?);
+                    matched += 1;
+                }
+                continue;
+            }
 
             if stem_norm == "toruslight" || stem_norm.ends_with("light") {
                 out.light = Some(load_checked(&path)?);
@@ -224,6 +256,15 @@ impl FontOverrides {
         if out.bold.is_none() {
             out.bold = heavy.or_else(|| out.semibold.clone());
         }
+        if out.alt_light.is_none() {
+            out.alt_light = alt_thin;
+        }
+        if out.alt_semibold.is_none() {
+            out.alt_semibold = alt_medium;
+        }
+        if out.alt_bold.is_none() {
+            out.alt_bold = alt_heavy.or_else(|| out.alt_semibold.clone());
+        }
         if out.counter.is_none() {
             out.counter = out.semibold.clone().or_else(|| out.regular.clone());
         }
@@ -234,13 +275,25 @@ impl FontOverrides {
     /// Summary of overridden weights for logging.
     pub fn summary(&self) -> String {
         let mark = |on: bool| if on { "custom" } else { "exo2" };
+        let alt_mark = |explicit: bool, base: bool| {
+            if explicit {
+                "alt-file"
+            } else if base {
+                "ss01/auto"
+            } else {
+                "exo2"
+            }
+        };
         format!(
-            "bold={}, semibold={}, regular={}, light={}, counter={}",
+            "bold={}, semibold={}, regular={}, light={}, alt=[b:{}, sb:{}, r:{}, l:{}]",
             mark(self.bold.is_some()),
             mark(self.semibold.is_some()),
             mark(self.regular.is_some()),
             mark(self.light.is_some()),
-            mark(self.counter.is_some()),
+            alt_mark(self.alt_bold.is_some(), self.bold.is_some()),
+            alt_mark(self.alt_semibold.is_some(), self.semibold.is_some()),
+            alt_mark(self.alt_regular.is_some(), self.regular.is_some()),
+            alt_mark(self.alt_light.is_some(), self.light.is_some()),
         )
     }
 }
@@ -469,11 +522,18 @@ pub fn build_atlas_with_fonts(
     let regular_bytes = font_overrides.and_then(|f| f.regular.as_deref()).unwrap_or(EXO2_REGULAR_FONT);
     let counter_bytes = font_overrides.and_then(|f| f.counter.as_deref()).unwrap_or(semibold_bytes);
 
-    let (mut bold, mut bold_images) = TtfFont::rasterize(bold_bytes, WEIGHT_BOLD);
-    let (mut semibold, mut semibold_images) = TtfFont::rasterize(semibold_bytes, WEIGHT_SEMIBOLD);
-    let (mut light, mut light_images) = TtfFont::rasterize(light_bytes, WEIGHT_LIGHT);
+    let alt_bold_bytes = font_overrides.and_then(|f| f.alt_bold.as_deref());
+    let alt_semibold_bytes = font_overrides.and_then(|f| f.alt_semibold.as_deref());
+    let alt_light_bytes = font_overrides.and_then(|f| f.alt_light.as_deref());
+    let alt_regular_bytes = font_overrides.and_then(|f| f.alt_regular.as_deref());
+
+    let (mut bold, mut bold_images) = TtfFont::rasterize_with_alt(bold_bytes, alt_bold_bytes, WEIGHT_BOLD);
+    let (mut semibold, mut semibold_images) =
+        TtfFont::rasterize_with_alt(semibold_bytes, alt_semibold_bytes, WEIGHT_SEMIBOLD);
+    let (mut light, mut light_images) = TtfFont::rasterize_with_alt(light_bytes, alt_light_bytes, WEIGHT_LIGHT);
     let (mut venera, mut venera_images) = TtfFont::rasterize(VENERA_FONT, WEIGHT_VENERA);
-    let (mut regular, mut regular_images) = TtfFont::rasterize(regular_bytes, WEIGHT_REGULAR);
+    let (mut regular, mut regular_images) =
+        TtfFont::rasterize_with_alt(regular_bytes, alt_regular_bytes, WEIGHT_REGULAR);
 
     let mut images: Vec<(Region, Image)> = Vec::new();
     if let Some(img) = bg_image {
@@ -511,15 +571,15 @@ pub fn build_atlas_with_fonts(
     images.append(&mut venera_images);
     images.append(&mut regular_images);
 
-    // HUD counter digits: rendered from the configured counter font (user Torus
-    // SemiBold when imported, else embedded Exo 2 SemiBold), using osu!lazer's
-    // `argon-counter-*` metrics (240x240 digits/%/x, 52x240 dot).
+    // HUD counter digits: procedural segmented `argon-counter-*` sprites
+    // (`0..=9`, `52x240` dot, `%`, `x`, and `wireframes` at index 13).
     for (n, img) in draw::counter_digit_images(counter_bytes).into_iter().enumerate() {
         let region = match n {
             0..=9 => Region::CounterDigit(b'0' + n as u8),
             10 => Region::CounterDot,
             11 => Region::CounterPercent,
-            _ => Region::CounterX,
+            12 => Region::CounterX,
+            _ => Region::CounterWireframe,
         };
         images.push((region, img));
     }
