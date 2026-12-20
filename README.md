@@ -106,7 +106,7 @@ osu_replay_render map.osu replay.osr --results-only --png-dir out --fps 1 --resu
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--encoder <auto\|hevc-nvenc\|nvenc\|vaapi\|hevc-vaapi\|x264\|x265>` | `auto` | 自动探测：`hevc_nvenc` (p1/CQ30) → `h264_nvenc` (p1/CQ26) → `hevc_vaapi` → `h264_vaapi`（默认 QP24，设备 `/dev/dri/renderD128`）→ `libx264` (superfast/CRF22)。显式 VAAPI 不可用时回退 x264。参考实测（Ryzen 7 5700U 核显，Marisa 带视频 1080p60 完整编码管线 6001 帧）：x264 约 140 fps，H.264 VAAPI 约 146 fps，HEVC VAAPI 约 189 fps（+35%，文件大小与 x264 相当） |
+| `--encoder <auto\|hevc-nvenc\|nvenc\|vaapi\|hevc-vaapi\|x264\|x265>` | `auto` | 自动探测（HEVC 优先）：`hevc_nvenc` (p1/CQ30) → `hevc_vaapi` → `h264_nvenc` (p1/CQ26) → `h264_vaapi`（VAAPI 默认 QP24，设备 `/dev/dri/renderD128`）→ `libx264` (superfast/CRF22)。显式 VAAPI 不可用时回退 x264。参考实测（Ryzen 7 5700U 核显，Marisa 带视频 1080p60 完整编码管线 6001 帧）：x264 约 140 fps，H.264 VAAPI 约 146 fps，HEVC VAAPI 约 189 fps（+35%，文件大小与 x264 相当） |
 | `--preset <name>` | 自动 | NVENC `p1..p7`（默认 `p1`）；x264/x265 `ultrafast..placebo`（默认 `superfast`/`fast`）；VAAPI 数字 compression level（不填用驱动默认） |
 | `--tune <name>` | 自动 | NVENC `hq\|ll\|ull`（默认 `ull`）；x264 `animation\|film\|...`；VAAPI 忽略 |
 | `--cq <n>` | `30` / `26` | NVENC 质量（HEVC 默认 30，H.264 默认 26；如 22 更高画质）；VAAPI 无 `--qp` 时也作 QP |

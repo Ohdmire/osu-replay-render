@@ -11,8 +11,8 @@
 //!                          PP counter (`--hud` alone = on)
 //!   --out <file.mp4>       Pipe frames to ffmpeg and encode (default if given)
 //!   --png-dir <dir>        Write PNG frames to a directory instead
-//!   --encoder <name>       auto (default: hevc-nvenc -> nvenc ->
-//!                          hevc-vaapi -> vaapi -> x264) | x264 | x265 |
+//!   --encoder <name>       auto (default: hevc-nvenc -> hevc-vaapi ->
+//!                          nvenc -> vaapi -> x264) | x264 | x265 |
 //!                          nvenc | hevc-nvenc | vaapi | hevc-vaapi
 //!   --preset <name>        x264/x265 preset, NVENC p1..p7, or VAAPI
 //!                          compression level (auto default: p1 NVENC /
@@ -137,8 +137,8 @@ struct Options {
     /// `None` uses the built-in Argon Pro skin (plain Argon is
     /// deliberately omitted; `"argon"` and `"argon-pro"` both resolve here).
     skin_dir: Option<std::path::PathBuf>,
-    /// auto (default: probe hevc_nvenc, h264_nvenc, hevc_vaapi,
-    /// h264_vaapi, then x264) | x264 | x265 | nvenc | hevc-nvenc |
+    /// auto (default: probe hevc_nvenc, hevc_vaapi, h264_nvenc,
+    /// h264_vaapi, then x264; HEVC before H.264) | x264 | x265 | nvenc | hevc-nvenc |
     /// vaapi | hevc-vaapi.
     encoder: String,
     /// Backward-compatible `--quality`: sets both `crf` and `cq`.
@@ -703,7 +703,7 @@ fn help_text() -> &'static str {
 
 编码（默认即实测最高性价比）:
   --encoder auto|hevc-nvenc|nvenc|vaapi|hevc-vaapi|x264|x265
-                          auto：hevc_nvenc → h264_nvenc → hevc_vaapi → h264_vaapi → x264
+                          auto：hevc_nvenc → hevc_vaapi → h264_nvenc → h264_vaapi → x264（HEVC 优先）
   --preset <name>         NVENC p1..p7（默认 p1，p1 最快 / p7 最清晰）
                           x264 ultrafast..placebo（默认 superfast）
                           VAAPI 数字 compression level（不填用驱动默认）
@@ -1998,7 +1998,8 @@ fn main() {
         None
     };
 
-    // auto: HEVC NVENC -> H.264 NVENC -> HEVC VAAPI -> H.264 VAAPI -> x264.
+    // auto: HEVC NVENC -> HEVC VAAPI -> H.264 NVENC -> H.264 VAAPI -> x264
+    // (all HEVC options before all H.264 options).
     // Each candidate gets a tiny test encode so a listed-but-broken encoder
     // (old driver, missing codec/device) still falls through instead of
     // failing the export. An explicitly requested VAAPI encoder uses the
@@ -2028,10 +2029,10 @@ fn main() {
     let encoder = if auto_pick {
         if probe_encoder("hevc_nvenc", false) {
             "hevc-nvenc"
-        } else if probe_encoder("h264_nvenc", false) {
-            "nvenc"
         } else if probe_encoder("hevc_vaapi", true) {
             "hevc-vaapi"
+        } else if probe_encoder("h264_nvenc", false) {
+            "nvenc"
         } else if probe_encoder("h264_vaapi", true) {
             "vaapi"
         } else {
