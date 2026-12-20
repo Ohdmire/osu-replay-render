@@ -1527,7 +1527,7 @@ fn main() {
         FlMode::Off => game.flashlight = false,
     }
     eprintln!(
-        "player: {} | objects: {} | snapshots: {} | final score: {} (max combo {}) | pp: {} / {} max",
+        "player: {} | objects: {} | snapshots: {} | final score: {} (max combo {}) | pp: {} / {} max | stars: {}",
         game.player,
         game.objects.len(),
         game.snapshots.len(),
@@ -1535,6 +1535,7 @@ fn main() {
         game.final_max_combo,
         if game.pp.is_nan() { "-".to_string() } else { format!("{:.2}", game.pp) },
         if game.pp_max.is_nan() { "-".to_string() } else { format!("{:.2}", game.pp_max) },
+        if game.stars.is_nan() { "-".to_string() } else { format!("{:.2}", game.stars) },
     );
 
     // Resolve optional BGM: explicit file, or the beatmap's own audio
