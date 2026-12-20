@@ -1626,12 +1626,19 @@ fn draw_statistics(game: &GameData, assets: &Assets, m: &Mapper, list: &mut Draw
     // the boxes' own 5px insets alone read as cramped).
     let gap = 8.0;
     let y0 = panel_top;
-    // Bottom row: the difficulty-over-time graph (rosu-pp strains) with
-    // miss markers. Only when the strain data is available.
-    let has_strains = game.strain_speed_pts.len() > 1 || game.strain_reading_pts.len() > 1;
-    let strain_content_h = if has_strains { 110.0 } else { 0.0 };
-    // The graphs row takes whatever the breakdown and strain rows leave.
-    let row2_content = ((panel_h - pb_content_h - strain_content_h) - 2.0 * chrome - if has_strains { chrome + gap } else { 0.0 } - gap)
+    // Bottom row: Hit Error Timeline over a subtle smooth difficulty
+    // silhouette, with Miss / SB markers. Shown whenever UR events or
+    // strain data are available.
+    let has_strains = game.strain_aim_pts.len() > 1
+        || game.strain_speed_pts.len() > 1
+        || game.strain_reading_pts.len() > 1;
+    let has_timeline = !game.ur_events.is_empty() || has_strains;
+    let timeline_content_h = if has_timeline { 122.0 } else { 0.0 };
+    // The graphs row takes whatever the breakdown and timeline rows leave.
+    let row2_content = ((panel_h - pb_content_h - timeline_content_h)
+        - 2.0 * chrome
+        - if has_timeline { chrome + gap } else { 0.0 }
+        - gap)
         .max(200.0);
     // Timing: graph (incl. its axis row) + gap + the two-line table.
     let graph_h = row2_content - 15.0 - 2.0 * row_h;
@@ -1916,94 +1923,39 @@ fn draw_statistics(game: &GameData, assets: &Assets, m: &Mapper, list: &mut Draw
 
 
     // ------------------------------------------------------------------
-    // Bottom row: Difficulty Graph - per-object rosu-pp strain curves
-    // over time from `Difficulty::strains` (aim per-object via the merged
-    // pp-rework-202607 branch), each normalised to its own peak, with a
-    // colour legend and a red x on the time axis at every miss time.
-    // Fixed colours: aim pink-purple, speed blue, reading green.
+    // Bottom row: Hit Error Timeline - per-hit timing offset scatter
+    // over time (`game.ur_events`, converted back to beatmap-clock ms to
+    // match `Timing Distribution` and `game.hit_windows`), overlaid on a
+    // subtle smooth combined difficulty silhouette, with Miss/SB markers.
     // ------------------------------------------------------------------
-    let aim_pts = &game.strain_aim_pts;
-    let speed_pts = &game.strain_speed_pts;
-    let reading_pts = &game.strain_reading_pts;
-    if aim_pts.len() > 1 || speed_pts.len() > 1 || reading_pts.len() > 1 {
+    if has_timeline {
+        let aim_pts = &game.strain_aim_pts;
+        let speed_pts = &game.strain_speed_pts;
+        let reading_pts = &game.strain_reading_pts;
         let y3 = y2 + row2_content + chrome + gap;
-        let (d_area, d_size) = stat_item_box(list, m, left, y3, content_w, strain_content_h, "Difficulty Graph", assets);
-        // The time axis starts at the FIRST strain point: the map's intro
-        // lead-in (no objects, no strain) is cut, and the curve begins at
-        // the plot's left edge instead of wedging back to the origin.
-        let t0 = aim_pts
-            .first()
-            .or(speed_pts.first())
-            .or(reading_pts.first())
-            .map(|&(t, _)| t)
-            .unwrap_or(0.0);
-        let last_end = game
-            .objects
-            .last()
-            .map(|o| o.end_time)
-            .filter(|t| *t > t0)
-            .unwrap_or_else(|| {
-                aim_pts
-                    .last()
-                    .or(speed_pts.last())
-                    .or(reading_pts.last())
-                    .map(|&(t, _)| t)
-                    .unwrap_or(t0 + 1.0)
-            });
-        // Headroom above the curve + the strip below the axis where the
-        // miss x-marks live.
-        let top_pad = 12.0;
-        let x_strip = 15.0;
-        let plot_h = strain_content_h - top_pad - x_strip;
-        let gx0 = d_area[0];
-        let gw = d_size[0];
-        let base_y = d_area[1] + top_pad + plot_h;
-        let x_at = |t: f64| -> f32 { (((t - t0) / (last_end - t0)).clamp(0.0, 1.0) * gw as f64) as f32 };
-        let aim_colour = Colour::from_hex(0xE066FF);
-        let speed_colour = Colour::from_hex(0x66CCFF);
-        let reading_colour = Colour::from_hex(0x66FF66);
+        let (d_area, d_size) = stat_item_box(list, m, left, y3, content_w, timeline_content_h, "Hit Error Timeline", assets);
 
-        // One curve line per skill, each normalised to its own peak: the
-        // skills' strain magnitudes are not comparable - the shapes (when
-        // difficulty spikes) are the point, the legend explains the
-        // colours.
-        let mut draw_curve = |pts: &[(f64, f64)], colour: Colour| {
-            let max_v = pts.iter().map(|p| p.1).fold(0.0f64, f64::max).max(1e-9);
-            let mut line: Vec<[f32; 2]> = Vec::with_capacity(pts.len());
-            for &(t, v) in pts.iter() {
-                line.push([(gx0 + x_at(t)) * s, (base_y - (v / max_v) as f32 * plot_h) * s]);
-            }
-            list.stroke_band(&line, 1.3 * s, 0.0, colour, colour, 1.0);
-        };
-        if !aim_pts.is_empty() {
-            draw_curve(aim_pts, aim_colour);
+        // Header-row right-aligned inline legend.
+        let legend_y = (y3 + 21.0) * s;
+        let legend_font = 10.5;
+        let diff_col = Colour::from_hex(0x8FA8C8);
+        let miss_colour = Colour::from_hex(0xED1121);
+        let sb_colour = Colour::from_hex(0xFFAA33);
+        let mut items: Vec<(&str, Colour, u8)> = Vec::new(); // kind: 0=bar, 1=dot, 2=cross, 3=diamond
+        if has_strains {
+            items.push(("DIFF", diff_col.opacity(0.55), 0));
         }
-        draw_curve(speed_pts, speed_colour);
-        draw_curve(reading_pts, reading_colour);
-
-        // Legend: colour swatch + label per curve, stacked top-left
-        // inside the plot (aim only listed when the strain data
-        // supplied it).
-        let legend_x = gx0 + 8.0;
-        let legend_font = 11.0;
-        let legend_items: [(&str, Colour); 3] = [
-            ("AIM", aim_colour),
-            ("SPEED", speed_colour),
-            ("READING", reading_colour),
-        ];
-        for (i, (label, colour)) in legend_items
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != 0 || !aim_pts.is_empty())
-        {
-            let ly = d_area[1] + top_pad + 9.0 + i as f32 * 14.0;
-            list.capsule(
-                [legend_x * s, ly * s],
-                [(legend_x + 12.0) * s, ly * s],
-                2.5 * s,
-                *colour,
-                Blend::Alpha,
-            );
+        items.push(("300", colour_for_hit_result(HitResult::Great), 1));
+        items.push(("100", colour_for_hit_result(HitResult::Ok), 1));
+        items.push(("50", colour_for_hit_result(HitResult::Meh), 1));
+        if !game.full_miss_times.is_empty() {
+            items.push(("MISS", miss_colour, 2));
+        }
+        if !game.slider_break_times.is_empty() {
+            items.push(("SB", sb_colour, 3));
+        }
+        let mut rx = left + content_w - 16.0;
+        for &(label, col, kind) in items.iter().rev() {
             let lw = ttf_measure(assets.semibold, label, legend_font, 0.0).0;
             draw_ttf_text(
                 list,
@@ -2011,50 +1963,266 @@ fn draw_statistics(game: &GameData, assets: &Assets, m: &Mapper, list: &mut Draw
                 assets.semibold,
                 false,
                 label,
-                [(legend_x + 16.0 + lw * 0.5) * s, ly * s],
+                [(rx - lw * 0.5) * s, legend_y],
                 legend_font * s,
-                *colour,
+                col.opacity(col.a.max(0.85)),
+                0.0,
+                Blend::Alpha,
+            );
+            let ix = (rx - lw - 7.5) * s;
+            match kind {
+                0 => {
+                    list.rounded_rect(
+                        [ix - 2.0 * s, legend_y],
+                        [10.0 * s, 5.0 * s],
+                        1.5 * s,
+                        col,
+                        col,
+                        Blend::Alpha,
+                    );
+                }
+                1 => {
+                    list.disc([ix, legend_y], 3.0 * s, col, col, Blend::Alpha);
+                }
+                2 => {
+                    for rot in [45.0f32, -45.0] {
+                        let (sn, cs) = rot.to_radians().sin_cos();
+                        let e = 3.2 * s;
+                        list.capsule(
+                            [ix - cs * e, legend_y - sn * e],
+                            [ix + cs * e, legend_y + sn * e],
+                            0.95 * s,
+                            col,
+                            Blend::Alpha,
+                        );
+                    }
+                }
+                _ => {
+                    let r = 3.2 * s;
+                    list.quad_gradient(
+                        &[[ix, legend_y - r], [ix + r, legend_y], [ix, legend_y + r], [ix - r, legend_y]],
+                        [col; 4],
+                        Blend::Alpha,
+                    );
+                }
+            }
+            rx -= lw + (if kind == 0 { 24.0 } else { 20.0 });
+        }
+
+        // Plot geometry (reserve left strip for Y-axis labels).
+        let left_axis_w = 34.0;
+        let gx0 = d_area[0] + left_axis_w;
+        let gw = (d_size[0] - left_axis_w - 4.0).max(40.0);
+        let top_pad = 6.0;
+        let x_strip = 14.0;
+        let plot_h = (timeline_content_h - top_pad - x_strip).max(40.0);
+        let plot_top = d_area[1] + top_pad;
+        let plot_bot = plot_top + plot_h;
+        let center_y = plot_top + plot_h * 0.5;
+
+        // Unified time span covering objects, UR events, and strain points.
+        let mut t0 = game
+            .objects
+            .first()
+            .map(|o| o.start_time)
+            .unwrap_or(f64::INFINITY);
+        let mut t1 = game
+            .objects
+            .last()
+            .map(|o| o.end_time)
+            .unwrap_or(f64::NEG_INFINITY);
+        for e in &game.ur_events {
+            t0 = t0.min(e.time);
+            t1 = t1.max(e.time);
+        }
+        for pts in [aim_pts.as_slice(), speed_pts.as_slice(), reading_pts.as_slice()] {
+            if let Some(&(t, _)) = pts.first() {
+                t0 = t0.min(t);
+            }
+            if let Some(&(t, _)) = pts.last() {
+                t1 = t1.max(t);
+            }
+        }
+        if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+            t0 = 0.0;
+            t1 = 1.0;
+        }
+        let span = (t1 - t0).max(1.0);
+        let x_at = |t: f64| -> f32 { (((t - t0) / span).clamp(0.0, 1.0) * gw as f64) as f32 };
+
+        // Y-axis scale in beatmap-clock ms (matching Timing Distribution).
+        let rate = game.rate.max(1e-6);
+        let max_obs = game
+            .ur_events
+            .iter()
+            .map(|e| (e.offset * rate).abs())
+            .fold(0.0f64, f64::max);
+        let great_w = game.hit_windows.0.max(15.0);
+        let y_max = ((max_obs.max(great_w * 1.2) / 10.0).ceil() * 10.0).clamp(30.0, 200.0);
+        let y_at = |ms: f64| -> f32 {
+            center_y - ((ms / y_max).clamp(-1.0, 1.0) as f32) * (plot_h * 0.5)
+        };
+
+        // Layer 1 (Back): subtle smooth combined difficulty silhouette.
+        if has_strains {
+            const N: usize = 96;
+            let mut weighted = [0.0f32; N];
+            let mut weights = [0.0f32; N];
+            let accumulate = |pts: &[(f64, f64)], weight: f32, out: &mut [f32; N], w_out: &mut [f32; N]| {
+                let max_v = pts.iter().map(|p| p.1).fold(0.0f64, f64::max);
+                if max_v <= 1e-9 {
+                    return;
+                }
+                let mut local = [0.0f32; N];
+                for &(t, v) in pts {
+                    let u = ((t - t0) / span).clamp(0.0, 1.0);
+                    let b = ((u * N as f64) as usize).min(N - 1);
+                    local[b] = local[b].max((v / max_v) as f32);
+                }
+                for i in 0..N {
+                    if local[i] > 0.0 {
+                        out[i] += local[i] * weight;
+                        w_out[i] += weight;
+                    }
+                }
+            };
+            accumulate(aim_pts, 0.55, &mut weighted, &mut weights);
+            accumulate(speed_pts, 0.45, &mut weighted, &mut weights);
+            accumulate(reading_pts, 0.25, &mut weighted, &mut weights);
+            let mut bins = [0.0f32; N];
+            for i in 0..N {
+                if weights[i] > 0.0 {
+                    bins[i] = weighted[i] / weights[i];
+                }
+            }
+            for _ in 0..2 {
+                let prev = bins;
+                for i in 0..N {
+                    let l = prev[i.saturating_sub(1)];
+                    let c = prev[i];
+                    let r = prev[(i + 1).min(N - 1)];
+                    bins[i] = 0.25 * l + 0.5 * c + 0.25 * r;
+                }
+            }
+            let max_b = bins.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+            let top_fill = diff_col.opacity(0.18);
+            let bot_fill = diff_col.opacity(0.02);
+            let sil_h = plot_h * 0.90;
+            let mut contour: Vec<[f32; 2]> = Vec::with_capacity(N);
+            for i in 0..N {
+                let u = i as f32 / (N - 1) as f32;
+                let px = (gx0 + u * gw) * s;
+                let py = (plot_bot - (bins[i] / max_b).clamp(0.0, 1.0) * sil_h) * s;
+                contour.push([px, py]);
+            }
+            let base_px = plot_bot * s;
+            for i in 0..(N - 1) {
+                let p0 = contour[i];
+                let p1 = contour[i + 1];
+                list.quad_gradient(
+                    &[p0, p1, [p1[0], base_px], [p0[0], base_px]],
+                    [top_fill, top_fill, bot_fill, bot_fill],
+                    Blend::Alpha,
+                );
+            }
+            let contour_col = Colour::from_hex(0xA8C8E8).opacity(0.32);
+            list.stroke_band(&contour, 1.15 * s, 0.0, contour_col, contour_col, 1.0);
+        }
+
+        // Layer 2: ±great reference band, 0ms centerline, baseline, and Y-axis ticks.
+        if great_w < y_max * 0.96 {
+            let gy_top = y_at(great_w) * s;
+            let gy_bot = y_at(-great_w) * s;
+            let x0_px = gx0 * s;
+            let x1_px = (gx0 + gw) * s;
+            let band_col = Colour::from_hex(0x66CCFF).opacity(0.05);
+            list.quad_gradient(
+                &[[x0_px, gy_top], [x1_px, gy_top], [x1_px, gy_bot], [x0_px, gy_bot]],
+                [band_col; 4],
+                Blend::Alpha,
+            );
+            let edge_col = Colour::from_hex(0x66CCFF).opacity(0.16);
+            list.capsule([x0_px, gy_top], [x1_px, gy_top], 0.6 * s, edge_col, Blend::Alpha);
+            list.capsule([x0_px, gy_bot], [x1_px, gy_bot], 0.6 * s, edge_col, Blend::Alpha);
+        }
+        list.capsule(
+            [gx0 * s, center_y * s],
+            [(gx0 + gw) * s, center_y * s],
+            0.8 * s,
+            Colour::WHITE.opacity(0.32),
+            Blend::Alpha,
+        );
+        list.capsule(
+            [gx0 * s, plot_bot * s],
+            [(gx0 + gw) * s, plot_bot * s],
+            0.6 * s,
+            Colour::WHITE.opacity(0.18),
+            Blend::Alpha,
+        );
+
+        let axis_font = 10.5;
+        let ticks: [(String, f32, f32); 3] = [
+            (format!("+{}", y_max as i64), plot_top + 4.0, 0.55),
+            ("0".to_string(), center_y, 0.85),
+            (format!("-{}", y_max as i64), plot_bot - 4.0, 0.55),
+        ];
+        for (lbl, ly, alpha) in ticks {
+            let lw = ttf_measure(assets.semibold, &lbl, axis_font, 0.0).0;
+            draw_ttf_text(
+                list,
+                assets.atlas,
+                assets.semibold,
+                false,
+                &lbl,
+                [(gx0 - 6.0 - lw * 0.5) * s, ly * s],
+                axis_font * s,
+                Colour::WHITE.opacity(alpha),
                 0.0,
                 Blend::Alpha,
             );
         }
 
-        // Baseline.
-        list.capsule(
-            [gx0 * s, base_y * s],
-            [(gx0 + gw) * s, base_y * s],
-            0.7 * s,
-            Colour::WHITE.opacity(0.25),
-            Blend::Alpha,
-        );
+        // Layer 3: Hit error scatter dots (2 passes so 100/50 sit on top of 300).
+        for e in &game.ur_events {
+            if matches!(e.result, HitResult::Ok | HitResult::Good | HitResult::Meh) {
+                continue;
+            }
+            let px = (gx0 + x_at(e.time)) * s;
+            let py = y_at(e.offset * rate) * s;
+            let col = colour_for_hit_result(e.result).opacity(0.80);
+            list.disc([px, py], 1.85 * s, col, col, Blend::Alpha);
+        }
+        for e in &game.ur_events {
+            if !matches!(e.result, HitResult::Ok | HitResult::Good | HitResult::Meh) {
+                continue;
+            }
+            let px = (gx0 + x_at(e.time)) * s;
+            let py = y_at(e.offset * rate) * s;
+            let col = colour_for_hit_result(e.result).opacity(0.96);
+            list.disc([px, py], 2.35 * s, col, col, Blend::Alpha);
+        }
 
-        // Miss & SB markers: vertical dashed lines + bottom markers
-        // (`#ED1121` x for `full_miss_times`, `#FFAA33` diamond for `slider_break_times`).
+        // Layer 4 (Top): Miss & SB markers.
         let draw_marker_line = |list: &mut DrawList, mx: f32, line_col: Colour| {
-            let (dash, gap) = (5.0 * s, 4.0 * s);
-            let mut y = (base_y - plot_h) * s;
-            let base_px = base_y * s;
+            let (dash, dgap) = (5.0 * s, 4.0 * s);
+            let mut y = plot_top * s;
+            let base_px = plot_bot * s;
             while y < base_px {
                 let y2 = (y + dash).min(base_px);
-                list.capsule(
-                    [mx, y + dash * 0.5],
-                    [mx, y2 - dash * 0.5],
-                    0.8 * s,
-                    line_col,
-                    Blend::Alpha,
-                );
-                y += dash + gap;
+                if y2 > y + 0.5 {
+                    list.capsule([mx, y], [mx, y2], 0.8 * s, line_col, Blend::Alpha);
+                }
+                y += dash + dgap;
             }
         };
 
-        let sb_colour = Colour::from_hex(0xFFAA33);
         for &t in &game.slider_break_times {
-            if t < t0 || t > last_end {
+            if t < t0 || t > t1 {
                 continue;
             }
             let mx = (gx0 + x_at(t)) * s;
-            draw_marker_line(list, mx, sb_colour.opacity(0.45));
-            let my = base_y * s + 7.5 * s;
+            draw_marker_line(list, mx, sb_colour.opacity(0.50));
+            let my = (plot_bot + 7.5) * s;
             let r = 4.2 * s;
             list.quad_gradient(
                 &[[mx, my - r], [mx + r, my], [mx, my + r], [mx - r, my]],
@@ -2063,14 +2231,13 @@ fn draw_statistics(game: &GameData, assets: &Assets, m: &Mapper, list: &mut Draw
             );
         }
 
-        let miss_colour = Colour::from_hex(0xED1121);
         for &t in &game.full_miss_times {
-            if t < t0 || t > last_end {
+            if t < t0 || t > t1 {
                 continue;
             }
             let mx = (gx0 + x_at(t)) * s;
-            draw_marker_line(list, mx, Colour::from_hex(0x9E9E9E).opacity(0.75));
-            let my = base_y * s + 7.5 * s;
+            draw_marker_line(list, mx, miss_colour.opacity(0.55));
+            let my = (plot_bot + 7.5) * s;
             for rot in [45.0f32, -45.0] {
                 let (sn, cs) = rot.to_radians().sin_cos();
                 let e = 4.5 * s;
