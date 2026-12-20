@@ -1953,7 +1953,7 @@ pub fn render_track_wav(
     mixer_gain: f32,
     skin: &dyn crate::skin::Skin,
 ) -> Vec<u8> {
-    render_track(game, data, t0, wall_secs, wall_secs, rate, bus_gain, mixer_gain, 1.0, WavEncoding::Pcm16SoftLimit, skin, None)
+    render_track(game, data, t0, 0.0, wall_secs, wall_secs, rate, bus_gain, mixer_gain, 1.0, WavEncoding::Pcm16SoftLimit, skin, None)
 }
 
 /// [`render_track_wav`] with the beatmap-local sample layer enabled: the
@@ -1970,7 +1970,7 @@ pub fn render_track_wav_with_beatmap(
     skin: &dyn crate::skin::Skin,
     beatmap: Option<&dyn BeatmapSampleStore>,
 ) -> Vec<u8> {
-    render_track(game, data, t0, wall_secs, wall_secs, rate, bus_gain, mixer_gain, 1.0, WavEncoding::Pcm16SoftLimit, skin, beatmap)
+    render_track(game, data, t0, 0.0, wall_secs, wall_secs, rate, bus_gain, mixer_gain, 1.0, WavEncoding::Pcm16SoftLimit, skin, beatmap)
 }
 
 /// Export-grade IEEE 32-bit float linear WAV with separate `gameplay_secs`
@@ -1994,6 +1994,41 @@ pub fn render_track_wav_f32_with_beatmap(
         game,
         data,
         t0,
+        0.0,
+        gameplay_secs,
+        wall_secs,
+        rate,
+        effect_gain,
+        mixer_gain,
+        1.0,
+        WavEncoding::Float32Linear,
+        skin,
+        beatmap,
+    )
+}
+
+/// [`render_track_wav_f32_with_beatmap`] with a leading `intro_secs` silence
+/// offset so gameplay hitsounds align with the video after a prepended
+/// Showcase Intro.
+#[allow(clippy::too_many_arguments)]
+pub fn render_track_wav_f32_with_intro(
+    game: &GameData,
+    data: &SampleData,
+    t0: f64,
+    intro_secs: f64,
+    gameplay_secs: f64,
+    wall_secs: f64,
+    rate: f64,
+    effect_gain: f32,
+    mixer_gain: f32,
+    skin: &dyn crate::skin::Skin,
+    beatmap: Option<&dyn BeatmapSampleStore>,
+) -> Vec<u8> {
+    render_track(
+        game,
+        data,
+        t0,
+        intro_secs,
         gameplay_secs,
         wall_secs,
         rate,
@@ -2024,7 +2059,7 @@ pub fn render_track_wav_linear(
     mixer_gain: f32,
     skin: &dyn crate::skin::Skin,
 ) -> Vec<u8> {
-    render_track(game, data, t0, wall_secs, wall_secs, rate, 1.0, mixer_gain, scale, WavEncoding::Pcm16Linear, skin, None)
+    render_track(game, data, t0, 0.0, wall_secs, wall_secs, rate, 1.0, mixer_gain, scale, WavEncoding::Pcm16Linear, skin, None)
 }
 
 /// [`render_track_wav_linear`] with the beatmap-local sample layer
@@ -2040,7 +2075,7 @@ pub fn render_track_wav_linear_with_beatmap(
     skin: &dyn crate::skin::Skin,
     beatmap: Option<&dyn BeatmapSampleStore>,
 ) -> Vec<u8> {
-    render_track(game, data, t0, wall_secs, wall_secs, rate, 1.0, mixer_gain, scale, WavEncoding::Pcm16Linear, skin, beatmap)
+    render_track(game, data, t0, 0.0, wall_secs, wall_secs, rate, 1.0, mixer_gain, scale, WavEncoding::Pcm16Linear, skin, beatmap)
 }
 
 /// One `PlaySamples` burst for storyboard `HitSound` triggers.
@@ -2155,6 +2190,7 @@ fn render_track(
     game: &GameData,
     data: &SampleData,
     t0: f64,
+    intro_secs: f64,
     gameplay_secs: f64,
     wall_secs: f64,
     rate: f64,
@@ -2165,71 +2201,74 @@ fn render_track(
     skin: &dyn crate::skin::Skin,
     beatmap: Option<&dyn BeatmapSampleStore>,
 ) -> Vec<u8> {
-    let t_map_end = t0 + gameplay_secs.max(0.0) * rate * 1000.0;
-    let mut resolver = SampleResolver::with_beatmap(skin, beatmap);
-    let placements = build_placements(game, &data, t0, t_map_end, &mut resolver);
-    if std::env::var("HITSOUND_DEBUG").is_ok() {
-        eprintln!("hitsound debug: parsed {} objects (game {}), {} points, {} placements in [{},{}]",
-            data.objects.len(), game.objects.len(), data.points.len(), placements.len(), t0, t_map_end);
-    }
-
     let total = (wall_secs.max(0.0) * SAMPLE_RATE as f64).round() as usize;
     let mut buf = vec![0.0f32; total * 2];
+    let intro_samples = (intro_secs.max(0.0) * SAMPLE_RATE as f64).round() as usize;
+    let slice_start = (intro_samples * 2).min(buf.len());
+    let mut resolver = SampleResolver::with_beatmap(skin, beatmap);
 
-    // Resolve every placement first: the concurrency cap needs each voice's
-    // natural length before anything is mixed. Each distinct slot decodes once;
-    // a sample that fails to decode warns once and drops only its own
-    // placements (a silent `continue` used to hide a 24-bit asset mismatch).
-    //
-    // osu!lazer volume routing (`Skin.cs:94,193` + `AudioManager.cs:323-332` +
-    // `DrawableRuleset.cs:201-202`):
-    // - Gameplay hitsounds (`IsHitsound == true`, inside `gameplayMixer`) use
-    //   `GetSampleStore(applyGlobalAdjustments: false)`, so they BYPASS
-    //   `VolumeEffect` and receive ONLY `HitsoundVolume` (`mixer_gain`) here
-    //   (plus `VolumeUniversal` in ffmpeg).
-    // - Non-hitsound gameplay effects (`combobreak`, `IsHitsound == false`,
-    //   outside `gameplayMixer`) use `applyGlobalAdjustments: true`, receiving
-    //   ONLY `VolumeEffect` (`effect_gain`) here (plus `VolumeUniversal`).
-    let mut voices: Vec<MixVoice> = Vec::with_capacity(placements.len());
-    for p in &placements {
-        let Some(clip) = resolver.clip(&p.sample) else {
-            continue;
-        };
-        let volume = p.sample.volume.max(MINIMUM_SAMPLE_VOLUME) as f32 / 100.0;
-        let channel_gain = if p.sample.bypasses_gameplay_mixer() { effect_gain } else { mixer_gain };
-        let bal = balance(p.x) as f32;
-        let gl = volume * channel_gain * (1.0 - bal.max(0.0));
-        let gr = volume * channel_gain * (1.0 - (-bal).max(0.0));
-        let start = (p.time - t0) / rate / 1000.0;
-        let until = p.until.map(|u| (u - t0) / rate / 1000.0);
-        voices.push(MixVoice {
-            key: Arc::as_ptr(&clip) as usize,
-            clip,
-            start,
-            until,
-            gl,
-            gr,
-            owner: p.sample.single_instance_owner(),
-        });
-    }
-    let loop_tiles = voices.iter().filter(|v| v.until.is_some()).count();
-    limit_voices(&mut voices);
-    if std::env::var("HITSOUND_DEBUG").is_ok() {
-        let cut = voices.iter().filter(|v| v.until.is_some()).count();
-        eprintln!(
-            "hitsound debug: {} voices, {} loop tiles, {} cut by the concurrency limit",
-            voices.len(),
-            loop_tiles,
-            cut.saturating_sub(loop_tiles),
-        );
-    }
-    for v in &voices {
-        place(&mut buf, &v.clip, v.start, v.gl, v.gr, v.until);
-    }
+    let placements = if gameplay_secs > 0.0 {
+        let t_map_end = t0 + gameplay_secs * rate * 1000.0;
+        let placements = build_placements(game, &data, t0, t_map_end, &mut resolver);
+        if std::env::var("HITSOUND_DEBUG").is_ok() {
+            eprintln!("hitsound debug: parsed {} objects (game {}), {} points, {} placements in [{},{}]",
+                data.objects.len(), game.objects.len(), data.points.len(), placements.len(), t0, t_map_end);
+        }
 
-    // The spinner spinning loops (pitch-modulated, phase-accumulator
-    // synthesis — see `render_spin_loops`), gated to the gameplay window.
-    if gameplay_secs > 0.0 {
+        // Resolve every placement first: the concurrency cap needs each voice's
+        // natural length before anything is mixed. Each distinct slot decodes once;
+        // a sample that fails to decode warns once and drops only its own
+        // placements (a silent `continue` used to hide a 24-bit asset mismatch).
+        //
+        // osu!lazer volume routing (`Skin.cs:94,193` + `AudioManager.cs:323-332` +
+        // `DrawableRuleset.cs:201-202`):
+        // - Gameplay hitsounds (`IsHitsound == true`, inside `gameplayMixer`) use
+        //   `GetSampleStore(applyGlobalAdjustments: false)`, so they BYPASS
+        //   `VolumeEffect` and receive ONLY `HitsoundVolume` (`mixer_gain`) here
+        //   (plus `VolumeUniversal` in ffmpeg).
+        // - Non-hitsound gameplay effects (`combobreak`, `IsHitsound == false`,
+        //   outside `gameplayMixer`) use `applyGlobalAdjustments: true`, receiving
+        //   ONLY `VolumeEffect` (`effect_gain`) here (plus `VolumeUniversal`).
+        let mut voices: Vec<MixVoice> = Vec::with_capacity(placements.len());
+        for p in &placements {
+            let Some(clip) = resolver.clip(&p.sample) else {
+                continue;
+            };
+            let volume = p.sample.volume.max(MINIMUM_SAMPLE_VOLUME) as f32 / 100.0;
+            let channel_gain = if p.sample.bypasses_gameplay_mixer() { effect_gain } else { mixer_gain };
+            let bal = balance(p.x) as f32;
+            let gl = volume * channel_gain * (1.0 - bal.max(0.0));
+            let gr = volume * channel_gain * (1.0 - (-bal).max(0.0));
+            let start = (p.time - t0) / rate / 1000.0;
+            let until = p.until.map(|u| (u - t0) / rate / 1000.0);
+            voices.push(MixVoice {
+                key: Arc::as_ptr(&clip) as usize,
+                clip,
+                start,
+                until,
+                gl,
+                gr,
+                owner: p.sample.single_instance_owner(),
+            });
+        }
+        let loop_tiles = voices.iter().filter(|v| v.until.is_some()).count();
+        limit_voices(&mut voices);
+        if std::env::var("HITSOUND_DEBUG").is_ok() {
+            let cut = voices.iter().filter(|v| v.until.is_some()).count();
+            eprintln!(
+                "hitsound debug: {} voices, {} loop tiles, {} cut by the concurrency limit",
+                voices.len(),
+                loop_tiles,
+                cut.saturating_sub(loop_tiles),
+            );
+        }
+        let gameplay_buf = &mut buf[slice_start..];
+        for v in &voices {
+            place(gameplay_buf, &v.clip, v.start, v.gl, v.gr, v.until);
+        }
+
+        // The spinner spinning loops (pitch-modulated, phase-accumulator
+        // synthesis — see `render_spin_loops`), gated to the gameplay window.
         let mut loops = collect_spin_loops(game, &data);
         for lp in &mut loops {
             lp.runs.retain(|&(a, _)| a <= t_map_end);
@@ -2251,8 +2290,12 @@ fn render_track(
                 );
             }
         }
-        render_spin_loops(&mut buf, &loops, &mut resolver, t0, rate, mixer_gain);
-    }
+        render_spin_loops(gameplay_buf, &loops, &mut resolver, t0, rate, mixer_gain);
+
+        placements
+    } else {
+        Vec::new()
+    };
 
     // Uniform PCM headroom scaling (used by `render_track_wav_linear*`; 1.0
     // on normal exports).

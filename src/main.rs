@@ -1957,22 +1957,24 @@ fn main() {
     // times), on the export's wall timeline so it muxes 1:1 with the
     // video. Written as a temp WAV, mixed into the output in the second
     // pass below.
+    let intro_wall_secs = intro_frames as f64 / opts.fps;
     let hits_path: Option<String> = if opts.hitsounds && opts.out.is_some() {
         let t0 = frame_times[0];
         let wall_secs = frame_times.len() as f64 / opts.fps;
-        let gameplay_frames = if opts.results_only {
+        let gameplay_frames = if opts.results_only || opts.intro_only {
             0
         } else {
-            frame_times.len().saturating_sub(results_frames)
+            frame_times.len().saturating_sub(intro_frames + results_frames)
         };
         let gameplay_secs = gameplay_frames as f64 / opts.fps;
         // 谱面自带采样层(LegacyBeatmapSkin):谱面集目录内文件优先于
         // 皮肤,custom sample bank 索引决定参与与否(lazer 同款链)。
         let beatmap_store = hitsound::DirectorySampleStore::new(&map_dir);
-        let wav = hitsound::render_track_wav_f32_with_beatmap(
+        let wav = hitsound::render_track_wav_f32_with_intro(
             &game,
             &game.sample_data,
             t0,
+            intro_wall_secs,
             gameplay_secs,
             wall_secs,
             game.rate,
@@ -1983,17 +1985,22 @@ fn main() {
         );
         let p = format!("{}.hits.wav", opts.out.as_ref().unwrap());
         std::fs::write(&p, wav).unwrap_or_else(|e| panic!("write {}: {}", p, e));
-        eprintln!(
-            "hitsounds: {} ({}, {:.1}s gameplay / {:.1}s total)",
-            p,
-            if resolved_skin.is_legacy() {
-                "beatmap/user skin mixed with ArgonPro"
-            } else {
-                "beatmap samples + ArgonPro"
-            },
-            gameplay_secs,
-            wall_secs
-        );
+        let kind = if resolved_skin.is_legacy() {
+            "beatmap/user skin mixed with ArgonPro"
+        } else {
+            "beatmap samples + ArgonPro"
+        };
+        if intro_frames > 0 {
+            eprintln!(
+                "hitsounds: {} ({kind}, {:.1}s intro + {:.1}s gameplay / {:.1}s total)",
+                p, intro_wall_secs, gameplay_secs, wall_secs
+            );
+        } else {
+            eprintln!(
+                "hitsounds: {} ({kind}, {:.1}s gameplay / {:.1}s total)",
+                p, gameplay_secs, wall_secs
+            );
+        }
         Some(p)
     } else {
         None
@@ -2305,11 +2312,13 @@ fn main() {
         let tb = std::time::Instant::now();
         // Storyboard composites first: the atlas copies are queue-ordered
         // ahead of the scene submission below.
-        if let Some(sb) = &mut sb_layer {
-            let bright = crate::scene::effective_brightness(sb_dim, state.break_lighten, &game, ft);
-            sb.set_dim(bright);
-            sb.set_passing(game::health_at(&game, ft) >= 0.5);
-            sb.render(ft as f32, &mut renderer, &atlas);
+        if n >= intro_frames {
+            if let Some(sb) = &mut sb_layer {
+                let bright = crate::scene::effective_brightness(sb_dim, state.break_lighten, &game, ft);
+                sb.set_dim(bright);
+                sb.set_passing(game::health_at(&game, ft) >= 0.5);
+                sb.render(ft as f32, &mut renderer, &atlas);
+            }
         }
         if opts.render_only {
             renderer.render_submit_only(&list, osu_replay_render::CLEAR);
@@ -2400,9 +2409,21 @@ fn main() {
             let rate = game.rate;
             let first = frame_times.first().map(|t| *t).unwrap_or(0.0);
             let seek_ms = first - offset * rate;
+            let intro_delay_map_ms = intro_wall_secs * 1000.0 * rate;
             let tmp = format!("{}.video.tmp.mp4", out);
             if let Some(audio) = &audio_path {
-                eprintln!("muxing audio: {} (offset {}ms, rate {}, file start {}ms)", audio, offset, rate, seek_ms.max(0.0));
+                if intro_frames > 0 {
+                    eprintln!(
+                        "muxing audio: {} (offset {}ms, rate {}, file start {}ms, intro delay {:.3}s)",
+                        audio,
+                        offset,
+                        rate,
+                        seek_ms.max(0.0),
+                        intro_wall_secs
+                    );
+                } else {
+                    eprintln!("muxing audio: {} (offset {}ms, rate {}, file start {}ms)", audio, offset, rate, seek_ms.max(0.0));
+                }
             }
             let mut cmd = std::process::Command::new("ffmpeg");
             cmd.arg("-y")
@@ -2415,15 +2436,23 @@ fn main() {
                 }
                 if seek_ms >= 0.0 {
                     cmd.arg("-ss").arg(format!("{:.3}", seek_ms / 1000.0));
+                    if intro_delay_map_ms > 0.5 {
+                        // Delay BGM past the prepended Showcase Intro. Kept
+                        // BEFORE atempo/asetrate (in map ms) so rate scaling
+                        // compresses it to exact `intro_wall_secs` wall time.
+                        bgm_filters.push(format!("adelay={}:all=1", intro_delay_map_ms.round() as i64));
+                    }
                 } else {
                     // Negative file position: pad silence so the music
                     // begins exactly when the replay clock reaches the
-                    // offset. The delay is inserted on the file (map)
-                    // timeline and must be pushed BEFORE atempo, which
-                    // compresses it to -seek/rate wall ms; atempo ahead
-                    // of adelay stalls the graph's inter-stream sync
-                    // under -shortest (ffmpeg 9) and mangles the mux.
-                    bgm_filters.push(format!("adelay={}:all=1", (-seek_ms).round() as i64));
+                    // offset (plus any prepended Showcase Intro). The delay
+                    // is inserted on the file (map) timeline and must be
+                    // pushed BEFORE atempo, which compresses it to exact
+                    // wall ms; atempo ahead of adelay stalls the graph's
+                    // inter-stream sync under -shortest (ffmpeg 9) and
+                    // mangles the mux.
+                    let total_delay_map_ms = (-seek_ms) + intro_delay_map_ms;
+                    bgm_filters.push(format!("adelay={}:all=1", total_delay_map_ms.round() as i64));
                 }
                 if (rate - 1.0).abs() > 1e-9 {
                     if game.nightcore {
