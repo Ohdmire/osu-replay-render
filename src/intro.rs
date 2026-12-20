@@ -534,7 +534,7 @@ pub fn draw_intro(
     let px1 = px0 + center_w;
     let rx0 = px1 + gap;
 
-    // --- 2A. LEFT CARD: PLAYER AVATAR + NAME + MODS (or NO MOD · NM) ---
+    // --- 2A. LEFT CARD: PLAYER AVATAR + NAME + MODS (or NO MOD) ---
     let l_a = if spec.static_poster {
         1.0f32
     } else {
@@ -664,7 +664,7 @@ pub fn draw_intro(
                 assets,
                 assets.bold,
                 true,
-                "NO MOD  ·  NM",
+                "NO MOD",
                 [lcx, nm_y],
                 11.5 * v,
                 Colour::from_hex(0xB8D0EC).opacity(0.88),
@@ -930,16 +930,6 @@ pub fn draw_intro(
 
         let rank_col = rank.colour();
         let rank_letter = rank.letter();
-        let rank_tag = match rank {
-            Rank::XH => "XH",
-            Rank::X => "SS",
-            Rank::SH => "SH",
-            Rank::S => "S",
-            Rank::A => "A",
-            Rank::B => "B",
-            Rank::C => "C",
-            Rank::D => "D",
-        };
         let rank_text_col = match rank {
             Rank::XH | Rank::SH => Colour::from_hex(0xE2F6FF),
             Rank::X | Rank::S => Colour::from_hex(0xFFE7A8),
@@ -969,18 +959,11 @@ pub fn draw_intro(
                 assets.venera,
                 true,
                 rank_letter,
-                [rkcx, row2_y0 + 94.0 * v],
-                if rank_letter.len() > 1 { 62.0 * v } else { 76.0 * v },
+                [rkcx, row2_y0 + 106.0 * v],
+                if rank_letter.len() > 1 { 66.0 * v } else { 82.0 * v },
                 rank_text_col,
                 Some((rank_col.opacity(0.65), [0.0, 3.0 * v])),
             );
-            let fc_pw = right_w - 40.0 * v;
-            let fc_ph = 24.0 * v;
-            let fc_py = row2_y0 + 158.0 * v;
-            list.rounded_rect([rkcx, fc_py], [fc_pw + 2.0 * v, fc_ph + 2.0 * v], fc_ph * 0.5 + 1.0 * v, rank_col.opacity(0.60), rank_col.opacity(0.60), Blend::Alpha);
-            list.rounded_rect([rkcx, fc_py], [fc_pw, fc_ph], fc_ph * 0.5, rank_col.opacity(0.18), rank_col.opacity(0.18), Blend::Alpha);
-            let fc_lbl = format!("{rank_tag}  ·  PERFECT FC");
-            draw_ink_centered(list, assets, assets.bold, true, &fc_lbl, [rkcx, fc_py], 10.2 * v, rank_text_col, None);
         } else {
             // Split right column: Miss/SB card (115*v) + Rank card (91*v)
             let miss_w = 115.0 * v;
@@ -990,7 +973,7 @@ pub fn draw_intro(
             let rkcx = rx0 + miss_w + sub_gap + rank_w * 0.5 + r_dx * 1.15;
 
             if misses > 0 {
-                // Red MISS card + small amber SliderBreak pill if sb > 0
+                // Red MISS card + plain amber "{N}SB" text if sb > 0
                 let red = Colour::from_hex(0xFF606C);
                 draw_card_frame(
                     list,
@@ -1018,15 +1001,20 @@ pub fn draw_intro(
                     Some((Colour::from_hex(0xFF142D).opacity(0.65), [0.0, 3.0 * v])),
                 );
                 if slider_breaks > 0 {
-                    let pw = miss_w - 18.0 * v;
-                    let ph = 24.0 * v;
                     let py = row2_y0 + 158.0 * v;
-                    let amb = Colour::from_hex(0xFFB248);
-                    list.rounded_rect([mcx, py], [pw + 2.0 * v, ph + 2.0 * v], ph * 0.5 + 1.0 * v, amb.opacity(0.60), amb.opacity(0.60), Blend::Alpha);
-                    list.rounded_rect([mcx, py], [pw, ph], ph * 0.5, amb.opacity(0.16), amb.opacity(0.16), Blend::Alpha);
-                    let sb_s = format!("{slider_breaks} SLIDER BREAK");
-                    let (sb_fit, sb_sz) = fit_text_ellipsis(assets.bold, &sb_s, 9.2 * v, 7.5 * v, pw - 10.0 * v);
-                    draw_ink_centered(list, assets, assets.bold, true, &sb_fit, [mcx, py], sb_sz, Colour::from_hex(0xFFD080), None);
+                    let sb_s = format!("{slider_breaks}SB");
+                    let (sb_fit, sb_sz) = fit_text_ellipsis(assets.bold, &sb_s, 14.5 * v, 10.5 * v, miss_w - 16.0 * v);
+                    draw_ink_centered(
+                        list,
+                        assets,
+                        assets.bold,
+                        true,
+                        &sb_fit,
+                        [mcx, py],
+                        sb_sz,
+                        Colour::from_hex(0xFFB84D),
+                        Some((Colour::from_hex(0x000000).opacity(0.75), [0.0, 1.5 * v])),
+                    );
                 }
             } else {
                 // 0 miss & slider_breaks > 0: Amber SLIDER BREAK card + green "0 MISS"
@@ -1080,12 +1068,11 @@ pub fn draw_intro(
                 assets.venera,
                 true,
                 rank_letter,
-                [rkcx, row2_y0 + 95.0 * v],
-                if rank_letter.len() > 1 { 44.0 * v } else { 58.0 * v },
+                [rkcx, row2_y0 + 106.0 * v],
+                if rank_letter.len() > 1 { 48.0 * v } else { 64.0 * v },
                 rank_text_col,
                 Some((rank_col.opacity(0.65), [0.0, 3.0 * v])),
             );
-            draw_ink_centered(list, assets, assets.bold, true, rank_tag, [rkcx, row2_y0 + 160.0 * v], 9.5 * v, rank_text_col.opacity(0.82), None);
         }
     }
 
