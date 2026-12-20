@@ -2032,22 +2032,22 @@ impl HudState {
             );
         }
 
-        // 4. Miss (red #ED1121) & SB (amber #FFAA33) crest dots across the
-        //    entire timeline uniformly at understated preview opacity.
+        // 4. Miss (opaque muted red #C42432) & SB (opaque muted amber #CC8A2E) crest
+        //    dots across the entire timeline so colors stay consistent over both
+        //    dark unplayed and bright played contours.
         let draw_marker_dots = |list: &mut DrawList, times: &[f64], col: Colour| {
             if end_t <= start_t {
                 return;
             }
-            let dim = col.opacity(0.45);
             for &ev_t in times {
                 let u = ((ev_t - start_t) / span).clamp(0.0, 1.0) as f32;
                 let mx = plot_x0 + u * plot_w;
                 let cy = y_at(u);
-                list.disc([mx, cy], 2.0 * v, dim, dim, Blend::Alpha);
+                list.disc([mx, cy], 2.0 * v, col, col, Blend::Alpha);
             }
         };
-        draw_marker_dots(list, &game.slider_break_times, Colour::from_hex(0xFFAA33));
-        draw_marker_dots(list, &game.full_miss_times, Colour::from_hex(0xED1121));
+        draw_marker_dots(list, &game.slider_break_times, Colour::from_hex(0xCC8A2E));
+        draw_marker_dots(list, &game.full_miss_times, Colour::from_hex(0xC42432));
 
         // 5. Live playhead needle & glowing crest dot.
         let y_crest = y_at(p);
@@ -4227,22 +4227,22 @@ SliderTickRate:1
         };
 
         // Both before (t=1500) and after (t=3500) Miss/SB timestamps, markers render
-        // uniformly at the understated 0.45 dot style (no bright pop/glow).
+        // uniformly as opaque muted dots (no transparency washout or glow).
         let mut hud = HudState::new();
         assert!(hud.strain_graph);
         let mut list_early = DrawList::new();
         hud.draw(&game, &assets, &mut list_early, &mapper, 1500.0);
-        let early_miss_a = max_alpha_for(&list_early, 0xED1121);
-        let early_sb_a = max_alpha_for(&list_early, 0xFFAA33);
-        assert!((early_miss_a - 0.45).abs() < 0.03, "early Miss marker alpha={early_miss_a}");
-        assert!((early_sb_a - 0.45).abs() < 0.03, "early SB marker alpha={early_sb_a}");
+        let early_miss_a = max_alpha_for(&list_early, 0xC42432);
+        let early_sb_a = max_alpha_for(&list_early, 0xCC8A2E);
+        assert!((early_miss_a - 1.0).abs() < 0.03, "early Miss marker alpha={early_miss_a}");
+        assert!((early_sb_a - 1.0).abs() < 0.03, "early SB marker alpha={early_sb_a}");
 
         let mut list_mid = DrawList::new();
         hud.draw(&game, &assets, &mut list_mid, &mapper, 3500.0);
-        let mid_miss_a = max_alpha_for(&list_mid, 0xED1121);
-        let mid_sb_a = max_alpha_for(&list_mid, 0xFFAA33);
-        assert!((mid_miss_a - 0.45).abs() < 0.03, "reached Miss marker alpha={mid_miss_a}");
-        assert!((mid_sb_a - 0.45).abs() < 0.03, "reached SB marker alpha={mid_sb_a}");
+        let mid_miss_a = max_alpha_for(&list_mid, 0xC42432);
+        let mid_sb_a = max_alpha_for(&list_mid, 0xCC8A2E);
+        assert!((mid_miss_a - 1.0).abs() < 0.03, "reached Miss marker alpha={mid_miss_a}");
+        assert!((mid_sb_a - 1.0).abs() < 0.03, "reached SB marker alpha={mid_sb_a}");
 
         // Disabling strain_graph clears the entire card region.
         hud.strain_graph = false;
