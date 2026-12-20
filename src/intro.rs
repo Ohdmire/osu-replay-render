@@ -1040,8 +1040,6 @@ pub fn draw_intro(
                     let sb_s = format!("{slider_breaks} SLIDER BREAK");
                     let (sb_fit, sb_sz) = fit_text_ellipsis(assets.bold, &sb_s, 9.2 * v, 7.5 * v, pw - 10.0 * v);
                     draw_ink_centered(list, assets, assets.bold, true, &sb_fit, [mcx, py], sb_sz, Colour::from_hex(0xFFD080), None);
-                } else {
-                    draw_ink_centered(list, assets, assets.bold, true, "CHOKE", [mcx, row2_y0 + 158.0 * v], 10.0 * v, Colour::from_hex(0xFFAEB4).opacity(0.85), None);
                 }
             } else {
                 // 0 miss & slider_breaks > 0: Amber SLIDER BREAK card + green "0 MISS"
