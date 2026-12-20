@@ -1,6 +1,7 @@
 //! Showcase Intro screen: animated cover-ready opening card with full-bleed
-//! horizontal cover strip, centered title, player identity & mods, centered
-//! star-rating / client badge / PP / accuracy / combo, adaptive 3-state
+//! horizontal cover strip (with centered title and bottom-right Lazer/Stable
+//! watermark), player identity & mods, centered star-rating / PP / accuracy /
+//! combo, adaptive 3-state
 //! Miss / SliderBreak / Rank column, and downward-expanding beatmap specs
 //! drawer. All coordinates live in the 1024x768 virtual canvas (`Mapper::virt`,
 //! 820-unit width) so both 16:9 and 4:3 render completely without clipping.
@@ -382,6 +383,13 @@ pub fn draw_intro(
         .as_deref()
         .unwrap_or(if game.classic { "STABLE" } else { "LAZER" });
     let is_stable = client_label.eq_ignore_ascii_case("STABLE");
+    let mode_text = if is_stable {
+        "Stable"
+    } else if client_label.eq_ignore_ascii_case("LAZER") {
+        "Lazer"
+    } else {
+        client_label
+    };
 
     let status_str = spec.status.as_deref().unwrap_or("RANKED");
     let map_id_str = spec.beatmap_id.map(|id| format!("  ·  #{id}")).unwrap_or_default();
@@ -461,6 +469,27 @@ pub fn draw_intro(
                 Colour::from_hex(0x080C16).opacity(scrim_max_a),
             ],
             Blend::Alpha,
+        );
+        // Large semi-transparent render-mode watermark in bottom-right of cover strip
+        let wm_sz = 44.0 * v;
+        let (wm_w, wm_top, wm_bot) = ttf_measure(assets.bold, mode_text, wm_sz, 0.0);
+        let wm_h = (wm_bot - wm_top).max(0.0);
+        let wm_pos = [cx1 - 18.0 * v - wm_w * 0.5, sy1 - 10.0 * v - wm_h * 0.5];
+        let wm_col = if is_stable {
+            Colour::from_hex(0xFFF2C6).opacity(0.34)
+        } else {
+            Colour::from_hex(0xFFE0F0).opacity(0.34)
+        };
+        draw_ink_centered(
+            list,
+            assets,
+            assets.bold,
+            true,
+            mode_text,
+            wm_pos,
+            wm_sz,
+            wm_col,
+            Some((Colour::from_hex(0x000000).opacity(0.25), [0.0, 1.5 * v])),
         );
         // Centered Title & Artist floating cleanly near bottom of cover strip
         let (title_s, title_sz) = fit_text_ellipsis(assets.bold, title, 31.0 * v, 19.0 * v, cluster_w - 48.0 * v);
@@ -713,18 +742,13 @@ pub fn draw_intro(
             2.0 * v,
         );
 
-        // Top centered equal-height pill pair: [ ★ 7.42 ] + [ • LAZER / STABLE ]
+        // Top centered Star Rating pill: [ ★ 7.42 ]
         let sr_pill_col = star_colour(stars_safe);
         let sr_text_col = star_text_colour(stars_safe);
         let pill_w = 104.0 * v;
-        let mode_w = 78.0 * v;
-        let pair_gap = 8.0 * v;
         let pair_h = 28.0 * v;
-        let pair_start = ccx - (pill_w + pair_gap + mode_w) * 0.5;
         let pill_cy = cy0 + 11.0 * v + pair_h * 0.5;
-
-        // Star rating pill
-        let sr_cx = pair_start + pill_w * 0.5;
+        let sr_cx = ccx;
         list.rounded_rect([sr_cx, pill_cy], [pill_w, pair_h], pair_h * 0.5, sr_pill_col, sr_pill_col, Blend::Alpha);
         let sr_str = if stars.is_finite() { format!("{stars:.2}") } else { "-".into() };
         let sr_sz = 18.0 * v;
@@ -742,43 +766,6 @@ pub fn draw_intro(
             [sr_g_start + star_r * 2.0 + sr_gap + sr_w * 0.5, pill_cy],
             sr_sz,
             sr_text_col,
-            None,
-        );
-
-        // Client badge pill (LAZER pink / STABLE gold)
-        let md_cx = pair_start + pill_w + pair_gap + mode_w * 0.5;
-        let (md_bg, md_border, md_dot, md_txt) = if is_stable {
-            (
-                Colour::from_hex(0xFFCC22).opacity(0.18),
-                Colour::from_hex(0xFFCC22).opacity(0.82),
-                Colour::from_hex(0xFFD966),
-                Colour::from_hex(0xFFF0B8),
-            )
-        } else {
-            (
-                Colour::from_hex(0xFF66AA).opacity(0.18),
-                Colour::from_hex(0xFF66AA).opacity(0.82),
-                Colour::from_hex(0xFF76B6),
-                Colour::from_hex(0xFFD6EA),
-            )
-        };
-        list.rounded_rect([md_cx, pill_cy], [mode_w + 2.0 * v, pair_h + 2.0 * v], pair_h * 0.5 + 1.0 * v, md_border, md_border, Blend::Alpha);
-        list.rounded_rect([md_cx, pill_cy], [mode_w, pair_h], pair_h * 0.5, md_bg, md_bg, Blend::Alpha);
-        let md_sz = 11.5 * v;
-        let md_w = ttf_measure(assets.bold, client_label, md_sz, 0.0).0;
-        let dot_r = 3.0 * v;
-        let md_gap = 6.0 * v;
-        let md_g_start = md_cx - (dot_r * 2.0 + md_gap + md_w) * 0.5;
-        list.disc([md_g_start + dot_r, pill_cy], dot_r, md_dot, md_dot, Blend::Alpha);
-        draw_ink_centered(
-            list,
-            assets,
-            assets.bold,
-            true,
-            client_label,
-            [md_g_start + dot_r * 2.0 + md_gap + md_w * 0.5, pill_cy],
-            md_sz,
-            md_txt,
             None,
         );
 
@@ -1214,4 +1201,131 @@ pub fn draw_intro(
     }
 
     list.global_alpha = prev_alpha;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{draw_intro, ShowcaseIntro};
+    use crate::draw::{Colour, DrawList};
+    use crate::scene::{Assets, Mapper};
+
+    fn minimal_game() -> crate::game::GameData {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Metadata]
+Title:Test Song
+Artist:Test Artist
+Creator:Mapper
+Version:Insane
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,1,0,0:0:0:0:
+";
+        crate::game::load_autoplay_content(map, 0, false, false).unwrap()
+    }
+
+    #[test]
+    fn intro_renders_cover_watermark_and_centers_star_pill() {
+        let game = minimal_game();
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1920, 1080);
+        let v = mapper.virt;
+        let mid_x = mapper.screen_w * 0.5;
+        let head_y0 = 160.0 * v;
+        let head_y1 = head_y0 + 148.0 * v;
+
+        for (mode, dot_hex, wm_hex) in [
+            ("LAZER", 0xFF76B6u32, 0xFFE0F0u32),
+            ("STABLE", 0xFFD966u32, 0xFFF2C6u32),
+        ] {
+            let mut spec = ShowcaseIntro::default();
+            spec.static_poster = true;
+            spec.expanded = true;
+            spec.client_mode = Some(mode.into());
+            spec.stars = Some(6.48);
+
+            let mut list = DrawList::new();
+            draw_intro(&spec, &game, &assets, &mapper, &mut list, 2.1, false, false);
+
+            let dot_col = Colour::from_hex(dot_hex);
+            let wm_col = Colour::from_hex(wm_hex);
+
+            // Center card client dot disc must no longer be emitted.
+            let has_client_dot = list.vertices.chunks_exact(4).any(|q| {
+                let c = q[0].color;
+                (q[0].aux[0] - 2.0).abs() < 1e-4
+                    && (c[0] - dot_col.r).abs() < 0.02
+                    && (c[1] - dot_col.g).abs() < 0.02
+                    && (c[2] - dot_col.b).abs() < 0.02
+            });
+            assert!(!has_client_dot, "old {mode} client badge dot must be removed");
+
+            // Star pill (width 104*v, height 28*v) must be centered on screen midline.
+            // `rounded_rect` pads vertices by `radius + 1.5` and stores exact `[hw, hh]` in `color2`.
+            let star_pill_cx = list.vertices.chunks_exact(4).find_map(|q| {
+                let w = q[0].color2[0] * 2.0;
+                let h = q[0].color2[1] * 2.0;
+                let cy = (q[0].pos[1] + q[2].pos[1]) * 0.5;
+                if (q[0].aux[0] - crate::draw::MODE_ROUNDED).abs() < 1e-4
+                    && (w - 104.0 * v).abs() < 1.0 * v
+                    && (h - 28.0 * v).abs() < 1.0 * v
+                    && cy > 318.0 * v
+                    && cy < 365.0 * v
+                {
+                    Some((q[0].pos[0] + q[2].pos[0]) * 0.5)
+                } else {
+                    None
+                }
+            });
+            let pill_cx = star_pill_cx.expect("star rating pill should exist");
+            // Center card spans x in [mid_x - 410v + 232v + 11v, + 350v], so its center is mid_x + 8v.
+            let expected_ccx = mid_x + 8.0 * v;
+            assert!((pill_cx - expected_ccx).abs() < 1.5 * v, "{mode}: pill_cx={pill_cx} expected_ccx={expected_ccx}");
+
+            // Semi-transparent watermark text vertices in bottom-right of cover strip.
+            let wm_quads = list
+                .vertices
+                .chunks_exact(4)
+                .filter(|q| {
+                    let cx = (q[0].pos[0] + q[2].pos[0]) * 0.5;
+                    let cy = (q[0].pos[1] + q[2].pos[1]) * 0.5;
+                    let c = q[0].color;
+                    q[0].aux[0].abs() < 1e-4
+                        && cx > mid_x + 200.0 * v
+                        && cy > head_y0 + 80.0 * v
+                        && cy < head_y1
+                        && (c[3] - 0.34).abs() < 0.03
+                        && (c[0] - wm_col.r).abs() < 0.03
+                        && (c[1] - wm_col.g).abs() < 0.03
+                        && (c[2] - wm_col.b).abs() < 0.03
+                })
+                .count();
+            assert!(wm_quads >= 5, "{mode}: expected >=5 watermark glyph quads, got {wm_quads}");
+        }
+    }
 }

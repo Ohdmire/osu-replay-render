@@ -1523,6 +1523,7 @@ mod opp_video_chain_tests {
             spawn_attempts: 1,
             last_frame: None,
             retry_from_ms: None,
+            hwaccel_failed: false,
         }
     }
 
