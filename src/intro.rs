@@ -686,26 +686,12 @@ pub fn draw_intro(
             let chip_side = if n <= 2 { 45.0 } else if n == 3 { 40.0 } else { 35.0 };
             let chip_gap = if n <= 2 { 6.0 } else { 4.0 };
             let icons_w = n as f32 * chip_side + (n.saturating_sub(1)) as f32 * chip_gap;
-            let mut mx = (lx0 + l_dx) / v + 13.0 + (if n <= 2 { 10.0 } else { (tray_w / v - icons_w) * 0.5 }) + chip_side * 0.5;
+            let tray_right_v = (lcx + tray_w * 0.5) / v;
+            let mut mx = tray_right_v - 10.0 - icons_w + chip_side * 0.5;
             let my = tray_y / v;
             for chip in mod_chips.iter().take(n) {
                 draw_mod_icon(list, assets, [mx, my], ModIconFit::Box { side: chip_side, scale: v }, chip);
                 mx += chip_side + chip_gap;
-            }
-            if n <= 2 {
-                let abbr = mod_chips.iter().map(|c| c.acronym).collect::<Vec<_>>().join(" + ");
-                let abbr_w = ttf_measure(assets.bold, &abbr, 14.5 * v, 0.0).0;
-                draw_ink_centered(
-                    list,
-                    assets,
-                    assets.bold,
-                    true,
-                    &abbr,
-                    [lx0 + l_dx + 13.0 * v + 10.0 * v + icons_w * v + 10.0 * v + abbr_w * 0.5, tray_y],
-                    14.5 * v,
-                    Colour::from_hex(0xFFA2A2).opacity(0.95),
-                    None,
-                );
             }
         }
     }
