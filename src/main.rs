@@ -77,6 +77,10 @@
 //!   --storyboard [on|off]  Storyboard sprite layers (default off)
 //!   --video [on|off]       Storyboard video layer (default off; frames are
 //!                          decoded through an ffmpeg rawvideo pipe)
+//!   --video-hwaccel <mode> Video decode hardware acceleration:
+//!                          auto (default) | off | vaapi | d3d11va |
+//!                          videotoolbox | cuda; auto picks by platform,
+//!                          failure falls back to CPU decode
 //!   --results <secs|off>   Results screen seconds appended after gameplay
 //!   --results-style <lazer|stable>
 //!                          Results screen look (default lazer). stable is
@@ -199,6 +203,10 @@ struct Options {
     /// `--storyboard`, decoded through an ffmpeg rawvideo pipe (RGBA)
     /// and pumped frame-exact by the render loop.
     video: bool,
+    /// Video decode hardware acceleration (`--video-hwaccel`, default
+    /// auto): passes `-hwaccel` to the decode ffmpeg; falls back to
+    /// CPU decode automatically if hardware decode fails to start.
+    video_hwaccel: osu_replay_render::storyboard::VideoHwaccel,
     /// Cursor size multiplier 0.1..=2 (lazer `GameplayCursorSize`,
     /// default 1). Scales the cursor and trail for every skin path.
     cursor_size: f32,
@@ -390,6 +398,8 @@ struct ConfigJson {
     storyboard: Option<bool>,
     /// `--video`: storyboard video layer on/off.
     video: Option<bool>,
+    /// `--video-hwaccel`: auto|off|vaapi|d3d11va|videotoolbox|cuda.
+    video_hwaccel: Option<String>,
     cursor_size: Option<f32>,
     audio_offset: Option<f64>,
     #[serde(alias = "torus_fonts", alias = "font_dir")]
@@ -558,6 +568,10 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
     if let Some(v) = c.bg_opacity { opts.bg_opacity = v; }
     if let Some(v) = c.storyboard { opts.storyboard = v; }
     if let Some(v) = c.video { opts.video = v; }
+    if let Some(v) = c.video_hwaccel {
+        opts.video_hwaccel = osu_replay_render::storyboard::VideoHwaccel::parse(&v)
+            .ok_or_else(|| format!("config video_hwaccel must be auto, off, vaapi, d3d11va, videotoolbox or cuda (got {v})"))?;
+    }
     if let Some(v) = c.cursor_size { opts.cursor_size = v; }
     if c.audio_offset.is_some() { opts.audio_offset = c.audio_offset; }
     if let Some(d) = c.torus_dir { opts.torus_dir = Some(std::path::PathBuf::from(d)); }
@@ -698,7 +712,7 @@ fn help_text() -> &'static str {
   CPU 编码:  --encoder x264 --preset superfast --crf 22
   体积优先:  --encoder nvenc --preset p4 --cq 30
 
-其他: --skin --audio --hitsounds --bg --storyboard --video --hud --pp --hd --fl --kiai-flash ...
+其他: --skin --audio --hitsounds --bg --storyboard --video --video-hwaccel --hud --pp --hd --fl --kiai-flash ...
       完整说明见 README.md
 "#
 }
@@ -714,7 +728,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
     let autoplay = args.iter().any(|a| a == "--autoplay");
     let min_args = if autoplay { 2 } else { 3 };
     if args.len() < min_args {
-        return Err(format!("usage: {} <beatmap.osu> [replay.osr] [--autoplay] [--hud on|off] [--hd auto|on|off] [--out file.mp4] [--png-dir dir] [--size WxH] [--fps n] [--start ms] [--end ms] [--score classic] [--skin argon|argon-pro|dir] [--argon-hud] [--guides on|off] [--pp on|off] [--audio [file.mp3]] [--audio-offset ms] [--bg on|off] [--bg-opacity 0..1] [--storyboard on|off] [--video on|off] [--cursor-size 0.1..=2] [--hitsounds] [--hitsounds-volume 0..1] [--hitsounds-mixer-volume 0..1] [--skin-colours] [--upscale off|fsr|anime4k] [--results secs|off] [--results-style lazer|stable] [--results-only] [--avatar image] [--encoder auto|x264|x265|nvenc|hevc-nvenc] [--preset name] [--tune name] [--crf n] [--cq n] [--rc vbr|constqp|cbr] [--qp n] [--gop n] [--ffmpeg-extra arg] [--render-only] [--no-gpu-yuv] [--config file.json] [--limit n]  (--help 查看编码推荐)", args.get(0).map(|s| s.as_str()).unwrap_or("osu_replay_render")));
+        return Err(format!("usage: {} <beatmap.osu> [replay.osr] [--autoplay] [--hud on|off] [--hd auto|on|off] [--out file.mp4] [--png-dir dir] [--size WxH] [--fps n] [--start ms] [--end ms] [--score classic] [--skin argon|argon-pro|dir] [--argon-hud] [--guides on|off] [--pp on|off] [--audio [file.mp3]] [--audio-offset ms] [--bg on|off] [--bg-opacity 0..1] [--storyboard on|off] [--video on|off] [--video-hwaccel auto|off|vaapi|d3d11va|videotoolbox|cuda] [--cursor-size 0.1..=2] [--hitsounds] [--hitsounds-volume 0..1] [--hitsounds-mixer-volume 0..1] [--skin-colours] [--upscale off|fsr|anime4k] [--results secs|off] [--results-style lazer|stable] [--results-only] [--avatar image] [--encoder auto|x264|x265|nvenc|hevc-nvenc] [--preset name] [--tune name] [--crf n] [--cq n] [--rc vbr|constqp|cbr] [--qp n] [--gop n] [--ffmpeg-extra arg] [--render-only] [--no-gpu-yuv] [--config file.json] [--limit n]  (--help 查看编码推荐)", args.get(0).map(|s| s.as_str()).unwrap_or("osu_replay_render")));
     }
     let map_path = args[1].clone();
     let replay_path = if autoplay { None } else { Some(args[2].clone()) };
@@ -757,6 +771,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         bg_opacity: 0.3,
         storyboard: false,
         video: false,
+        video_hwaccel: osu_replay_render::storyboard::VideoHwaccel::Auto,
         cursor_size: 1.0,
         audio_offset: None,
         torus_dir: None,
@@ -1041,6 +1056,14 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             }
             "--video" => {
                 opts.video = parse_on_off(&args, &mut i, "video")?;
+            }
+            "--video-hwaccel" => {
+                i += 1;
+                let v = args.get(i).ok_or("--video-hwaccel needs a value")?;
+                opts.video_hwaccel =
+                    osu_replay_render::storyboard::VideoHwaccel::parse(v).ok_or_else(|| {
+                        format!("--video-hwaccel must be auto, off, vaapi, d3d11va, videotoolbox or cuda (got {v})")
+                    })?;
             }
             "--bg-opacity" => {
                 i += 1;
@@ -1738,6 +1761,7 @@ fn main() {
     if let Some(sb) = &mut sb_layer {
         sb.set_elements_enabled(opts.storyboard);
         sb.set_video_enabled(opts.video);
+        sb.set_video_hwaccel(opts.video_hwaccel);
         // 视频通道超分(`--upscale`):原帧 → FSR/Anime4K → 槽位分辨率
         sb.set_video_upscale(opts.upscale, sb_slot);
     }

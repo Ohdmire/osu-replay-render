@@ -401,6 +401,7 @@ impl ParsedStoryboard {
             last_frame: None,
             #[cfg(not(target_os = "android"))]
             retry_from_ms: None,
+            hwaccel_failed: false,
         });
         let replaces_bg = self.replaces_background;
         StoryboardLayer {
@@ -418,6 +419,74 @@ impl ParsedStoryboard {
             elements_enabled: true,
             passing: true,
             video_enabled: true,
+            video_hwaccel: VideoHwaccel::Auto,
+        }
+    }
+}
+
+/// 视频解码硬件加速方式(`--video-hwaccel`):给解码 ffmpeg 在 `-i`
+/// 前加 `-hwaccel` 参数。帧仍经 rawvideo RGBA 管道回内存(硬解省的是
+/// 解码 CPU,不是搬运);硬解起不来/无首帧时自动回退 CPU 解码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VideoHwaccel {
+    /// 按平台选:Linux→vaapi(需 /dev/dri/renderD128)、Windows→d3d11va、
+    /// macOS→videotoolbox、其他→off。
+    #[default]
+    Auto,
+    /// 不加参数,纯 CPU 解码(旧行为)。
+    Off,
+    Vaapi,
+    D3d11va,
+    VideoToolbox,
+    Cuda,
+}
+
+impl VideoHwaccel {
+    /// 解析 CLI/config 字符串(auto|off|vaapi|d3d11va|videotoolbox|cuda)。
+    pub fn parse(v: &str) -> Option<Self> {
+        match v {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            "vaapi" => Some(Self::Vaapi),
+            "d3d11va" => Some(Self::D3d11va),
+            "videotoolbox" => Some(Self::VideoToolbox),
+            "cuda" => Some(Self::Cuda),
+            _ => None,
+        }
+    }
+
+    /// 落到具体的 ffmpeg `-hwaccel` 值;None = 不加参数(CPU 解码)。
+    /// Auto 在 Linux 上要求 render 节点存在,否则直接 CPU,不浪费一次
+    /// 失败重试;显式指定的方式则照传,失败走回退链。
+    fn resolve(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Vaapi => Some("vaapi"),
+            Self::D3d11va => Some("d3d11va"),
+            Self::VideoToolbox => Some("videotoolbox"),
+            Self::Cuda => Some("cuda"),
+            Self::Auto => {
+                #[cfg(target_os = "linux")]
+                {
+                    if std::path::Path::new("/dev/dri/renderD128").exists() {
+                        Some("vaapi")
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    Some("d3d11va")
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    Some("videotoolbox")
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+                {
+                    None
+                }
+            }
         }
     }
 }
@@ -447,6 +516,8 @@ struct VideoPipe {
     first_frame_at: Option<std::time::Instant>,
     /// 最近一次取到帧的 map 时间(ms)。
     last_pts_ms: f64,
+    /// 本管道是否带了 `-hwaccel` 参数(首帧前失败时据此回退 CPU)。
+    hwaccel: bool,
 }
 
 /// 读帧线程通道容量:解码追帧(快进补播)时限制在途帧的内存
@@ -457,11 +528,25 @@ const VIDEO_FRAME_QUEUE: usize = 3;
 #[cfg(not(target_os = "android"))]
 impl VideoPipe {
     /// `ffmpeg` 为宿主注入的完整路径;None 时退回 PATH。
-    fn spawn(info: &VideoInfo, from_map_ms: f64, ffmpeg: Option<&std::path::Path>) -> Option<VideoPipe> {
+    fn spawn(
+        info: &VideoInfo,
+        from_map_ms: f64,
+        ffmpeg: Option<&std::path::Path>,
+        hwaccel: VideoHwaccel,
+    ) -> Option<VideoPipe> {
         let bin = ffmpeg.unwrap_or_else(|| std::path::Path::new("ffmpeg"));
         let seek_s = ((from_map_ms - info.start_ms as f64).max(0.0) / 1000.0).max(0.0);
         let mut cmd = std::process::Command::new(bin);
         cmd.args(["-v", "error", "-nostdin"]).stdout(std::process::Stdio::piped());
+        // 硬解参数必须在 -i 前;-ss 同为输入选项,共存不影响快速 seek。
+        // 只加 -hwaccel 时 ffmpeg 自动 hwdownload,帧仍以 RGBA 过管道。
+        let hw = hwaccel.resolve();
+        if let Some(hw) = hw {
+            cmd.args(["-hwaccel", hw]);
+            if hw == "vaapi" && std::path::Path::new("/dev/dri/renderD128").exists() {
+                cmd.args(["-hwaccel_device", "/dev/dri/renderD128"]);
+            }
+        }
         if seek_s > 0.01 {
             cmd.arg("-ss").arg(format!("{seek_s:.3}"));
         }
@@ -504,6 +589,7 @@ impl VideoPipe {
             spawned_at: std::time::Instant::now(),
             first_frame_at: None,
             last_pts_ms: f64::NEG_INFINITY,
+            hwaccel: hw.is_some(),
         })
     }
 
@@ -575,6 +661,7 @@ impl VideoPipe {
                 spawned_at,
                 first_frame_at,
                 last_pts_ms: f64::NEG_INFINITY,
+                hwaccel: false,
             },
             tx,
         )
@@ -615,6 +702,10 @@ struct VideoState {
     /// 开头裁掉。消费后清空。
     #[cfg(not(target_os = "android"))]
     retry_from_ms: Option<f64>,
+    /// 硬解已失败过(首帧前 EOF/超时/spawn 失败):后续管道一律 CPU
+    /// 解码,不再重试硬解。reset_video 不清——同机同驱动,失败结论不变。
+    #[cfg(not(target_os = "android"))]
+    hwaccel_failed: bool,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -664,6 +755,28 @@ impl VideoState {
         self.source = None;
         true
     }
+
+    /// 本次 spawn 实际用的硬解方式:硬解失败过就永久 CPU。
+    fn effective_hwaccel(&self, want: VideoHwaccel) -> VideoHwaccel {
+        if self.hwaccel_failed {
+            VideoHwaccel::Off
+        } else {
+            want
+        }
+    }
+
+    /// 首帧前失败且本管道带了硬解参数:标记硬解失败、恢复重试额度,
+    /// 让下一次 spawn 走 CPU 解码。返回是否刚标记(供日志)。
+    fn note_hwaccel_failure(&mut self, pipe_had_hwaccel: bool) -> bool {
+        if pipe_had_hwaccel && !self.hwaccel_failed {
+            self.hwaccel_failed = true;
+            self.spawn_attempts = 0;
+            eprintln!("storyboard: 视频硬解失败,回退 CPU 解码");
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// The GPU half: the library's sprite renderer, compositing directly
@@ -694,6 +807,8 @@ pub struct StoryboardLayer {
     passing: bool,
     /// 视频层开关(`--video`):off 时不解码也不画视频。
     video_enabled: bool,
+    /// 视频解码硬解方式(`--video-hwaccel`,默认 auto)。
+    video_hwaccel: VideoHwaccel,
 }
 
 impl StoryboardLayer {
@@ -819,6 +934,12 @@ impl StoryboardLayer {
     /// 也不画视频。
     pub fn set_video_enabled(&mut self, on: bool) {
         self.video_enabled = on;
+    }
+
+    /// 视频解码硬解方式(`--video-hwaccel`):须在首次渲染前设置;
+    /// 硬解失败会自动回退 CPU 解码,见 VideoState::hwaccel_failed。
+    pub fn set_video_hwaccel(&mut self, hwaccel: VideoHwaccel) {
+        self.video_hwaccel = hwaccel;
     }
 
     /// 视频通道超分(FSR/Anime4K):原帧经放大链后以 `target`(SB 合成
@@ -1038,9 +1159,16 @@ impl StoryboardLayer {
             let from = v.retry_from_ms.take().unwrap_or(t as f64);
             let info = v.info.clone();
             let ffmpeg = self.ffmpeg_bin.clone();
-            v.source = VideoPipe::spawn(&info, from, ffmpeg.as_deref());
+            let hw = v.effective_hwaccel(self.video_hwaccel);
+            v.source = VideoPipe::spawn(&info, from, ffmpeg.as_deref(), hw);
             if v.source.is_none() {
-                v.finished = true;
+                // spawn 失败且带了硬解:先回退 CPU 原位重试一次,
+                // CPU 也起不来才判耗尽(ffmpeg 本体缺失一类)。
+                if v.note_hwaccel_failure(hw.resolve().is_some()) {
+                    v.retry_from_ms = Some(from);
+                } else {
+                    v.finished = true;
+                }
             }
             return;
         }
@@ -1055,8 +1183,10 @@ impl StoryboardLayer {
                     v.info.path
                 );
                 let from = pipe.next_pts_ms;
+                let had_hw = pipe.hwaccel;
                 v.source = None;
                 v.retry_from_ms = Some(from);
+                v.note_hwaccel_failure(had_hw);
                 return;
             }
             if pipe.needs_respawn(t as f64) {
@@ -1075,8 +1205,13 @@ impl StoryboardLayer {
         // 空转即返回,事件循环照常推进;首帧到达后按单拍上限补帧,
         // 追帧期画面快速推进,内容完整。
         const PUMP_MAX_FRAMES: u32 = 4;
+        let pipe_had_hw = v.source.as_ref().is_some_and(|p| p.hwaccel);
         let (popped, eof) = v.drain(t as f64, PUMP_MAX_FRAMES);
-        if eof && !v.retry_before_first_frame() {
+        if eof && v.retry_before_first_frame() {
+            // 首帧前 EOF:硬解参数不被支持时 ffmpeg 直接退出走这条,
+            // 标记后重试即 CPU 解码,不裁开头。
+            v.note_hwaccel_failure(pipe_had_hw);
+        } else if eof {
             // 已出过帧的正常耗尽:保留最后一帧显示到结束
             v.finished = true;
         }
@@ -1113,7 +1248,7 @@ impl StoryboardLayer {
         if cancelled() {
             return true;
         }
-        let (info, ffmpeg) = {
+        let (info, ffmpeg, hw) = {
             let Some(v) = self.video.as_ref() else { return false };
             if v.source.is_some() || v.finished || v.info.width == 0 {
                 return false;
@@ -1121,14 +1256,24 @@ impl StoryboardLayer {
             if from_map_ms + 1000.0 < v.info.start_ms as f64 {
                 return false; // 与懒启动同一门槛:视频开始还早,不值得预热
             }
-            (v.info.clone(), self.ffmpeg_bin.clone())
+            (
+                v.info.clone(),
+                self.ffmpeg_bin.clone(),
+                v.effective_hwaccel(self.video_hwaccel),
+            )
         };
         let v = self.video.as_mut().unwrap();
         v.spawn_attempts += 1;
-        match VideoPipe::spawn(&info, from_map_ms, ffmpeg.as_deref()) {
+        match VideoPipe::spawn(&info, from_map_ms, ffmpeg.as_deref(), hw) {
             Some(pipe) => v.source = Some(pipe),
             None => {
-                v.finished = true;
+                // 带硬解 spawn 失败:标记回退,交泵以 CPU 原位重试;
+                // CPU 也失败才判耗尽。
+                if v.note_hwaccel_failure(hw.resolve().is_some()) {
+                    v.retry_from_ms = Some(from_map_ms);
+                } else {
+                    v.finished = true;
+                }
                 return false;
             }
         }
@@ -1139,7 +1284,9 @@ impl StoryboardLayer {
             }
             let (_, eof) = v.drain(f64::INFINITY, 1);
             if eof {
+                let pipe_had_hw = v.source.as_ref().is_some_and(|p| p.hwaccel);
                 if v.retry_before_first_frame() {
+                    v.note_hwaccel_failure(pipe_had_hw);
                     eprintln!(
                         "storyboard: 预热管道首帧前结束({:?}),交还泵重试",
                         v.info.path
@@ -1285,12 +1432,13 @@ mod opp_video_chain_tests {
         // 读帧线程 + 非阻塞 drain:等首帧(阻塞式 recv 兜底测试超时)。
         let mut state = VideoState {
             info: info2.clone(),
-            source: Some(VideoPipe::spawn(&info2, 0.0, None).expect("解码管道启动")),
+            source: Some(VideoPipe::spawn(&info2, 0.0, None, VideoHwaccel::Off).expect("解码管道启动")),
             finished: false,
             frame_pts: f64::NEG_INFINITY,
             spawn_attempts: 1,
             last_frame: None,
             retry_from_ms: None,
+            hwaccel_failed: false,
         };
         let (popped, _) = poll_first_frame(&mut state, std::time::Duration::from_secs(10));
         assert!(popped > 0, "读出第一帧 RGBA");
@@ -1299,12 +1447,13 @@ mod opp_video_chain_tests {
         // -ss 起播路径(懒启动从中途 spawn)同样要能出帧。
         let mut seeked = VideoState {
             info: info2.clone(),
-            source: Some(VideoPipe::spawn(&info2, 500.0, None).expect("seek 管道启动")),
+            source: Some(VideoPipe::spawn(&info2, 500.0, None, VideoHwaccel::Off).expect("seek 管道启动")),
             finished: false,
             frame_pts: f64::NEG_INFINITY,
             spawn_attempts: 1,
             last_frame: None,
             retry_from_ms: None,
+            hwaccel_failed: false,
         };
         let (popped, _) = poll_first_frame(&mut seeked, std::time::Duration::from_secs(10));
         assert!(popped > 0, "seek 后读出帧 RGBA");
