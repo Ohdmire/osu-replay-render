@@ -11,15 +11,21 @@
 //!                          PP counter (`--hud` alone = on)
 //!   --out <file.mp4>       Pipe frames to ffmpeg and encode (default if given)
 //!   --png-dir <dir>        Write PNG frames to a directory instead
-//!   --encoder <name>       auto (default: hevc-nvenc -> nvenc -> x264) |
-//!                          x264 | x265 | nvenc | hevc-nvenc
-//!   --preset <name>        x264/x265 preset or NVENC p1..p7 (auto default:
-//!                          p1 NVENC / superfast x264 / fast x265)
-//!   --tune <name>          x264 tune or NVENC hq/ll/ull (NVENC default ull)
+//!   --encoder <name>       auto (default: hevc-nvenc -> nvenc ->
+//!                          hevc-vaapi -> vaapi -> x264) | x264 | x265 |
+//!                          nvenc | hevc-nvenc | vaapi | hevc-vaapi
+//!   --preset <name>        x264/x265 preset, NVENC p1..p7, or VAAPI
+//!                          compression level (auto default: p1 NVENC /
+//!                          superfast x264 / fast x265)
+//!   --tune <name>          x264 tune or NVENC hq/ll/ull (NVENC default ull;
+//!                          ignored by VAAPI)
 //!   --crf <n>              x264/x265 quality (default 22)
-//!   --cq <n>               NVENC quality (default 30 HEVC / 26 H.264)
-//!   --rc vbr|constqp|cbr   NVENC rate control (default vbr)
-//!   --qp <n>               NVENC QP for --rc constqp
+//!   --cq <n>               NVENC quality (default 30 HEVC / 26 H.264);
+//!                          also accepted as VAAPI QP when --qp is absent
+//!   --rc vbr|constqp|cbr   NVENC/VAAPI rate control (default vbr for NVENC,
+//!                          constqp for VAAPI)
+//!   --qp <n>               Fixed QP for VAAPI (default 24) or NVENC
+//!                          --rc constqp
 //!   --gop <n>              keyframe interval
 //!   --ffmpeg-extra <arg>   extra ffmpeg argument (repeatable, applied last)
 //!   --render-only          Benchmark: render+submit only (no readback/encode)
@@ -131,22 +137,24 @@ struct Options {
     /// `None` uses the built-in Argon Pro skin (plain Argon is
     /// deliberately omitted; `"argon"` and `"argon-pro"` both resolve here).
     skin_dir: Option<std::path::PathBuf>,
-    /// auto (default: probe hevc_nvenc, then h264_nvenc, then x264) |
-    /// x264 | x265 | nvenc | hevc-nvenc.
+    /// auto (default: probe hevc_nvenc, h264_nvenc, hevc_vaapi,
+    /// h264_vaapi, then x264) | x264 | x265 | nvenc | hevc-nvenc |
+    /// vaapi | hevc-vaapi.
     encoder: String,
     /// Backward-compatible `--quality`: sets both `crf` and `cq`.
     quality: u32,
-    /// Encoder speed preset (x264/x265: medium/veryfast/...; NVENC: p1..p7).
+    /// Encoder speed preset (x264/x265: medium/veryfast/...; NVENC:
+    /// p1..p7; VAAPI: numeric compression level).
     preset: Option<String>,
     /// Encoder tune (x264: animation/film/...; NVENC: hq/ll/ull).
     tune: Option<String>,
     /// x264/x265 CRF.
     crf: Option<u32>,
-    /// NVENC CQ (default 30 for HEVC, 26 for H.264).
+    /// NVENC CQ (default 30 for HEVC, 26 for H.264); VAAPI QP fallback.
     cq: Option<u32>,
     /// NVENC rate control: vbr (default) | constqp | cbr.
     rc: Option<String>,
-    /// NVENC QP for `--rc constqp`.
+    /// Fixed QP for VAAPI (default 24) or NVENC `--rc constqp`.
     qp: Option<u32>,
     /// Keyframe interval.
     gop: Option<u32>,
@@ -518,8 +526,8 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
         set_skin(opts, &v)?;
     }
     if let Some(v) = c.encoder {
-        if !matches!(v.as_str(), "auto" | "x264" | "x265" | "nvenc" | "hevc-nvenc") {
-            return Err("config encoder must be auto, x264, x265, nvenc or hevc-nvenc".into());
+        if !matches!(v.as_str(), "auto" | "x264" | "x265" | "nvenc" | "hevc-nvenc" | "vaapi" | "hevc-vaapi") {
+            return Err("config encoder must be auto, x264, x265, nvenc, hevc-nvenc, vaapi or hevc-vaapi".into());
         }
         opts.encoder = v;
     }
@@ -687,28 +695,31 @@ fn help_text() -> &'static str {
     r#"osu_replay_render <beatmap.osu> [replay.osr] [options]
 
 常用:
-  --out <file.mp4>        导出 mp4（默认 HEVC NVENC；不可用时 H.264 NVENC；再回退 x264）
+  --out <file.mp4>        导出 mp4（默认 HEVC NVENC；不可用时 H.264 NVENC；再试 VAAPI；最后回退 x264）
   --size <WxH>            分辨率，默认 1920x1080
   --fps <n>               帧率，默认 60
   --start/--end <ms>      只渲染片段；--results off 不追加结算屏
   --autoplay              不用回放，由谱面生成（谱面预览）
 
 编码（默认即实测最高性价比）:
-  --encoder auto|hevc-nvenc|nvenc|x264|x265
-                          auto：hevc_nvenc → h264_nvenc → x264
+  --encoder auto|hevc-nvenc|nvenc|vaapi|hevc-vaapi|x264|x265
+                          auto：hevc_nvenc → h264_nvenc → hevc_vaapi → h264_vaapi → x264
   --preset <name>         NVENC p1..p7（默认 p1，p1 最快 / p7 最清晰）
                           x264 ultrafast..placebo（默认 superfast）
+                          VAAPI 数字 compression level（不填用驱动默认）
   --tune <name>           NVENC hq|ll|ull（默认 ull）；x264 animation|film|...
+                          VAAPI 忽略
   --cq <n>                NVENC 质量，默认 30（HEVC）/ 26（H.264）
-                          22 = 更高画质，34 = 更小体积
+                          22 = 更高画质，34 = 更小体积；VAAPI 无 --qp 时也作 QP
   --crf <n>               x264 质量，默认 22（18 更高画质，26 更小）
-  --rc/--qp/--gop         码率控制 / 固定 QP / 关键帧间隔
+  --rc/--qp/--gop         码率控制 / 固定 QP（VAAPI 默认 QP24）/ 关键帧间隔
   --ffmpeg-extra <arg>    追加任意 ffmpeg 参数（最后应用，可覆盖默认）
 
 推荐组合:
   最快:      --encoder hevc-nvenc --preset p1 --cq 30   （约 1.9x 于旧默认 p4/CQ22；需 HEVC 播放支持）
   高画质:    --encoder hevc-nvenc --preset p1 --cq 22   或 --encoder nvenc --preset p4 --cq 22
   仅 H.264:  --encoder nvenc --preset p1 --cq 26
+  VAAPI 编码: --encoder vaapi --qp 24（Linux 核显/独显，设备 /dev/dri/renderD128；不可用回退 x264）
   CPU 编码:  --encoder x264 --preset superfast --crf 22
   体积优先:  --encoder nvenc --preset p4 --cq 30
 
@@ -728,7 +739,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
     let autoplay = args.iter().any(|a| a == "--autoplay");
     let min_args = if autoplay { 2 } else { 3 };
     if args.len() < min_args {
-        return Err(format!("usage: {} <beatmap.osu> [replay.osr] [--autoplay] [--hud on|off] [--hd auto|on|off] [--out file.mp4] [--png-dir dir] [--size WxH] [--fps n] [--start ms] [--end ms] [--score classic] [--skin argon|argon-pro|dir] [--argon-hud] [--guides on|off] [--pp on|off] [--audio [file.mp3]] [--audio-offset ms] [--bg on|off] [--bg-opacity 0..1] [--storyboard on|off] [--video on|off] [--video-hwaccel auto|off|vaapi|d3d11va|videotoolbox|cuda] [--cursor-size 0.1..=2] [--hitsounds] [--hitsounds-volume 0..1] [--hitsounds-mixer-volume 0..1] [--skin-colours] [--upscale off|fsr|anime4k] [--results secs|off] [--results-style lazer|stable] [--results-only] [--avatar image] [--encoder auto|x264|x265|nvenc|hevc-nvenc] [--preset name] [--tune name] [--crf n] [--cq n] [--rc vbr|constqp|cbr] [--qp n] [--gop n] [--ffmpeg-extra arg] [--render-only] [--no-gpu-yuv] [--config file.json] [--limit n]  (--help 查看编码推荐)", args.get(0).map(|s| s.as_str()).unwrap_or("osu_replay_render")));
+        return Err(format!("usage: {} <beatmap.osu> [replay.osr] [--autoplay] [--hud on|off] [--hd auto|on|off] [--out file.mp4] [--png-dir dir] [--size WxH] [--fps n] [--start ms] [--end ms] [--score classic] [--skin argon|argon-pro|dir] [--argon-hud] [--guides on|off] [--pp on|off] [--audio [file.mp3]] [--audio-offset ms] [--bg on|off] [--bg-opacity 0..1] [--storyboard on|off] [--video on|off] [--video-hwaccel auto|off|vaapi|d3d11va|videotoolbox|cuda] [--cursor-size 0.1..=2] [--hitsounds] [--hitsounds-volume 0..1] [--hitsounds-mixer-volume 0..1] [--skin-colours] [--upscale off|fsr|anime4k] [--results secs|off] [--results-style lazer|stable] [--results-only] [--avatar image] [--encoder auto|x264|x265|nvenc|hevc-nvenc|vaapi|hevc-vaapi] [--preset name] [--tune name] [--crf n] [--cq n] [--rc vbr|constqp|cbr] [--qp n] [--gop n] [--ffmpeg-extra arg] [--render-only] [--no-gpu-yuv] [--config file.json] [--limit n]  (--help 查看编码推荐)", args.get(0).map(|s| s.as_str()).unwrap_or("osu_replay_render")));
     }
     let map_path = args[1].clone();
     let replay_path = if autoplay { None } else { Some(args[2].clone()) };
@@ -903,8 +914,8 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             "--encoder" => {
                 i += 1;
                 let enc = args.get(i).cloned().ok_or("--encoder needs a value")?;
-                if !matches!(enc.as_str(), "auto" | "x264" | "x265" | "nvenc" | "hevc-nvenc") {
-                    return Err("--encoder must be auto, x264, x265, nvenc or hevc-nvenc".into());
+                if !matches!(enc.as_str(), "auto" | "x264" | "x265" | "nvenc" | "hevc-nvenc" | "vaapi" | "hevc-vaapi") {
+                    return Err("--encoder must be auto, x264, x265, nvenc, hevc-nvenc, vaapi or hevc-vaapi".into());
                 }
                 opts.encoder = enc;
             }
@@ -1987,13 +1998,26 @@ fn main() {
         None
     };
 
-    // auto: HEVC NVENC -> H.264 NVENC -> x264.  Each candidate gets a tiny
-    // test encode so a listed-but-broken encoder (old driver, missing
-    // codec) still falls through instead of failing the export.
-    let probe_nvenc = |codec: &str| {
-        std::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=256x256:d=0.04",
-                   "-c:v", codec, "-f", "null", "-"])
+    // auto: HEVC NVENC -> H.264 NVENC -> HEVC VAAPI -> H.264 VAAPI -> x264.
+    // Each candidate gets a tiny test encode so a listed-but-broken encoder
+    // (old driver, missing codec/device) still falls through instead of
+    // failing the export. An explicitly requested VAAPI encoder uses the
+    // same probe and falls back to x264 when the device is unavailable.
+    const VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+    let probe_encoder = |codec: &str, vaapi: bool| {
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args(["-hide_banner", "-v", "error"]);
+        if vaapi {
+            if !std::path::Path::new(VAAPI_DEVICE).exists() {
+                return false;
+            }
+            cmd.args(["-vaapi_device", VAAPI_DEVICE]);
+        }
+        cmd.args(["-f", "lavfi", "-i", "nullsrc=s=256x256:d=0.04"]);
+        if vaapi {
+            cmd.args(["-vf", "format=nv12,hwupload"]);
+        }
+        cmd.args(["-c:v", codec, "-f", "null", "-"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -2002,11 +2026,26 @@ fn main() {
     };
     let auto_pick = opts.encoder == "auto";
     let encoder = if auto_pick {
-        if probe_nvenc("hevc_nvenc") {
+        if probe_encoder("hevc_nvenc", false) {
             "hevc-nvenc"
-        } else if probe_nvenc("h264_nvenc") {
+        } else if probe_encoder("h264_nvenc", false) {
             "nvenc"
+        } else if probe_encoder("hevc_vaapi", true) {
+            "hevc-vaapi"
+        } else if probe_encoder("h264_vaapi", true) {
+            "vaapi"
         } else {
+            "x264"
+        }
+    } else if matches!(opts.encoder.as_str(), "vaapi" | "hevc-vaapi") {
+        let codec = if opts.encoder == "hevc-vaapi" { "hevc_vaapi" } else { "h264_vaapi" };
+        if probe_encoder(codec, true) {
+            opts.encoder.as_str()
+        } else {
+            eprintln!(
+                "warning: --encoder {} unavailable ({} / {VAAPI_DEVICE}); falling back to x264",
+                opts.encoder, codec
+            );
             "x264"
         }
     } else {
@@ -2017,16 +2056,23 @@ fn main() {
     //   nvenc      p1 / CQ26 / ull   -> 1080p ~656 fps, H.264 compatible
     //   x264       superfast / CRF22 -> 1080p ~480 fps, same look as veryfast/18
     //   x265       fast / CRF22
-    let is_hw = matches!(encoder, "nvenc" | "hevc-nvenc");
+    //   VAAPI      fixed QP24 by default; --preset <n> maps to the driver's
+    //              compression level when supplied.
+    let is_nvenc = matches!(encoder, "nvenc" | "hevc-nvenc");
+    let is_vaapi = matches!(encoder, "vaapi" | "hevc-vaapi");
+    let is_hw = is_nvenc || is_vaapi;
     let codec = match encoder {
         "nvenc" => "h264_nvenc",
         "hevc-nvenc" => "hevc_nvenc",
+        "vaapi" => "h264_vaapi",
+        "hevc-vaapi" => "hevc_vaapi",
         "x265" => "libx265",
         _ => "libx264",
     };
     let (default_preset, default_tune, default_cq, default_crf) = match encoder {
         "hevc-nvenc" => ("p1", Some("ull"), 30, 22),
         "nvenc" => ("p1", Some("ull"), 26, 22),
+        "vaapi" | "hevc-vaapi" => ("", None, 24, 22),
         "x265" => ("fast", None, 22, 22),
         _ => ("superfast", None, 22, 22),
     };
@@ -2060,15 +2106,37 @@ fn main() {
         } else {
             "bgra"
         };
-        let mut encode_args: Vec<String> = vec![
-            "-c:v".into(), codec.into(),
-            "-preset".into(), preset.clone(),
-        ];
-        if let Some(t) = &tune {
-            encode_args.push("-tune".into());
-            encode_args.push(t.clone());
+        let mut encode_args: Vec<String> = Vec::new();
+        if is_vaapi {
+            // Input may already be NV12 (GPU readback) or BGRA/BGR0; the
+            // filter normalizes it before uploading to a VAAPI surface.
+            encode_args.push("-vf".into());
+            encode_args.push("format=nv12,hwupload".into());
         }
-        if is_hw {
+        encode_args.push("-c:v".into());
+        encode_args.push(codec.into());
+        if is_vaapi {
+            if let Some(level) = opts.preset.as_deref().and_then(|v| v.parse::<u32>().ok()) {
+                encode_args.push("-compression_level".into());
+                encode_args.push(level.to_string());
+            }
+        } else {
+            encode_args.push("-preset".into());
+            encode_args.push(preset.clone());
+            if let Some(t) = &tune {
+                encode_args.push("-tune".into());
+                encode_args.push(t.clone());
+            }
+        }
+        if is_vaapi {
+            // Default to constant QP. With --rc cbr, leave bitrate control
+            // to --ffmpeg-extra (-b:v ...), matching the NVENC CBR path.
+            if opts.rc.as_deref() != Some("cbr") {
+                let qp = opts.qp.or(opts.cq).unwrap_or(default_cq);
+                encode_args.push("-qp".into());
+                encode_args.push(qp.to_string());
+            }
+        } else if is_nvenc {
             let rc = opts.rc.clone().unwrap_or_else(|| "vbr".to_string());
             encode_args.push("-rc".into());
             encode_args.push(rc.clone());
@@ -2113,24 +2181,35 @@ fn main() {
         // User extras last so they can override any default above.
         encode_args.extend(opts.ffmpeg_extra.iter().cloned());
 
+        let (quality_label, quality_value) = if is_vaapi {
+            ("qp", opts.qp.or(opts.cq).unwrap_or(default_cq))
+        } else if is_nvenc {
+            ("cq", opts.cq.unwrap_or(default_cq))
+        } else {
+            ("crf", opts.crf.unwrap_or(default_crf))
+        };
         eprintln!(
-            "encoder: {} (codec {codec}, preset {preset}, tune {}, quality {}/{}, input {in_pix_fmt}, yuv {use_yuv})",
+            "encoder: {} (codec {codec}, preset {}, tune {}, quality {quality_label}/{quality_value}, input {in_pix_fmt}, yuv {use_yuv})",
             encoder,
+            if preset.is_empty() { "-" } else { &preset },
             tune.as_deref().unwrap_or("-"),
-            if is_hw { "cq" } else { "crf" },
-            if is_hw { opts.cq.unwrap_or(default_cq) } else { opts.crf.unwrap_or(default_crf) },
         );
         if auto_pick {
-            let q_label = if is_hw { "CQ" } else { "CRF" };
-            let q_value = if is_hw { opts.cq.unwrap_or(default_cq) } else { opts.crf.unwrap_or(default_crf) };
             eprintln!(
-                "hint: auto -> {} {} {}{} (best speed/size). Use --encoder nvenc for H.264, --cq/--crf to tune quality.",
-                encoder, preset, q_label, q_value
+                "hint: auto -> {}{} {}{} (best speed/size). Use --encoder nvenc/vaapi for H.264, --cq/--qp/--crf to tune quality.",
+                encoder,
+                if preset.is_empty() { String::new() } else { format!(" {preset}") },
+                quality_label.to_uppercase(),
+                quality_value
             );
         }
 
         let mut cmd = std::process::Command::new("ffmpeg");
-        cmd.arg("-y")
+        cmd.arg("-y");
+        if is_vaapi {
+            cmd.arg("-vaapi_device").arg(VAAPI_DEVICE);
+        }
+        cmd
             .arg("-f").arg("rawvideo")
             .arg("-pix_fmt").arg(in_pix_fmt)
             .arg("-s").arg(format!("{}x{}", opts.width, opts.height))
