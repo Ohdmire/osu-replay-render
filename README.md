@@ -66,7 +66,7 @@ osu_replay_render map.osu replay.osr --results-only --png-dir out --fps 1 --resu
 | `--break-lighten <on\|off>` | `on` | 休息段背景自动提亮 |
 | `--storyboard <on\|off>` | `off` | 渲染 `.osu` `[Events]` + `.osb` 故事板（由 `osu-storyboard-render` 驱动） |
 | `--video <on\|off>` | `off` | 渲染故事板视频层（与 `--storyboard` 独立，经 ffmpeg 解码） |
-| `--video-hwaccel <auto\|off\|vaapi\|d3d11va\|videotoolbox\|cuda>` | `auto` | 视频解码硬解：给解码 ffmpeg 在 `-i` 前加 `-hwaccel`。`auto` 按平台选（Linux→vaapi，需 `/dev/dri/renderD128`；Windows→d3d11va；macOS→videotoolbox），`off` 为纯 CPU 解码（旧行为）；硬解起不来/无首帧时自动回退 CPU 解码，不裁视频开头。帧仍经 RGBA 管道回内存，省的是解码 CPU。参考实测（Ryzen 7 5700U 核显，Marisa 带视频谱面 1080p 纯渲染 6001 帧）：CPU 解码约 408 fps，VAAPI 硬解约 850 fps |
+| `--video-hwaccel <auto\|off\|vaapi\|d3d11va\|videotoolbox\|cuda>` | `auto` | 视频解码硬解：给解码 ffmpeg 在 `-i` 前加 `-hwaccel`。`auto` 按平台选（Linux→vaapi，需 `/dev/dri/renderD128`；Windows→d3d11va；macOS→videotoolbox），`off` 为纯 CPU 解码（旧行为）；硬解起不来/无首帧时自动回退 CPU 解码，不裁视频开头。桌面解码管道输出 NV12（双平面上传 Y: R8 + UV: Rg8，GPU 按视频色彩矩阵转 RGBA；超分开启时仍走 RGBA 管道，Android MediaCodec 路径不变）。参考实测（Ryzen 7 5700U 核显，Marisa 带视频谱面 1080p 纯渲染 6001 帧）：RGBA 管道 + VAAPI 约 698 fps，NV12 管道 + VAAPI 约 784 fps（+12.4%）；CPU 解码 438→588 fps（+34%）；截帧与 RGBA 版逐像素一致 |
 | `--upscale <off\|fsr\|anime4k>` | `off` | 背景图与故事板视频超分（FSR 1 / Anime4K） |
 | `--kiai-flash <on\|off>` | `off` | Kiai 节拍闪烁效果 |
 

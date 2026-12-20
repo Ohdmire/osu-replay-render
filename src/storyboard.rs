@@ -69,6 +69,31 @@ pub struct VideoInfo {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    /// 色彩矩阵(bt601/bt709/bt2020,ffprobe color_space;未知按 bt601)。
+    /// NV12 管道在 GPU 转换时用,须与 ffmpeg 转 RGBA 时的矩阵一致。
+    pub color_matrix: ColorMatrix,
+    /// 是否 full range(ffprobe color_range=pc);默认 limited(tv)。
+    pub full_range: bool,
+}
+
+/// YUV→RGB 色彩矩阵(视频流元数据)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ColorMatrix {
+    #[default]
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+impl ColorMatrix {
+    /// (Kr, Kb) 系数。
+    fn kr_kb(self) -> (f32, f32) {
+        match self {
+            Self::Bt601 => (0.299, 0.114),
+            Self::Bt709 => (0.2126, 0.0722),
+            Self::Bt2020 => (0.2627, 0.0593),
+        }
+    }
 }
 
 /// Parsed storyboard, GPU-independent: built before the renderer exists so
@@ -134,7 +159,7 @@ fn probe_video(info: &mut VideoInfo, ffprobe: Option<&std::path::Path>) {
         }
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    let Some(csv) = run("stream=width,height,avg_frame_rate,duration") else { return };
+    let Some(csv) = run("stream=width,height,avg_frame_rate,duration,color_space,color_range") else { return };
     let mut parts = csv.split(',');
     if let (Some(w), Some(h)) = (parts.next().and_then(|v| v.parse().ok()), parts.next().and_then(|v| v.parse().ok())) {
         info.width = w;
@@ -171,6 +196,18 @@ fn probe_video(info: &mut VideoInfo, ffprobe: Option<&std::path::Path>) {
         }
     }
     let secs: Option<f64> = parts.next().and_then(|v| v.parse().ok());
+    // 色彩元数据(NV12 GPU 转换用):未知/缺失按 bt601 limited,与
+    // ffmpeg swscale 对无标记流的默认一致。
+    if let Some(cs) = parts.next() {
+        info.color_matrix = match cs.trim() {
+            "bt709" => ColorMatrix::Bt709,
+            "bt2020nc" | "bt2020c" => ColorMatrix::Bt2020,
+            _ => ColorMatrix::Bt601,
+        };
+    }
+    if let Some(cr) = parts.next() {
+        info.full_range = cr.trim() == "pc";
+    }
     let secs = match secs {
         Some(s) if s > 0.0 => Some(s),
         // 容器无流级时长时查 format=duration。
@@ -215,6 +252,8 @@ pub fn parse_beatmap_bins(
                 width: 0,
                 height: 0,
                 fps: 0.0,
+                color_matrix: ColorMatrix::default(),
+                full_range: false,
             }),
             None => {
                 eprintln!("storyboard: 视频文件未找到: {} (map root: {:?})", v.path, root);
@@ -250,6 +289,8 @@ pub fn parse_beatmap_sourced(
                 width: 0,
                 height: 0,
                 fps: 0.0,
+                color_matrix: ColorMatrix::default(),
+                full_range: false,
             }),
             None => {
                 eprintln!("storyboard: 视频文件未解析到: {}", v.path);
@@ -400,6 +441,8 @@ impl ParsedStoryboard {
             #[cfg(not(target_os = "android"))]
             last_frame: None,
             #[cfg(not(target_os = "android"))]
+            last_frame_nv12: false,
+            #[cfg(not(target_os = "android"))]
             retry_from_ms: None,
             hwaccel_failed: false,
         });
@@ -420,6 +463,13 @@ impl ParsedStoryboard {
             passing: true,
             video_enabled: true,
             video_hwaccel: VideoHwaccel::Auto,
+            video_upscale_on: false,
+            #[cfg(not(target_os = "android"))]
+            nv12_conv: None,
+            #[cfg(not(target_os = "android"))]
+            device: device.clone(),
+            #[cfg(not(target_os = "android"))]
+            queue: queue.clone(),
         }
     }
 }
@@ -518,6 +568,15 @@ struct VideoPipe {
     last_pts_ms: f64,
     /// 本管道是否带了 `-hwaccel` 参数(首帧前失败时据此回退 CPU)。
     hwaccel: bool,
+    /// 管道像素格式:true = NV12(桌面默认,帧字节 w*h*3/2),
+    /// false = RGBA(超分开启时,走库内 write_frame 超分链)。
+    nv12: bool,
+}
+
+/// NV12 一帧字节数:Y 平面 w*h + UV 平面 ceil(w/2)*ceil(h/2)*2。
+fn nv12_frame_len(w: u32, h: u32) -> usize {
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    (w * h + cw * ch * 2) as usize
 }
 
 /// 读帧线程通道容量:解码追帧(快进补播)时限制在途帧的内存
@@ -533,13 +592,15 @@ impl VideoPipe {
         from_map_ms: f64,
         ffmpeg: Option<&std::path::Path>,
         hwaccel: VideoHwaccel,
+        nv12: bool,
     ) -> Option<VideoPipe> {
         let bin = ffmpeg.unwrap_or_else(|| std::path::Path::new("ffmpeg"));
         let seek_s = ((from_map_ms - info.start_ms as f64).max(0.0) / 1000.0).max(0.0);
         let mut cmd = std::process::Command::new(bin);
         cmd.args(["-v", "error", "-nostdin"]).stdout(std::process::Stdio::piped());
         // 硬解参数必须在 -i 前;-ss 同为输入选项,共存不影响快速 seek。
-        // 只加 -hwaccel 时 ffmpeg 自动 hwdownload,帧仍以 RGBA 过管道。
+        // 只加 -hwaccel 时 ffmpeg 自动 hwdownload;NV12 是硬解原生格式,
+        // hwdownload 后零转换直达管道。
         let hw = hwaccel.resolve();
         if let Some(hw) = hw {
             cmd.args(["-hwaccel", hw]);
@@ -554,7 +615,7 @@ impl VideoPipe {
         // 立即退出,管道一个字节都读不到(stderr 已丢弃,完全静默)。
         cmd.arg("-i")
             .arg(&info.path)
-            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .args(["-f", "rawvideo", "-pix_fmt", if nv12 { "nv12" } else { "rgba" }, "-"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         // 后台宿主(壁纸)不起控制台窗口;其余平台/场景无副作用
@@ -577,7 +638,12 @@ impl VideoPipe {
             }
         };
         let stdout = child.stdout.take()?;
-        let frames = Self::spawn_frame_reader(stdout, (info.width * info.height * 4) as usize);
+        let frame_len = if nv12 {
+            nv12_frame_len(info.width, info.height)
+        } else {
+            (info.width * info.height * 4) as usize
+        };
+        let frames = Self::spawn_frame_reader(stdout, frame_len);
         let step_ms = if info.fps > 0.0 { 1000.0 / info.fps } else { 33.0 };
         let next_pts_ms = info.start_ms as f64 + seek_s * 1000.0;
         log::info!("[video-probe] spawn: -ss {seek_s:.3}s next_pts={next_pts_ms:.0}ms step={step_ms:.1}ms");
@@ -590,6 +656,7 @@ impl VideoPipe {
             first_frame_at: None,
             last_pts_ms: f64::NEG_INFINITY,
             hwaccel: hw.is_some(),
+            nv12,
         })
     }
 
@@ -662,6 +729,7 @@ impl VideoPipe {
                 first_frame_at,
                 last_pts_ms: f64::NEG_INFINITY,
                 hwaccel: false,
+                nv12: false,
             },
             tx,
         )
@@ -697,6 +765,9 @@ struct VideoState {
     /// 最近入纹理的帧(超分链热切时重推;Android 邮箱路径不用)。
     #[cfg(not(target_os = "android"))]
     last_frame: Option<Vec<u8>>,
+    /// last_frame 是否为 NV12(false = RGBA,超分管道)。
+    #[cfg(not(target_os = "android"))]
+    last_frame_nv12: bool,
     /// 失败重试的保留 seek 目标(map ms):首帧前管道死亡/启动超时的
     /// 重试必须落回原目标 —— 按"当前渲染时刻"重试会把从未显示过的
     /// 开头裁掉。消费后清空。
@@ -724,6 +795,7 @@ impl VideoState {
                     pipe.last_pts_ms = pipe.next_pts_ms;
                     pipe.next_pts_ms += pipe.step_ms;
                     self.frame_pts = pipe.last_pts_ms;
+                    self.last_frame_nv12 = pipe.nv12;
                     self.last_frame = Some(frame);
                     popped += 1;
                 }
@@ -779,6 +851,291 @@ impl VideoState {
     }
 }
 
+/// NV12→RGBA GPU 转换器:桌面管道帧双平面上传(Y: R8, UV: Rg8),
+/// compute 按色彩矩阵转成 RGBA 纹理供精灵合成采样。相比 RGBA 管道
+/// 省 5/8 的管道/上传字节与 CPU 格式转换;代价是一次全帧 compute。
+#[cfg(not(target_os = "android"))]
+struct Nv12Converter {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    params: wgpu::Buffer,
+    size: (u32, u32),
+    y_tex: Option<wgpu::Texture>,
+    uv_tex: Option<wgpu::Texture>,
+    out_tex: Option<wgpu::Texture>,
+    bind: Option<wgpu::BindGroup>,
+    registered: bool,
+}
+
+#[cfg(not(target_os = "android"))]
+const NV12_WGSL: &str = r#"
+struct Params {
+    m0: vec4<f32>,
+    m1: vec4<f32>,
+    m2: vec4<f32>,
+    offset: vec4<f32>,
+    size: vec2<u32>,
+    _pad: vec2<u32>,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var y_tex: texture_2d<f32>;
+@group(0) @binding(2) var uv_tex: texture_2d<f32>;
+@group(0) @binding(3) var samp: sampler;
+@group(0) @binding(4) var out_tex: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.size.x || gid.y >= params.size.y) { return; }
+    let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(params.size);
+    let y = textureSampleLevel(y_tex, samp, uv, 0.0).r;
+    let cbcr = textureSampleLevel(uv_tex, samp, uv, 0.0).rg;
+    let yuv = vec3<f32>(y, cbcr.x, cbcr.y) - params.offset.xyz;
+    let rgb = vec3<f32>(
+        dot(params.m0.xyz, yuv),
+        dot(params.m1.xyz, yuv),
+        dot(params.m2.xyz, yuv),
+    );
+    textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}
+"#;
+
+#[cfg(not(target_os = "android"))]
+impl Nv12Converter {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nv12 convert"),
+            source: wgpu::ShaderSource::Wgsl(NV12_WGSL.into()),
+        });
+        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nv12 convert layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                tex_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nv12 convert pipeline layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("nv12 convert pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nv12 sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nv12 params"),
+            size: 96,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline,
+            layout,
+            sampler,
+            params,
+            size: (0, 0),
+            y_tex: None,
+            uv_tex: None,
+            out_tex: None,
+            bind: None,
+            registered: false,
+        }
+    }
+
+    fn make_tex(
+        device: &wgpu::Device,
+        label: &str,
+        w: u32,
+        h: u32,
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+    ) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    /// 上传一帧 NV12 并转换;输出纹理新建/重建时返回其克隆供注册,
+    /// 尺寸不变时返回 None(compute 原地更新,槽位已绑同一张)。
+    fn convert(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        frame: &[u8],
+        matrix: ColorMatrix,
+        full_range: bool,
+    ) -> Option<wgpu::Texture> {
+        if frame.len() < nv12_frame_len(w, h) {
+            return None;
+        }
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        if self.size != (w, h) {
+            self.size = (w, h);
+            self.registered = false;
+            self.y_tex = Some(Self::make_tex(
+                device, "video nv12 y", w, h,
+                wgpu::TextureFormat::R8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            ));
+            self.uv_tex = Some(Self::make_tex(
+                device, "video nv12 uv", cw, ch,
+                wgpu::TextureFormat::Rg8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            ));
+            self.out_tex = Some(Self::make_tex(
+                device, "video nv12 out", w, h,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::COPY_DST,
+            ));
+            let y_view = self.y_tex.as_ref().unwrap().create_view(&Default::default());
+            let uv_view = self.uv_tex.as_ref().unwrap().create_view(&Default::default());
+            let out_view = self.out_tex.as_ref().unwrap().create_view(&Default::default());
+            self.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nv12 convert bind"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&y_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&uv_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&out_view) },
+                ],
+            }));
+            let (kr, kb) = matrix.kr_kb();
+            let kg = 1.0 - kr - kb;
+            let (ys, uvs, yoff) = if full_range {
+                (1.0f32, 1.0f32, 0.0f32)
+            } else {
+                (255.0 / 219.0, 255.0 / 224.0, 16.0 / 255.0)
+            };
+            let rv = 2.0 * (1.0 - kr) * uvs;
+            let gu = -2.0 * kb * (1.0 - kb) / kg * uvs;
+            let gv = -2.0 * kr * (1.0 - kr) / kg * uvs;
+            let bu = 2.0 * (1.0 - kb) * uvs;
+            let mut buf = [0f32; 24];
+            buf[0..3].copy_from_slice(&[ys, 0.0, rv]);
+            buf[4..7].copy_from_slice(&[ys, gu, gv]);
+            buf[8..11].copy_from_slice(&[ys, bu, 0.0]);
+            buf[12..15].copy_from_slice(&[yoff, 0.5, 0.5]);
+            let mut bytes: Vec<u8> = buf.iter().flat_map(|f| f.to_le_bytes()).collect();
+            bytes[80..84].copy_from_slice(&w.to_le_bytes());
+            bytes[84..88].copy_from_slice(&h.to_le_bytes());
+            queue.write_buffer(&self.params, 0, &bytes);
+        }
+        let y_len = (w * h) as usize;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.y_tex.as_ref().unwrap(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &frame[..y_len],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.uv_tex.as_ref().unwrap(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &frame[y_len..y_len + (cw * ch * 2) as usize],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cw * 2),
+                rows_per_image: Some(ch),
+            },
+            wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 },
+        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("nv12 convert"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nv12 convert pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, self.bind.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        queue.submit([encoder.finish()]);
+        if self.registered {
+            None
+        } else {
+            self.registered = true;
+            self.out_tex.clone()
+        }
+    }
+}
+
 /// The GPU half: the library's sprite renderer, compositing directly
 /// into the host atlas slots, all on the host renderer's device/queue.
 pub struct StoryboardLayer {
@@ -809,6 +1166,17 @@ pub struct StoryboardLayer {
     video_enabled: bool,
     /// 视频解码硬解方式(`--video-hwaccel`,默认 auto)。
     video_hwaccel: VideoHwaccel,
+    /// 视频超分是否开启:开启时管道走 RGBA(库内超分链吃 RGBA),
+    /// 关闭时走 NV12 + 本层 GPU 转换。
+    video_upscale_on: bool,
+    /// NV12→RGBA GPU 转换器(桌面管道;Android 不用)。
+    #[cfg(not(target_os = "android"))]
+    nv12_conv: Option<Nv12Converter>,
+    /// 转换器用的 device/queue 克隆(into_layer 注入)。
+    #[cfg(not(target_os = "android"))]
+    device: wgpu::Device,
+    #[cfg(not(target_os = "android"))]
+    queue: wgpu::Queue,
 }
 
 impl StoryboardLayer {
@@ -949,6 +1317,10 @@ impl StoryboardLayer {
         mode: osu_storyboard_render::render::upscale::UpscaleMode,
         target: (u32, u32),
     ) {
+        self.video_upscale_on = !matches!(
+            mode,
+            osu_storyboard_render::render::upscale::UpscaleMode::Off
+        );
         self.sb.set_video_upscale(mode, target);
         // 立刻重建当前帧:暂停时 pump_video 不出帧(时钟冻结),新链
         // 要等下一帧才会被采样 —— 把最近入纹理的帧重推过新链,
@@ -958,8 +1330,18 @@ impl StoryboardLayer {
             let (w, h) = (v.info.width, v.info.height);
             if v.source.is_some() && w > 0 && h > 0 {
                 #[cfg(not(target_os = "android"))]
-                if let Some(frame) = v.last_frame.as_ref() {
-                    self.sb.write_frame(VIDEO_KEY, w, h, frame);
+                if let Some(frame) = v.last_frame.clone() {
+                    if v.last_frame_nv12 {
+                        // NV12 留档帧:超分链吃 RGBA,格式不符——重置管道,
+                        // 下一拍按新格式 respawn(暂停时等新帧)。
+                        if self.video_upscale_on {
+                            self.reset_video();
+                        } else {
+                            self.push_nv12_frame(w, h, &frame);
+                        }
+                    } else {
+                        self.sb.write_frame(VIDEO_KEY, w, h, &frame);
+                    }
                 }
                 #[cfg(target_os = "android")]
                 if let Some((fw, fh, rgba)) = v.source.as_ref() {
@@ -1135,6 +1517,23 @@ impl StoryboardLayer {
     /// 按启动失败处理(保留 seek 目标重试;重试额度用尽则放弃视频)。
     const VIDEO_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+    /// NV12 帧入纹理:双平面上传 + GPU 转 RGBA,输出纹理注册进
+    /// 视频槽位(尺寸不变时零重绑,compute 原地更新)。
+    #[cfg(not(target_os = "android"))]
+    fn push_nv12_frame(&mut self, w: u32, h: u32, frame: &[u8]) {
+        let (matrix, full) = match &self.video {
+            Some(v) => (v.info.color_matrix, v.info.full_range),
+            None => (ColorMatrix::default(), false),
+        };
+        if self.nv12_conv.is_none() {
+            self.nv12_conv = Some(Nv12Converter::new(&self.device));
+        }
+        let conv = self.nv12_conv.as_mut().unwrap();
+        if let Some(tex) = conv.convert(&self.device, &self.queue, w, h, frame, matrix, full) {
+            self.sb.set_frame_texture(VIDEO_KEY, tex, w, h);
+        }
+    }
+
     /// 推进桌面视频解码器到时刻 t(非阻塞读帧直到追上或达单拍上限;
     /// 渲染时间单调递增,与管道节奏天然同步)。
     #[cfg(not(target_os = "android"))]
@@ -1160,7 +1559,7 @@ impl StoryboardLayer {
             let info = v.info.clone();
             let ffmpeg = self.ffmpeg_bin.clone();
             let hw = v.effective_hwaccel(self.video_hwaccel);
-            v.source = VideoPipe::spawn(&info, from, ffmpeg.as_deref(), hw);
+            v.source = VideoPipe::spawn(&info, from, ffmpeg.as_deref(), hw, !self.video_upscale_on);
             if v.source.is_none() {
                 // spawn 失败且带了硬解:先回退 CPU 原位重试一次,
                 // CPU 也起不来才判耗尽(ffmpeg 本体缺失一类)。
@@ -1216,8 +1615,17 @@ impl StoryboardLayer {
             v.finished = true;
         }
         if popped > 0 {
-            if let Some(frame) = v.last_frame.as_ref() {
-                self.sb.write_frame(VIDEO_KEY, w, h, frame);
+            // take 出来再推,避免与 self 的可变借用冲突;推完放回留档。
+            if let Some(frame) = v.last_frame.take() {
+                let nv12 = v.last_frame_nv12;
+                if nv12 {
+                    self.push_nv12_frame(w, h, &frame);
+                } else {
+                    self.sb.write_frame(VIDEO_KEY, w, h, &frame);
+                }
+                if let Some(v) = &mut self.video {
+                    v.last_frame = Some(frame);
+                }
             }
         }
     }
@@ -1264,7 +1672,7 @@ impl StoryboardLayer {
         };
         let v = self.video.as_mut().unwrap();
         v.spawn_attempts += 1;
-        match VideoPipe::spawn(&info, from_map_ms, ffmpeg.as_deref(), hw) {
+        match VideoPipe::spawn(&info, from_map_ms, ffmpeg.as_deref(), hw, !self.video_upscale_on) {
             Some(pipe) => v.source = Some(pipe),
             None => {
                 // 带硬解 spawn 失败:标记回退,交泵以 CPU 原位重试;
@@ -1296,7 +1704,12 @@ impl StoryboardLayer {
                     v.finished = true;
                     if let Some(frame) = v.last_frame.as_ref() {
                         let (w, h) = (v.info.width, v.info.height);
-                        self.sb.write_frame(VIDEO_KEY, w, h, frame);
+                        let frame = frame.clone();
+                        if v.last_frame_nv12 {
+                            self.push_nv12_frame(w, h, &frame);
+                        } else {
+                            self.sb.write_frame(VIDEO_KEY, w, h, &frame);
+                        }
                     }
                 }
                 return false;
@@ -1315,7 +1728,12 @@ impl StoryboardLayer {
         }
         if let Some(frame) = v.last_frame.as_ref() {
             let (w, h) = (v.info.width, v.info.height);
-            self.sb.write_frame(VIDEO_KEY, w, h, frame);
+            let frame = frame.clone();
+            if v.last_frame_nv12 {
+                self.push_nv12_frame(w, h, &frame);
+            } else {
+                self.sb.write_frame(VIDEO_KEY, w, h, &frame);
+            }
         }
         false
     }
@@ -1432,26 +1850,28 @@ mod opp_video_chain_tests {
         // 读帧线程 + 非阻塞 drain:等首帧(阻塞式 recv 兜底测试超时)。
         let mut state = VideoState {
             info: info2.clone(),
-            source: Some(VideoPipe::spawn(&info2, 0.0, None, VideoHwaccel::Off).expect("解码管道启动")),
+            source: Some(VideoPipe::spawn(&info2, 0.0, None, VideoHwaccel::Off, true).expect("解码管道启动")),
             finished: false,
             frame_pts: f64::NEG_INFINITY,
             spawn_attempts: 1,
             last_frame: None,
+            last_frame_nv12: false,
             retry_from_ms: None,
             hwaccel_failed: false,
         };
         let (popped, _) = poll_first_frame(&mut state, std::time::Duration::from_secs(10));
         assert!(popped > 0, "读出第一帧 RGBA");
-        assert_eq!(state.last_frame.as_ref().unwrap().len(), 160 * 120 * 4, "帧尺寸");
+        assert_eq!(state.last_frame.as_ref().unwrap().len(), 160 * 120 * 3 / 2, "NV12 帧尺寸");
         drop(state);
         // -ss 起播路径(懒启动从中途 spawn)同样要能出帧。
         let mut seeked = VideoState {
             info: info2.clone(),
-            source: Some(VideoPipe::spawn(&info2, 500.0, None, VideoHwaccel::Off).expect("seek 管道启动")),
+            source: Some(VideoPipe::spawn(&info2, 500.0, None, VideoHwaccel::Off, true).expect("seek 管道启动")),
             finished: false,
             frame_pts: f64::NEG_INFINITY,
             spawn_attempts: 1,
             last_frame: None,
+            last_frame_nv12: false,
             retry_from_ms: None,
             hwaccel_failed: false,
         };
@@ -1484,6 +1904,8 @@ mod opp_video_chain_tests {
                     width: 0,
                     height: 0,
                     fps: 0.0,
+                    color_matrix: ColorMatrix::default(),
+                    full_range: false,
                 };
                 probe_video(&mut rot, None);
                 assert_eq!((rot.width, rot.height), (120, 160), "旋转视频交换宽高");
@@ -1516,12 +1938,15 @@ mod opp_video_chain_tests {
                 width: 160,
                 height: 120,
                 fps: 25.0,
+                color_matrix: ColorMatrix::default(),
+                full_range: false,
             },
             source: Some(pipe),
             finished: false,
             frame_pts: f64::NEG_INFINITY,
             spawn_attempts: 1,
             last_frame: None,
+            last_frame_nv12: false,
             retry_from_ms: None,
             hwaccel_failed: false,
         }
