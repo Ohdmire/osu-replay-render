@@ -1284,7 +1284,7 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
         &diff,
         px([c[0], y + diff_h * 0.5]),
         16.0 * s,
-        star_colour(game.stars),
+        Colour::WHITE,
         0.0,
         Blend::Alpha,
     );
