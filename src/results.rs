@@ -283,8 +283,9 @@ pub struct ModChip {
     pub legacy: Option<&'static str>,
 }
 
-/// Mods that should draw an icon. NC replaces DT and PF replaces SD, matching
-/// `OsuRuleset.ConvertFromLegacyMods`.
+/// Mods that should draw an icon, ordered in standard osu! reading order
+/// (`EZ, NF, HD, NC/DT, HT, HR, FL, PF/SD, SO, CL, SV2, TD`). NC replaces DT
+/// and PF replaces SD, matching `OsuRuleset.ConvertFromLegacyMods`.
 pub fn active_mods(mods: &Mods) -> Vec<ModChip> {
     let mut v = Vec::new();
     // DifficultyReduction (Lime1): EZ, HT, NF.
@@ -303,36 +304,36 @@ pub fn active_mods(mods: &Mods) -> Vec<ModChip> {
     if mods.easy {
         push(&mut v, "EZ", lime, 0, Some("selection-mod-easy"));
     }
-    if mods.half_time {
-        push(&mut v, "HT", lime, 8, Some("selection-mod-halftime"));
-    }
     if mods.no_fail {
         push(&mut v, "NF", lime, 1, Some("selection-mod-nofail"));
+    }
+    if mods.hidden {
+        push(&mut v, "HD", red, 2, Some("selection-mod-hidden"));
     }
     if mods.nightcore {
         push(&mut v, "NC", red, 7, Some("selection-mod-nightcore"));
     } else if mods.double_time {
         push(&mut v, "DT", red, 6, Some("selection-mod-doubletime"));
     }
-    if mods.flashlight {
-        push(&mut v, "FL", red, 9, Some("selection-mod-flashlight"));
-    }
-    if mods.hidden {
-        push(&mut v, "HD", red, 2, Some("selection-mod-hidden"));
+    if mods.half_time {
+        push(&mut v, "HT", lime, 8, Some("selection-mod-halftime"));
     }
     if mods.hard_rock {
         push(&mut v, "HR", red, 3, Some("selection-mod-hardrock"));
+    }
+    if mods.flashlight {
+        push(&mut v, "FL", red, 9, Some("selection-mod-flashlight"));
     }
     if mods.perfect {
         push(&mut v, "PF", red, 5, Some("selection-mod-perfect"));
     } else if mods.sudden_death {
         push(&mut v, "SD", red, 4, Some("selection-mod-suddendeath"));
     }
-    if mods.classic {
-        push(&mut v, "CL", purple, 11, None);
-    }
     if mods.spun_out {
         push(&mut v, "SO", blue, 10, Some("selection-mod-spunout"));
+    }
+    if mods.classic {
+        push(&mut v, "CL", purple, 11, None);
     }
     if mods.score_v2 {
         push(&mut v, "SV2", yellow, 12, Some("selection-mod-scorev2"));
@@ -2998,7 +2999,7 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
 
     let mut mx = cw - 64.0;
     let my = 416.0;
-    for chip in active_mods(&game.mods) {
+    for chip in active_mods(&game.mods).into_iter().rev() {
         draw_mod_icon(list, assets, [mx, my], ModIconFit::Native { scale: s, fallback: 80.0 }, &chip);
         mx -= 32.0;
     }
@@ -3060,7 +3061,7 @@ mod tests {
     use osu_replay_judge::mods::Mods;
 
     #[test]
-    fn active_mods_follow_lazer_type_then_acronym_order() {
+    fn active_mods_follow_reading_order() {
         // EZ+NF (reduction), HD+HR+DT (increase), plus Classic on a stable score.
         let bits = legacy_bits::EASY
             | legacy_bits::NOFAIL
@@ -3069,7 +3070,27 @@ mod tests {
             | legacy_bits::DOUBLETIME;
         let mods = Mods::from_legacy(bits, true).unwrap();
         let names: Vec<_> = active_mods(&mods).iter().map(|m| m.acronym).collect();
-        assert_eq!(names, ["EZ", "NF", "DT", "HD", "HR", "CL"]);
+        assert_eq!(names, ["EZ", "NF", "HD", "DT", "HR", "CL"]);
+
+        let hd_dt = Mods::from_legacy(legacy_bits::HIDDEN | legacy_bits::DOUBLETIME, false).unwrap();
+        let names: Vec<_> = active_mods(&hd_dt).iter().map(|m| m.acronym).collect();
+        assert_eq!(names, ["HD", "DT"]);
+
+        let hd_nc_fl = Mods::from_legacy(
+            legacy_bits::HIDDEN | legacy_bits::NIGHTCORE | legacy_bits::FLASHLIGHT,
+            false,
+        )
+        .unwrap();
+        let names: Vec<_> = active_mods(&hd_nc_fl).iter().map(|m| m.acronym).collect();
+        assert_eq!(names, ["HD", "NC", "FL"]);
+
+        let ez_hd_ht = Mods::from_legacy(
+            legacy_bits::EASY | legacy_bits::HIDDEN | legacy_bits::HALFTIME,
+            false,
+        )
+        .unwrap();
+        let names: Vec<_> = active_mods(&ez_hd_ht).iter().map(|m| m.acronym).collect();
+        assert_eq!(names, ["EZ", "HD", "HT"]);
     }
 
     #[test]
