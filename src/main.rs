@@ -1184,6 +1184,10 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             "--upscale" => {
                 let m = args.get(i + 1).cloned().unwrap_or_default();
                 opts.upscale = osu_replay_render::UpscaleMode::parse(&m);
+                if cfg!(not(feature = "upscale")) && opts.upscale != osu_replay_render::UpscaleMode::Off {
+                    eprintln!("warning: --upscale ignored (built without 'upscale' feature)");
+                    opts.upscale = osu_replay_render::UpscaleMode::Off;
+                }
                 i += 1;
             }
             "--skin-colours" => {
@@ -1760,12 +1764,18 @@ fn main() {
     // BG 超分(`--upscale`):主渲染设备上一次性放大(无第二设备 —— 同
     // 进程反复建/销临时设备与 dx12 生命周期交错会偶发致命错误),
     // 放大后重打包图集热换
-    if opts.upscale != osu_replay_render::UpscaleMode::Off {
+    let upscale = if cfg!(not(feature = "upscale")) && opts.upscale != osu_replay_render::UpscaleMode::Off {
+        eprintln!("warning: --upscale ignored (built without 'upscale' feature)");
+        osu_replay_render::UpscaleMode::Off
+    } else {
+        opts.upscale
+    };
+    if upscale != osu_replay_render::UpscaleMode::Off {
         if let Some(up) = osu_replay_render::upscale_bg(
             renderer.device(),
             renderer.queue(),
             bg_image.clone(),
-            opts.upscale,
+            upscale,
             (opts.width, opts.height),
         ) {
             let (atlas2, _) = osu_replay_render::build_atlas_full_with_cover_head(
@@ -1779,7 +1789,7 @@ fn main() {
                 font_overrides.as_ref(),
                 cover_head_h_units,
             );
-            eprintln!("atlas (upscaled {:?}): {}x{}", opts.upscale, atlas2.width, atlas2.height);
+            eprintln!("atlas (upscaled {:?}): {}x{}", upscale, atlas2.width, atlas2.height);
             renderer.set_atlas(&atlas2);
         }
     }
@@ -1806,7 +1816,7 @@ fn main() {
         sb.set_video_hwaccel(opts.video_hwaccel);
         sb.set_video_sync(true);
         // 视频通道超分(`--upscale`):原帧 → FSR/Anime4K → 槽位分辨率
-        sb.set_video_upscale(opts.upscale, sb_slot);
+        sb.set_video_upscale(upscale, sb_slot);
     }
     let mut state = SceneState::new(&game, opts.width, opts.height);
     state.hud.ur_guides = opts.guides;

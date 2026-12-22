@@ -4,6 +4,11 @@ version = "0.15.11"
 edition = "2024"
 license = "MIT"
 
+[features]
+default = []
+# 实时超分(FSR 1 / Anime4K):默认关闭，仅 Aria 等需要超分的宿主开启。
+upscale = ["osu-storyboard-render/upscale"]
+
 [dependencies]
 osu_replay_judge = "0.3.5"
 # Shared .osu/.osb/.osr parsing (same version osu_replay_judge uses).

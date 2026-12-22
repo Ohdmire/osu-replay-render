@@ -1362,10 +1362,11 @@ impl StoryboardLayer {
         mode: osu_storyboard_render::render::upscale::UpscaleMode,
         target: (u32, u32),
     ) {
-        self.video_upscale_on = !matches!(
-            mode,
-            osu_storyboard_render::render::upscale::UpscaleMode::Off
-        );
+        self.video_upscale_on = cfg!(feature = "upscale")
+            && !matches!(
+                mode,
+                osu_storyboard_render::render::upscale::UpscaleMode::Off
+            );
         self.sb.set_video_upscale(mode, target);
         // 立刻重建当前帧:暂停时 pump_video 不出帧(时钟冻结),新链
         // 要等下一帧才会被采样 —— 把最近入纹理的帧重推过新链,
