@@ -24,6 +24,10 @@ pub struct ShowcaseIntro {
     pub static_poster: bool,
     /// Whether the downward beatmap specs drawer is shown in static poster mode.
     pub expanded: bool,
+    /// When true, scales the info card cluster up to fill the frame (~94% width /
+    /// ~92% height, vertically centered) for standalone cover/thumbnail export
+    /// while keeping the video intro (`cover_fill = false`) untouched.
+    pub cover_fill: bool,
     /// Average luminance (0..1) of the beatmap background (for bright/white BG adaptation).
     pub bg_luma: f32,
     /// Average luminance (0..1) of the bottom 45% of the cover strip (for adaptive title scrim).
@@ -70,6 +74,7 @@ impl Default for ShowcaseIntro {
             duration: 4.2,
             static_poster: false,
             expanded: true,
+            cover_fill: false,
             bg_luma: 0.35,
             cover_bottom_luma: 0.35,
             player_name: None,
@@ -265,6 +270,35 @@ fn stat_count(stats: &[(HitResult, i32)], target: HitResult) -> i32 {
     stats.iter().find(|(r, _)| *r == target).map(|(_, c)| *c).unwrap_or(0)
 }
 
+/// Computes `(v, head_h_units, row2_h_units, exp_h_units, top_y)` for
+/// full-bleed standalone cover export so the info card cluster fills ~95%
+/// width x ~93% height cleanly on both `16:9` (`1920x1080`) and `4:3`
+/// (`1440x1080`). When `expanded` is true, Stage 3 takes ~14.5% (clamped
+/// 60..=86u), keeping Stage 2 compact and natural.
+pub fn cover_fill_layout(screen_w: f32, screen_h: f32, expanded: bool) -> (f32, f32, f32, f32, f32) {
+    let gap_units = 10.0f32;
+    let gaps_total = if expanded { gap_units * 2.0 } else { gap_units };
+    let min_exp = if expanded { 60.0 } else { 0.0 };
+    let min_total = 148.0 + 186.0 + min_exp + gaps_total;
+    let v = ((screen_w * 0.95) / 820.0).min((screen_h * 0.93) / min_total);
+    let target_total_units = (screen_h * 0.93) / v.max(1e-4);
+    let avail = (target_total_units - gaps_total).max(148.0 + 186.0 + min_exp);
+    let (head_h_units, row2_h_units, exp_h_units) = if expanded {
+        let exp_h = (avail * 0.145).clamp(60.0, 86.0);
+        let rem = (avail - exp_h).max(148.0 + 186.0);
+        let head_h = (rem * 0.45).max(148.0);
+        let row2_h = (rem - head_h).max(186.0);
+        (head_h, row2_h, exp_h)
+    } else {
+        let head_h = (avail * 0.39).max(148.0);
+        let row2_h = (avail - head_h).max(186.0);
+        (head_h, row2_h, 0.0)
+    };
+    let total_h_px = (head_h_units + row2_h_units + exp_h_units + gaps_total) * v;
+    let top_y = (screen_h - total_h_px) * 0.5;
+    (v, head_h_units, row2_h_units, exp_h_units, top_y)
+}
+
 /// Renders one frame of the Showcase Intro at `elapsed_secs` (`0.0..=spec.duration`).
 pub fn draw_intro(
     spec: &ShowcaseIntro,
@@ -276,7 +310,15 @@ pub fn draw_intro(
     has_bg: bool,
     has_avatar: bool,
 ) {
-    let v = m.virt;
+    let (v, head_h_units, row2_h_units, exp_h_units, cover_top_y) = if spec.cover_fill {
+        cover_fill_layout(m.screen_w, m.screen_h, spec.expanded)
+    } else {
+        (m.virt, 148.0, 186.0, 60.0, 160.0 * m.virt)
+    };
+    let ry = row2_h_units / 186.0;
+    let fs = ry.powf(0.42).min(1.28);
+    let fs_sub = ry.powf(0.32).min(1.18);
+    let fs_av = ry.powf(0.22).min(1.14);
     let dur = spec.duration.max(0.5);
     let t = if spec.static_poster { dur * 0.5 } else { elapsed_secs.clamp(0.0, dur) };
 
@@ -400,14 +442,14 @@ pub fn draw_intro(
     let cluster_w = 820.0 * v;
     let cx0 = mid_x - cluster_w * 0.5;
     let cx1 = cx0 + cluster_w;
-    let top_y = 160.0 * v;
+    let top_y = cover_top_y;
 
     let prev_alpha = list.global_alpha;
 
     // =========================================================================
     // STAGE 1: FULL-BLEED HORIZONTAL COVER STRIP + FLOATING CENTERED TITLE
     // =========================================================================
-    let head_h = 148.0 * v;
+    let head_h = head_h_units * v;
     let head_y0 = top_y;
     let head_y1 = head_y0 + head_h;
     let h_a = if spec.static_poster {
@@ -457,7 +499,7 @@ pub fn draw_intro(
         // Adaptive bottom scrim for title readability (ramps up on bright/white covers)
         let scrim_t = ((spec.cover_bottom_luma - 0.35) / 0.55).clamp(0.0, 1.0);
         let scrim_max_a = 0.60 + 0.28 * scrim_t;
-        let scrim_h = 78.0 * v;
+        let scrim_h = (78.0 * v).min(head_h * 0.65);
         let sy0 = head_y1 + h_dy - scrim_h;
         let sy1 = head_y1 + h_dy;
         list.quad_gradient(
@@ -523,7 +565,7 @@ pub fn draw_intro(
     // STAGE 2: HERO CORE ROW (Left: Player+Mods | Center: Star+Diff+PP+ACC+Combo | Right: Miss/SB+Rank)
     // =========================================================================
     let row2_y0 = head_y1 + 10.0 * v;
-    let row2_h = 186.0 * v;
+    let row2_h = row2_h_units * v;
     let gap = 11.0 * v;
     let left_w = 232.0 * v;
     let center_w = 350.0 * v;
@@ -565,9 +607,9 @@ pub fn draw_intro(
         );
 
         let no_mods = mod_chips.is_empty();
-        let av_s = if no_mods { 82.0 * v } else { 76.0 * v };
+        let av_s = (if no_mods { 82.0 } else { 76.0 }) * fs_av * v;
         let av_x0 = lx0 + l_dx + if no_mods { 16.0 * v } else { 14.0 * v };
-        let av_y0 = row2_y0 + if no_mods { 26.0 * v } else { 18.0 * v };
+        let av_y0 = row2_y0 + (if no_mods { 26.0 } else { 18.0 }) * ry * v;
         let av_c = [av_x0 + av_s * 0.5, av_y0 + av_s * 0.5];
 
         list.rounded_rect(
@@ -599,16 +641,17 @@ pub fn draw_intro(
 
         let ptx = av_x0 + av_s + 12.0 * v;
         let max_name_w = (lx0 + l_dx + left_w) - ptx - 12.0 * v;
-        let (p_name_s, p_name_sz) = fit_text_ellipsis(assets.bold, player_name, 23.0 * v, 14.0 * v, max_name_w);
-        let p_lbl_w = ttf_measure(assets.bold, "PLAYER", 9.5 * v, 0.0).0;
+        let (p_name_s, p_name_sz) = fit_text_ellipsis(assets.bold, player_name, 23.0 * fs_sub * v, 14.0 * v, max_name_w);
+        let p_lbl_sz = 9.5 * fs_sub * v;
+        let p_lbl_w = ttf_measure(assets.bold, "PLAYER", p_lbl_sz, 0.0).0;
         draw_ink_centered(
             list,
             assets,
             assets.bold,
             true,
             "PLAYER",
-            [ptx + p_lbl_w * 0.5, av_y0 + 16.0 * v],
-            9.5 * v,
+            [ptx + p_lbl_w * 0.5, av_y0 + av_s * 0.21],
+            p_lbl_sz,
             Colour::from_hex(0x66CCFF).opacity(0.92),
             None,
         );
@@ -619,30 +662,31 @@ pub fn draw_intro(
             assets.bold,
             true,
             &p_name_s,
-            [ptx + p_name_w * 0.5, av_y0 + 38.0 * v],
+            [ptx + p_name_w * 0.5, av_y0 + av_s * 0.50],
             p_name_sz,
             Colour::WHITE,
             Some((Colour::from_hex(0x000000).opacity(0.75), [0.0, 2.0 * v])),
         );
         if !played_str.is_empty() {
-            let dt_w = ttf_measure(assets.semibold, played_str, 11.5 * v, 0.0).0;
+            let (dt_s, dt_sz) = fit_text_ellipsis(assets.semibold, played_str, 11.5 * fs_sub * v, 9.0 * v, max_name_w);
+            let dt_w = ttf_measure(assets.semibold, &dt_s, dt_sz, 0.0).0;
             draw_ink_centered(
                 list,
                 assets,
                 assets.semibold,
                 false,
-                played_str,
-                [ptx + dt_w * 0.5, av_y0 + 62.0 * v],
-                11.5 * v,
+                &dt_s,
+                [ptx + dt_w * 0.5, av_y0 + av_s * 0.81],
+                dt_sz,
                 Colour::from_hex(0xA8C2E2).opacity(0.88),
                 None,
             );
         }
 
         if no_mods {
-            let nm_y = row2_y0 + 145.0 * v;
+            let nm_y = row2_y0 + 145.0 * ry * v;
             let nm_w = left_w - 32.0 * v;
-            let nm_h = 30.0 * v;
+            let nm_h = 30.0 * fs_sub * v;
             list.rounded_rect(
                 [lcx, nm_y],
                 [nm_w + 2.0 * v, nm_h + 2.0 * v],
@@ -666,14 +710,14 @@ pub fn draw_intro(
                 true,
                 "NO MOD",
                 [lcx, nm_y],
-                11.5 * v,
+                11.5 * fs_sub * v,
                 Colour::from_hex(0xB8D0EC).opacity(0.88),
                 None,
             );
         } else {
-            let tray_y = row2_y0 + 143.0 * v;
+            let tray_y = row2_y0 + 143.0 * ry * v;
             let tray_w = left_w - 26.0 * v;
-            let tray_h = 60.0 * v;
+            let tray_h = 60.0 * ry.powf(0.65).min(1.50) * v;
             list.rounded_rect(
                 [lcx, tray_y],
                 [tray_w, tray_h],
@@ -683,8 +727,10 @@ pub fn draw_intro(
                 Blend::Alpha,
             );
             let n = mod_chips.len().min(4);
-            let chip_side = if n <= 2 { 45.0 } else if n == 3 { 40.0 } else { 35.0 };
+            let base_side = if n <= 2 { 45.0 } else if n == 3 { 40.0 } else { 35.0 };
             let chip_gap = if n <= 2 { 6.0 } else { 4.0 };
+            let max_side = ((tray_w / v - 20.0 - (n.saturating_sub(1)) as f32 * chip_gap) / n.max(1) as f32).max(20.0);
+            let chip_side = (base_side * ry.powf(0.30).min(1.22)).min(max_side);
             let icons_w = n as f32 * chip_side + (n.saturating_sub(1)) as f32 * chip_gap;
             let tray_right_v = (lcx + tray_w * 0.5) / v;
             let mut mx = tray_right_v - 10.0 - icons_w + chip_side * 0.5;
@@ -731,16 +777,16 @@ pub fn draw_intro(
         // Top centered Star Rating pill: [ ★ 7.42 ]
         let sr_pill_col = star_colour(stars_safe);
         let sr_text_col = star_text_colour(stars_safe);
-        let pill_w = 104.0 * v;
-        let pair_h = 28.0 * v;
-        let pill_cy = cy0 + 11.0 * v + pair_h * 0.5;
+        let pill_w = 104.0 * fs * v;
+        let pair_h = 28.0 * fs * v;
+        let pill_cy = cy0 + 11.0 * ry * v + pair_h * 0.5;
         let sr_cx = ccx;
         list.rounded_rect([sr_cx, pill_cy], [pill_w, pair_h], pair_h * 0.5, sr_pill_col, sr_pill_col, Blend::Alpha);
         let sr_str = if stars.is_finite() { format!("{stars:.2}") } else { "-".into() };
-        let sr_sz = 18.0 * v;
+        let sr_sz = 18.0 * fs * v;
         let sr_w = ttf_measure(assets.bold, &sr_str, sr_sz, 0.0).0;
-        let star_r = 7.6 * v;
-        let sr_gap = 5.5 * v;
+        let star_r = 7.6 * fs * v;
+        let sr_gap = 5.5 * fs * v;
         let sr_g_start = sr_cx - (star_r * 2.0 + sr_gap + sr_w) * 0.5;
         draw_star(list, [sr_g_start + star_r, pill_cy], star_r, sr_text_col);
         draw_ink_centered(
@@ -757,14 +803,14 @@ pub fn draw_intro(
 
         // Full-width centered Difficulty Name (auto-shrink + ellipsis fallback)
         let diff_raw = format!("[{version}]");
-        let (diff_s, diff_sz) = fit_text_ellipsis(assets.bold, &diff_raw, 19.5 * v, 13.0 * v, center_w - 28.0 * v);
+        let (diff_s, diff_sz) = fit_text_ellipsis(assets.bold, &diff_raw, 19.5 * fs * v, 13.0 * v, center_w - 28.0 * v);
         draw_ink_centered(
             list,
             assets,
             assets.bold,
             true,
             &diff_s,
-            [ccx, cy0 + 52.0 * v],
+            [ccx, cy0 + 52.0 * ry * v],
             diff_sz,
             Colour::WHITE,
             Some((sr_pill_col.opacity(0.85), [0.0, 1.5 * v])),
@@ -772,7 +818,7 @@ pub fn draw_intro(
 
         // Subtle divider
         list.rounded_rect(
-            [ccx, cy0 + 67.0 * v],
+            [ccx, cy0 + 67.0 * ry * v],
             [center_w - 32.0 * v, 1.0 * v],
             0.0,
             Colour::from_hex(0x66CCFF).opacity(0.24),
@@ -793,12 +839,12 @@ pub fn draw_intro(
         } else {
             "-".into()
         };
-        let pp_sz = 54.0 * v;
-        let unit_sz = 22.0 * v;
+        let pp_sz = 54.0 * fs * v;
+        let unit_sz = 22.0 * fs * v;
         let pp_w = ttf_measure(assets.bold, &pp_str, pp_sz, 0.0).0;
         let u_w = ttf_measure(assets.bold, "PP", unit_sz, 0.0).0;
         let pp_start = ccx - (pp_w + 6.0 * v + u_w) * 0.5;
-        let pp_cy = cy0 + 96.0 * v;
+        let pp_cy = cy0 + 96.0 * ry * v;
         draw_ink_centered(
             list,
             assets,
@@ -816,7 +862,7 @@ pub fn draw_intro(
             assets.bold,
             true,
             "PP",
-            [pp_start + pp_w + 6.0 * v + u_w * 0.5, pp_cy + 10.0 * v],
+            [pp_start + pp_w + 6.0 * v + u_w * 0.5, pp_cy + 10.0 * fs * v],
             unit_sz,
             Colour::from_hex(0x66CCFF),
             None,
@@ -831,8 +877,8 @@ pub fn draw_intro(
                 assets.bold,
                 true,
                 "FULL COMBO",
-                [ccx, cy0 + 126.0 * v],
-                11.2 * v,
+                [ccx, cy0 + 126.0 * ry * v],
+                11.2 * fs * v,
                 Colour::from_hex(0x86F4C4).opacity(0.94),
                 None,
             );
@@ -844,16 +890,16 @@ pub fn draw_intro(
                 assets.bold,
                 true,
                 &fc_s,
-                [ccx, cy0 + 126.0 * v],
-                11.2 * v,
+                [ccx, cy0 + 126.0 * ry * v],
+                11.2 * fs * v,
                 Colour::from_hex(0xB0DEFF).opacity(0.92),
                 None,
             );
         }
 
         // Secondary-important sub-box: ACCURACY | COMBO
-        let sub_y0 = cy0 + 138.0 * v;
-        let sub_h = row2_h - 148.0 * v;
+        let sub_y0 = cy0 + 138.0 * ry * v;
+        let sub_h = (row2_h - 148.0 * ry * v).max(34.0 * v);
         let sub_cy = sub_y0 + sub_h * 0.5;
         let sub_w = center_w - 24.0 * v;
         list.rounded_rect(
@@ -883,18 +929,18 @@ pub fn draw_intro(
 
         let acc_cx = ccx - sub_w * 0.25;
         let cmb_cx = ccx + sub_w * 0.25;
-        draw_ink_centered(list, assets, assets.bold, true, "ACCURACY", [acc_cx, sub_y0 + 11.0 * v], 8.5 * v, Colour::from_hex(0x8ACCF8).opacity(0.88), None);
+        draw_ink_centered(list, assets, assets.bold, true, "ACCURACY", [acc_cx, sub_y0 + sub_h * 0.29], 8.5 * fs * v, Colour::from_hex(0x8ACCF8).opacity(0.88), None);
         let acc_s = format!("{acc_pct:.2}%");
-        draw_ink_centered(list, assets, assets.bold, true, &acc_s, [acc_cx, sub_y0 + 27.5 * v], 19.0 * v, Colour::WHITE, None);
+        draw_ink_centered(list, assets, assets.bold, true, &acc_s, [acc_cx, sub_y0 + sub_h * 0.72], 19.0 * fs * v, Colour::WHITE, None);
 
-        draw_ink_centered(list, assets, assets.bold, true, "COMBO", [cmb_cx, sub_y0 + 11.0 * v], 8.5 * v, Colour::from_hex(0x8ACCF8).opacity(0.88), None);
+        draw_ink_centered(list, assets, assets.bold, true, "COMBO", [cmb_cx, sub_y0 + sub_h * 0.29], 8.5 * fs * v, Colour::from_hex(0x8ACCF8).opacity(0.88), None);
         let cmb_s = if map_max_combo > 0 {
             format!("{} / {}x", fmt_thousands(max_combo), fmt_thousands(map_max_combo))
         } else {
             format!("{}x", fmt_thousands(max_combo))
         };
-        let (cmb_fit, cmb_sz) = fit_text_ellipsis(assets.bold, &cmb_s, 17.5 * v, 12.5 * v, sub_w * 0.46);
-        draw_ink_centered(list, assets, assets.bold, true, &cmb_fit, [cmb_cx, sub_y0 + 27.5 * v], cmb_sz, Colour::WHITE, None);
+        let (cmb_fit, cmb_sz) = fit_text_ellipsis(assets.bold, &cmb_s, 17.5 * fs * v, 12.5 * v, sub_w * 0.46);
+        draw_ink_centered(list, assets, assets.bold, true, &cmb_fit, [cmb_cx, sub_y0 + sub_h * 0.72], cmb_sz, Colour::WHITE, None);
     }
 
     // --- 2C. RIGHT COLUMN: ADAPTIVE 3-STATE MISS/SB + RANK ---
@@ -938,15 +984,15 @@ pub fn draw_intro(
                 rank_col.opacity(0.92),
                 1.8 * v,
             );
-            draw_ink_centered(list, assets, assets.bold, true, "RANK", [rkcx, row2_y0 + 23.0 * v], 12.5 * v, rank_text_col.opacity(0.9), None);
+            draw_ink_centered(list, assets, assets.bold, true, "RANK", [rkcx, row2_y0 + 23.0 * ry * v], 12.5 * fs * v, rank_text_col.opacity(0.9), None);
             draw_ink_centered(
                 list,
                 assets,
                 assets.venera,
                 true,
                 rank_letter,
-                [rkcx, row2_y0 + 106.0 * v],
-                if rank_letter.len() > 1 { 66.0 * v } else { 82.0 * v },
+                [rkcx, row2_y0 + 106.0 * ry * v],
+                (if rank_letter.len() > 1 { 66.0 } else { 82.0 }) * fs * v,
                 rank_text_col,
                 Some((rank_col.opacity(0.65), [0.0, 3.0 * v])),
             );
@@ -974,22 +1020,22 @@ pub fn draw_intro(
                     red.opacity(0.90),
                     1.5 * v,
                 );
-                draw_ink_centered(list, assets, assets.bold, true, "MISS", [mcx, row2_y0 + 21.0 * v], 10.5 * v, Colour::from_hex(0xFFA8AE), None);
+                draw_ink_centered(list, assets, assets.bold, true, "MISS", [mcx, row2_y0 + 21.0 * ry * v], 10.5 * fs_sub * v, Colour::from_hex(0xFFA8AE), None);
                 draw_ink_centered(
                     list,
                     assets,
                     assets.bold,
                     true,
                     &misses.to_string(),
-                    [mcx, row2_y0 + 92.0 * v],
-                    68.0 * v,
+                    [mcx, row2_y0 + 92.0 * ry * v],
+                    68.0 * fs_sub * v,
                     Colour::from_hex(0xFF6670),
                     Some((Colour::from_hex(0xFF142D).opacity(0.65), [0.0, 3.0 * v])),
                 );
                 if slider_breaks > 0 {
-                    let py = row2_y0 + 158.0 * v;
+                    let py = row2_y0 + 158.0 * ry * v;
                     let sb_s = format!("{slider_breaks}SB");
-                    let (sb_fit, sb_sz) = fit_text_ellipsis(assets.bold, &sb_s, 14.5 * v, 10.5 * v, miss_w - 16.0 * v);
+                    let (sb_fit, sb_sz) = fit_text_ellipsis(assets.bold, &sb_s, 14.5 * fs_sub * v, 10.5 * v, miss_w - 16.0 * v);
                     draw_ink_centered(
                         list,
                         assets,
@@ -1018,19 +1064,19 @@ pub fn draw_intro(
                     amb.opacity(0.92),
                     1.5 * v,
                 );
-                draw_ink_centered(list, assets, assets.bold, true, "SLIDER BREAK", [mcx, row2_y0 + 21.0 * v], 10.0 * v, Colour::from_hex(0xFFD68C), None);
+                draw_ink_centered(list, assets, assets.bold, true, "SLIDER BREAK", [mcx, row2_y0 + 21.0 * ry * v], 10.0 * fs_sub * v, Colour::from_hex(0xFFD68C), None);
                 draw_ink_centered(
                     list,
                     assets,
                     assets.bold,
                     true,
                     &slider_breaks.to_string(),
-                    [mcx, row2_y0 + 92.0 * v],
-                    68.0 * v,
+                    [mcx, row2_y0 + 92.0 * ry * v],
+                    68.0 * fs_sub * v,
                     Colour::from_hex(0xFFBC48),
                     Some((Colour::from_hex(0xD26E0A).opacity(0.65), [0.0, 3.0 * v])),
                 );
-                draw_ink_centered(list, assets, assets.bold, true, "0 MISS", [mcx, row2_y0 + 158.0 * v], 10.0 * v, Colour::from_hex(0x92EEB0), None);
+                draw_ink_centered(list, assets, assets.bold, true, "0 MISS", [mcx, row2_y0 + 158.0 * ry * v], 10.0 * fs_sub * v, Colour::from_hex(0x92EEB0), None);
             }
 
             // Compact Rank card
@@ -1047,15 +1093,15 @@ pub fn draw_intro(
                 rank_col.opacity(0.90),
                 1.5 * v,
             );
-            draw_ink_centered(list, assets, assets.bold, true, "RANK", [rkcx, row2_y0 + 21.0 * v], 11.0 * v, rank_text_col.opacity(0.9), None);
+            draw_ink_centered(list, assets, assets.bold, true, "RANK", [rkcx, row2_y0 + 21.0 * ry * v], 11.0 * fs_sub * v, rank_text_col.opacity(0.9), None);
             draw_ink_centered(
                 list,
                 assets,
                 assets.venera,
                 true,
                 rank_letter,
-                [rkcx, row2_y0 + 106.0 * v],
-                if rank_letter.len() > 1 { 48.0 * v } else { 64.0 * v },
+                [rkcx, row2_y0 + 106.0 * ry * v],
+                (if rank_letter.len() > 1 { 48.0 } else { 64.0 }) * fs_sub * v,
                 rank_text_col,
                 Some((rank_col.opacity(0.65), [0.0, 3.0 * v])),
             );
@@ -1074,7 +1120,11 @@ pub fn draw_intro(
     if exp_p > 0.01 {
         let drw_a = exp_p * exit_a;
         list.global_alpha = prev_alpha * drw_a;
-        let exp_h = 60.0 * v;
+        let exp_hu = exp_h_units.max(60.0);
+        let ey = exp_hu / 60.0;
+        let efs = ey.powf(0.40).min(1.18);
+        let chip_fs = ey.powf(0.20).min(1.06);
+        let exp_h = exp_hu * v;
         let dy_slide = (-16.0 * v) * (1.0 - exp_p);
         let exp_y0 = row2_y0 + row2_h + 10.0 * v + dy_slide;
         let exp_cy = exp_y0 + exp_h * 0.5;
@@ -1103,20 +1153,23 @@ pub fn draw_intro(
         );
 
         // Left: Status + Beatmap ID + Mapper
+        let top_row_y = exp_y0 + exp_h * 0.36;
+        let bot_row_y = exp_y0 + exp_h * 0.69;
         let status_dot_col = match status_str.to_ascii_uppercase().as_str() {
             "LOVED" => Colour::from_hex(0xFF66AA),
             "QUALIFIED" => Colour::from_hex(0x66CCFF),
             "PENDING" | "WIP" => Colour::from_hex(0xFFCC22),
             _ => Colour::from_hex(0xB2FF66),
         };
-        list.disc([cx0 + 20.5 * v, exp_y0 + 21.5 * v], 3.5 * v, status_dot_col, status_dot_col, Blend::Alpha);
+        list.disc([cx0 + 20.5 * v, top_row_y], 3.5 * efs * v, status_dot_col, status_dot_col, Blend::Alpha);
         let st_line = format!("{status_str}{map_id_str}");
-        let st_w = ttf_measure(assets.bold, &st_line, 11.5 * v, 0.0).0;
-        draw_ink_centered(list, assets, assets.bold, true, &st_line, [cx0 + 30.0 * v + st_w * 0.5, exp_y0 + 21.5 * v], 11.5 * v, Colour::from_hex(0xEBF5FF), None);
+        let st_sz = 11.5 * efs * v;
+        let st_w = ttf_measure(assets.bold, &st_line, st_sz, 0.0).0;
+        draw_ink_centered(list, assets, assets.bold, true, &st_line, [cx0 + 30.0 * v + st_w * 0.5, top_row_y], st_sz, Colour::from_hex(0xEBF5FF), None);
         let map_by = format!("mapped by {creator}");
-        let (mb_fit, mb_sz) = fit_text_ellipsis(assets.semibold, &map_by, 11.5 * v, 9.5 * v, 175.0 * v);
+        let (mb_fit, mb_sz) = fit_text_ellipsis(assets.semibold, &map_by, 11.5 * efs * v, 9.5 * v, 175.0 * v);
         let mb_w = ttf_measure(assets.semibold, &mb_fit, mb_sz, 0.0).0;
-        draw_ink_centered(list, assets, assets.semibold, false, &mb_fit, [cx0 + 17.0 * v + mb_w * 0.5, exp_y0 + 41.5 * v], mb_sz, Colour::from_hex(0xA6C0E0).opacity(0.9), None);
+        draw_ink_centered(list, assets, assets.semibold, false, &mb_fit, [cx0 + 17.0 * v + mb_w * 0.5, bot_row_y], mb_sz, Colour::from_hex(0xA6C0E0).opacity(0.9), None);
 
         // Middle: CS / AR / OD / HP / BPM / LEN chips
         let mut specs: Vec<(&str, String)> = Vec::new();
@@ -1128,11 +1181,13 @@ pub fn draw_intro(
         if let Some(len) = spec.length_sec { specs.push(("LEN", format!("{:02}:{:02}", len / 60, len % 60))); }
 
         let mut sx = cx0 + 206.0 * v;
-        let chip_cy = exp_y0 + 29.5 * v;
-        let chip_h = 27.0 * v;
+        let chip_cy = exp_y0 + exp_h * 0.50;
+        let chip_h = 27.0 * efs * v;
+        let k_sz = 10.0 * chip_fs * v;
+        let v_sz = 12.8 * chip_fs * v;
         for (k, val) in &specs {
-            let kw = ttf_measure(assets.bold, k, 10.0 * v, 0.0).0;
-            let vw = ttf_measure(assets.bold, val, 12.8 * v, 0.0).0;
+            let kw = ttf_measure(assets.bold, k, k_sz, 0.0).0;
+            let vw = ttf_measure(assets.bold, val, v_sz, 0.0).0;
             let cw_chip = 11.0 * v + kw + 5.0 * v + vw + 11.0 * v;
             list.rounded_rect(
                 [sx + cw_chip * 0.5, chip_cy],
@@ -1150,26 +1205,30 @@ pub fn draw_intro(
                 Colour::from_hex(0x161E2E).opacity(0.85),
                 Blend::Alpha,
             );
-            draw_ink_centered(list, assets, assets.bold, true, k, [sx + 11.0 * v + kw * 0.5, chip_cy], 10.0 * v, Colour::from_hex(0x7ABAF0), None);
-            draw_ink_centered(list, assets, assets.bold, true, val, [sx + 11.0 * v + kw + 5.0 * v + vw * 0.5, chip_cy], 12.8 * v, Colour::from_hex(0xF6FAFF), None);
+            draw_ink_centered(list, assets, assets.bold, true, k, [sx + 11.0 * v + kw * 0.5, chip_cy], k_sz, Colour::from_hex(0x7ABAF0), None);
+            draw_ink_centered(list, assets, assets.bold, true, val, [sx + 11.0 * v + kw + 5.0 * v + vw * 0.5, chip_cy], v_sz, Colour::from_hex(0xF6FAFF), None);
             sx += cw_chip + 7.0 * v;
         }
 
         // Right: 300 / 100 / 50 hits
         let hits_s = format!("300: {count_300}   100: {count_100}   50: {count_50}");
-        let hw = ttf_measure(assets.semibold, &hits_s, 11.5 * v, 0.0).0;
-        draw_ink_centered(list, assets, assets.semibold, false, &hits_s, [cx1 - 17.0 * v - hw * 0.5, exp_y0 + 21.5 * v], 11.5 * v, Colour::from_hex(0xD6E4F6), None);
-        let bs_w = ttf_measure(assets.bold, "BEATMAP SPECS", 9.5 * v, 0.0).0;
-        draw_ink_centered(list, assets, assets.bold, true, "BEATMAP SPECS", [cx1 - 17.0 * v - bs_w * 0.5, exp_y0 + 41.5 * v], 9.5 * v, Colour::from_hex(0x66CCFF).opacity(0.82), None);
+        let hits_sz = 11.5 * efs * v;
+        let hw = ttf_measure(assets.semibold, &hits_s, hits_sz, 0.0).0;
+        draw_ink_centered(list, assets, assets.semibold, false, &hits_s, [cx1 - 17.0 * v - hw * 0.5, top_row_y], hits_sz, Colour::from_hex(0xD6E4F6), None);
+        let bs_sz = 9.5 * efs * v;
+        let bs_w = ttf_measure(assets.bold, "BEATMAP SPECS", bs_sz, 0.0).0;
+        draw_ink_centered(list, assets, assets.bold, true, "BEATMAP SPECS", [cx1 - 17.0 * v - bs_w * 0.5, bot_row_y], bs_sz, Colour::from_hex(0x66CCFF).opacity(0.82), None);
 
-        // Bottom lead-in progress bar
-        let bar_y = exp_y0 + exp_h - 3.5 * v;
-        let bar_w = cluster_w - 26.0 * v;
-        list.rounded_rect([mid_x, bar_y], [bar_w, 2.5 * v], 1.2 * v, Colour::WHITE.opacity(0.12), Colour::WHITE.opacity(0.12), Blend::Alpha);
-        let prog = if spec.static_poster { 0.65 } else { (t / (dur - 0.5).max(0.5)).clamp(0.0, 1.0) as f32 };
-        if prog > 0.005 {
-            let pw = bar_w * prog;
-            list.rounded_rect([cx0 + 13.0 * v + pw * 0.5, bar_y], [pw, 2.5 * v], 1.2 * v, Colour::from_hex(0x66CCFF).opacity(0.88), Colour::from_hex(0x66CCFF).opacity(0.88), Blend::Alpha);
+        // Bottom lead-in progress bar (hidden on static cover-fill thumbnails)
+        if !spec.cover_fill {
+            let bar_y = exp_y0 + exp_h - 3.5 * v;
+            let bar_w = cluster_w - 26.0 * v;
+            list.rounded_rect([mid_x, bar_y], [bar_w, 2.5 * v], 1.2 * v, Colour::WHITE.opacity(0.12), Colour::WHITE.opacity(0.12), Blend::Alpha);
+            let prog = if spec.static_poster { 0.65 } else { (t / (dur - 0.5).max(0.5)).clamp(0.0, 1.0) as f32 };
+            if prog > 0.005 {
+                let pw = bar_w * prog;
+                list.rounded_rect([cx0 + 13.0 * v + pw * 0.5, bar_y], [pw, 2.5 * v], 1.2 * v, Colour::from_hex(0x66CCFF).opacity(0.88), Colour::from_hex(0x66CCFF).opacity(0.88), Blend::Alpha);
+            }
         }
     }
 
@@ -1299,6 +1358,59 @@ SliderTickRate:1
                 })
                 .count();
             assert!(wm_quads >= 5, "{mode}: expected >=5 watermark glyph quads, got {wm_quads}");
+        }
+    }
+
+    #[test]
+    fn cover_fill_scales_and_centers_card_cluster() {
+        let game = minimal_game();
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+
+        for (w_px, h_px) in [(1920u32, 1080u32), (1440u32, 1080u32)] {
+            let mapper = Mapper::new(w_px, h_px);
+            for expanded in [false, true] {
+                let mut spec = ShowcaseIntro::default();
+                spec.static_poster = true;
+                spec.expanded = expanded;
+                spec.cover_fill = true;
+
+                let mut list = DrawList::new();
+                draw_intro(&spec, &game, &assets, &mapper, &mut list, 2.1, false, false);
+
+                let (v, head_h_units, row2_h_units, exp_h_units, top_y) = super::cover_fill_layout(mapper.screen_w, mapper.screen_h, expanded);
+                let expected_w = 820.0 * v;
+                let expected_h = head_h_units * v;
+                let expected_cy = top_y + expected_h * 0.5;
+                let gaps_total = if expanded { 20.0 } else { 10.0 };
+                let total_h_px = (head_h_units + row2_h_units + exp_h_units + gaps_total) * v;
+                assert!(row2_h_units > head_h_units, "{w_px}x{h_px}: lower row should exceed top banner");
+                assert!((total_h_px / mapper.screen_h - 0.93).abs() < 0.01);
+                assert!((expected_w / mapper.screen_w - 0.95).abs() < 0.01);
+
+                let has_scaled_header = list.vertices.chunks_exact(4).any(|q| {
+                    let w = q[0].color2[0] * 2.0;
+                    let h = q[0].color2[1] * 2.0;
+                    let cy = (q[0].pos[1] + q[2].pos[1]) * 0.5;
+                    (q[0].aux[0] - crate::draw::MODE_ROUNDED).abs() < 1e-4
+                        && (w - expected_w).abs() < 2.0
+                        && (h - expected_h).abs() < 2.0
+                        && (cy - expected_cy).abs() < 2.0
+                });
+                assert!(
+                    has_scaled_header,
+                    "{w_px}x{h_px} expanded={expanded}: expected cover header {expected_w:.1}x{expected_h:.1} at y={expected_cy:.1}"
+                );
+            }
         }
     }
 }

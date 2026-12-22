@@ -596,6 +596,33 @@ pub fn build_atlas_full(
     storyboard: Option<StoryboardSlots>,
     font_overrides: Option<&FontOverrides>,
 ) -> (Atlas, Fonts) {
+    build_atlas_full_with_cover_head(
+        bg_image,
+        bg_aspect,
+        avatar_image,
+        intro_cover_image,
+        skin,
+        max_dim,
+        storyboard,
+        font_overrides,
+        148.0,
+    )
+}
+
+/// Same as [`build_atlas_full`], allowing a custom Showcase Intro cover strip
+/// height in virtual units (used by `--cover-fill` on 16:9 / 4:3 thumbnails).
+#[allow(clippy::too_many_arguments)]
+pub fn build_atlas_full_with_cover_head(
+    bg_image: Option<Image>,
+    bg_aspect: Option<f32>,
+    avatar_image: Option<Image>,
+    intro_cover_image: Option<Image>,
+    skin: &mut dyn skin::SkinTextureSource,
+    max_dim: u32,
+    storyboard: Option<StoryboardSlots>,
+    font_overrides: Option<&FontOverrides>,
+    cover_head_h_units: f32,
+) -> (Atlas, Fonts) {
     let bold_bytes = font_overrides.and_then(|f| f.bold.as_deref()).unwrap_or(EXO2_BOLD_FONT);
     let semibold_bytes = font_overrides.and_then(|f| f.semibold.as_deref()).unwrap_or(EXO2_SEMIBOLD_FONT);
     let light_bytes = font_overrides.and_then(|f| f.light.as_deref()).unwrap_or(EXO2_LIGHT_FONT);
@@ -637,7 +664,8 @@ pub fn build_atlas_full(
         images.push((Region::Avatar, rounded_avatar(&avatar, 0.25)));
     }
     if let Some(cover) = intro_cover_image {
-        images.push((Region::IntroCover, rounded_cover_strip(&cover, 820.0 / 148.0, 14.0 / 148.0)));
+        let head_h = cover_head_h_units.max(148.0);
+        images.push((Region::IntroCover, rounded_cover_strip(&cover, 820.0 / head_h, 14.0 / head_h)));
     }
     // Storyboard composite slots: transparent placeholders — the layer
     // overwrites them GPU-side every frame (copy_texture_to_texture).

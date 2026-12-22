@@ -323,6 +323,9 @@ struct Options {
     intro_only: bool,
     /// Whether `--intro-only` static poster expands the bottom beatmap specs drawer.
     intro_expanded: bool,
+    /// When true (`--cover-fill`), scales the info card cluster to fill the frame
+    /// for standalone cover export without affecting the video intro.
+    intro_cover_fill: bool,
     /// Custom horizontal cover strip image for Showcase Intro (`--intro-cover <image>`).
     intro_cover: Option<String>,
     /// External Showcase Intro metadata (populated from `--config` `intro` object).
@@ -333,6 +336,7 @@ struct Options {
 struct IntroJson {
     duration: Option<f64>,
     expanded: Option<bool>,
+    cover_fill: Option<bool>,
     cover: Option<String>,
     player_name: Option<String>,
     pp: Option<f64>,
@@ -443,6 +447,7 @@ struct ConfigJson {
     player_name: Option<String>,
     intro_only: Option<bool>,
     intro_expanded: Option<bool>,
+    cover_fill: Option<bool>,
     intro_cover: Option<String>,
     intro: Option<IntroJson>,
     ffmpeg_extra: Option<Vec<String>>,
@@ -643,6 +648,7 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
         }
     }
     if let Some(v) = c.intro_expanded { opts.intro_expanded = v; }
+    if let Some(v) = c.cover_fill { opts.intro_cover_fill = v; }
     if c.intro_cover.is_some() { opts.intro_cover = c.intro_cover; }
     if let Some(ic) = c.intro {
         if let Some(d) = ic.duration {
@@ -651,6 +657,7 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
             opts.intro_secs = 4.2;
         }
         if let Some(e) = ic.expanded { opts.intro_expanded = e; }
+        if let Some(cf) = ic.cover_fill { opts.intro_cover_fill = cf; }
         if ic.cover.is_some() { opts.intro_cover = ic.cover; }
         if ic.player_name.is_some() { opts.intro_spec.player_name = ic.player_name; }
         if ic.pp.is_some() { opts.intro_spec.pp = ic.pp; }
@@ -819,6 +826,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         intro_secs: 0.0,
         intro_only: false,
         intro_expanded: true,
+        intro_cover_fill: false,
         intro_cover: None,
         intro_spec: osu_replay_render::intro::ShowcaseIntro::default(),
     };
@@ -1270,6 +1278,9 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             "--intro-expanded" => {
                 opts.intro_expanded = parse_on_off(&args, &mut i, "intro-expanded")?;
             }
+            "--cover-fill" => {
+                opts.intro_cover_fill = true;
+            }
             "--intro-cover" => {
                 i += 1;
                 opts.intro_cover = Some(args.get(i).cloned().ok_or("--intro-cover needs an image path")?);
@@ -1696,26 +1707,43 @@ fn main() {
     // When Intro is enabled and no explicit cover is passed, falls back to the
     // beatmap background so `Region::IntroCover` is always cleanly strip-cropped.
     let intro_enabled = opts.intro_only || opts.intro_secs > 0.0;
+    let cover_head_h_units = if opts.intro_cover_fill {
+        osu_replay_render::intro::cover_fill_layout(
+            opts.width as f32,
+            opts.height as f32,
+            opts.intro_expanded,
+        )
+        .1
+    } else {
+        148.0
+    };
     let intro_cover_image: Option<Image> = if intro_enabled {
-        match &opts.intro_cover {
-            Some(p) => match decode_image_file(std::path::Path::new(p)) {
-                Ok(img) => {
-                    eprintln!("intro-cover: {} ({}x{})", p, img.width, img.height);
-                    Some(img)
-                }
-                Err(e) => {
-                    eprintln!("warning: {} - falling back to beatmap background for intro cover", e);
-                    bg_image.clone()
-                }
-            },
-            None => bg_image.clone(),
+        // For taller `--cover-fill` thumbnails, prefer the full-resolution
+        // beatmap background over a wide-cropped cover@2x.jpg strip so the
+        // banner stays sharp with full vertical artwork.
+        if opts.intro_cover_fill && cover_head_h_units > 160.0 && bg_image.is_some() {
+            bg_image.clone()
+        } else {
+            match &opts.intro_cover {
+                Some(p) => match decode_image_file(std::path::Path::new(p)) {
+                    Ok(img) => {
+                        eprintln!("intro-cover: {} ({}x{})", p, img.width, img.height);
+                        Some(img)
+                    }
+                    Err(e) => {
+                        eprintln!("warning: {} - falling back to beatmap background for intro cover", e);
+                        bg_image.clone()
+                    }
+                },
+                None => bg_image.clone(),
+            }
         }
     } else {
         None
     };
 
     let atlas_max_dim = Renderer::probe_max_texture_dimension_2d();
-    let (atlas, fonts) = osu_replay_render::build_atlas_full(
+    let (atlas, fonts) = osu_replay_render::build_atlas_full_with_cover_head(
         bg_image.clone(),
         Some(opts.width as f32 / opts.height.max(1) as f32),
         avatar_image.clone(),
@@ -1724,6 +1752,7 @@ fn main() {
         atlas_max_dim,
         storyboard_slots,
         font_overrides.as_ref(),
+        cover_head_h_units,
     );
     eprintln!("atlas: {}x{} (max_dim {atlas_max_dim})", atlas.width, atlas.height);
 
@@ -1739,7 +1768,7 @@ fn main() {
             opts.upscale,
             (opts.width, opts.height),
         ) {
-            let (atlas2, _) = osu_replay_render::build_atlas_full(
+            let (atlas2, _) = osu_replay_render::build_atlas_full_with_cover_head(
                 Some(up),
                 Some(opts.width as f32 / opts.height.max(1) as f32),
                 avatar_image.clone(),
@@ -1748,6 +1777,7 @@ fn main() {
                 atlas_max_dim,
                 storyboard_slots,
                 font_overrides.as_ref(),
+                cover_head_h_units,
             );
             eprintln!("atlas (upscaled {:?}): {}x{}", opts.upscale, atlas2.width, atlas2.height);
             renderer.set_atlas(&atlas2);
@@ -1874,6 +1904,7 @@ fn main() {
     let mut intro_spec = opts.intro_spec.clone();
     intro_spec.duration = opts.intro_secs;
     intro_spec.expanded = opts.intro_expanded;
+    intro_spec.cover_fill = opts.intro_cover_fill;
     if intro_spec.player_name.is_none() {
         intro_spec.player_name = opts.player_name.clone();
     }
@@ -1881,7 +1912,8 @@ fn main() {
         intro_spec.bg_luma = osu_replay_render::image_mean_luma(bg, 0.0);
     }
     if let Some(cov) = &intro_cover_image {
-        let strip = osu_replay_render::rounded_cover_strip(cov, 820.0 / 148.0, 14.0 / 148.0);
+        let head_h = cover_head_h_units.max(148.0);
+        let strip = osu_replay_render::rounded_cover_strip(cov, 820.0 / head_h, 14.0 / head_h);
         intro_spec.cover_bottom_luma = osu_replay_render::image_mean_luma(&strip, 0.55);
     }
 
@@ -1898,8 +1930,8 @@ fn main() {
             frame_times.push(first);
         }
         eprintln!(
-            "intro-only: {} frames ({:.1}s, poster={}, expanded={})",
-            n, opts.intro_secs, intro_spec.static_poster, intro_spec.expanded
+            "intro-only: {} frames ({:.1}s, poster={}, expanded={}, cover_fill={})",
+            n, opts.intro_secs, intro_spec.static_poster, intro_spec.expanded, intro_spec.cover_fill
         );
         n
     } else if opts.intro_secs > 0.0 && !opts.results_only {
