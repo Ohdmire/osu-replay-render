@@ -464,6 +464,7 @@ impl ParsedStoryboard {
             video_enabled: true,
             video_hwaccel: VideoHwaccel::Auto,
             video_upscale_on: false,
+            video_sync: false,
             #[cfg(not(target_os = "android"))]
             nv12_conv: None,
             #[cfg(not(target_os = "android"))]
@@ -813,6 +814,33 @@ impl VideoState {
         (popped, eof)
     }
 
+    /// 离线导出同步推进解码：阻塞等待帧到达直到 `pipe.next_pts_ms > t` 或管道结束/超时。
+    fn drain_blocking(&mut self, t: f64) -> (u32, bool) {
+        let mut eof = false;
+        let mut popped = 0u32;
+        let Some(pipe) = self.source.as_mut() else { return (0, false) };
+        while pipe.next_pts_ms <= t {
+            match pipe.frames.recv_timeout(StoryboardLayer::VIDEO_STARTUP_TIMEOUT) {
+                Ok(Some(frame)) => {
+                    pipe.first_frame_at.get_or_insert_with(std::time::Instant::now);
+                    pipe.last_pts_ms = pipe.next_pts_ms;
+                    pipe.next_pts_ms += pipe.step_ms;
+                    self.frame_pts = pipe.last_pts_ms;
+                    self.last_frame_nv12 = pipe.nv12;
+                    self.last_frame = Some(frame);
+                    popped += 1;
+                }
+                Ok(None)
+                | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        (popped, eof)
+    }
+
     /// 首帧前管道死亡(EOF):丢弃管道并把原 seek 目标留给重试。返回
     /// true = 已登记重试;false = 已出过帧,应走正常耗尽(finished)。
     /// 典型症状:安全软件首次放行前拦截 ffmpeg(表现为"第二次播放才
@@ -901,6 +929,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 #[cfg(not(target_os = "android"))]
+fn pack_nv12_params(w: u32, h: u32, matrix: ColorMatrix, full_range: bool) -> [u8; 80] {
+    let (kr, kb) = matrix.kr_kb();
+    let kg = 1.0 - kr - kb;
+    let (ys, uvs, yoff) = if full_range {
+        (1.0f32, 1.0f32, 0.0f32)
+    } else {
+        (255.0 / 219.0, 255.0 / 224.0, 16.0 / 255.0)
+    };
+    let rv = 2.0 * (1.0 - kr) * uvs;
+    let gu = -2.0 * kb * (1.0 - kb) / kg * uvs;
+    let gv = -2.0 * kr * (1.0 - kr) / kg * uvs;
+    let bu = 2.0 * (1.0 - kb) * uvs;
+    let mut buf = [0f32; 20];
+    buf[0..3].copy_from_slice(&[ys, 0.0, rv]);
+    buf[4..7].copy_from_slice(&[ys, gu, gv]);
+    buf[8..11].copy_from_slice(&[ys, bu, 0.0]);
+    buf[12..15].copy_from_slice(&[yoff, 0.5, 0.5]);
+    let mut bytes = [0u8; 80];
+    for (i, f) in buf.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+    bytes[64..68].copy_from_slice(&w.to_le_bytes());
+    bytes[68..72].copy_from_slice(&h.to_le_bytes());
+    bytes
+}
+
+#[cfg(not(target_os = "android"))]
 impl Nv12Converter {
     fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -973,7 +1028,7 @@ impl Nv12Converter {
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nv12 params"),
-            size: 96,
+            size: 80,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1062,25 +1117,7 @@ impl Nv12Converter {
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&out_view) },
                 ],
             }));
-            let (kr, kb) = matrix.kr_kb();
-            let kg = 1.0 - kr - kb;
-            let (ys, uvs, yoff) = if full_range {
-                (1.0f32, 1.0f32, 0.0f32)
-            } else {
-                (255.0 / 219.0, 255.0 / 224.0, 16.0 / 255.0)
-            };
-            let rv = 2.0 * (1.0 - kr) * uvs;
-            let gu = -2.0 * kb * (1.0 - kb) / kg * uvs;
-            let gv = -2.0 * kr * (1.0 - kr) / kg * uvs;
-            let bu = 2.0 * (1.0 - kb) * uvs;
-            let mut buf = [0f32; 24];
-            buf[0..3].copy_from_slice(&[ys, 0.0, rv]);
-            buf[4..7].copy_from_slice(&[ys, gu, gv]);
-            buf[8..11].copy_from_slice(&[ys, bu, 0.0]);
-            buf[12..15].copy_from_slice(&[yoff, 0.5, 0.5]);
-            let mut bytes: Vec<u8> = buf.iter().flat_map(|f| f.to_le_bytes()).collect();
-            bytes[80..84].copy_from_slice(&w.to_le_bytes());
-            bytes[84..88].copy_from_slice(&h.to_le_bytes());
+            let bytes = pack_nv12_params(w, h, matrix, full_range);
             queue.write_buffer(&self.params, 0, &bytes);
         }
         let y_len = (w * h) as usize;
@@ -1169,6 +1206,8 @@ pub struct StoryboardLayer {
     /// 视频超分是否开启:开启时管道走 RGBA(库内超分链吃 RGBA),
     /// 关闭时走 NV12 + 本层 GPU 转换。
     video_upscale_on: bool,
+    /// 离线导出同步解码模式：阻塞等待帧追上当前渲染时刻 `t`。
+    video_sync: bool,
     /// NV12→RGBA GPU 转换器(桌面管道;Android 不用)。
     #[cfg(not(target_os = "android"))]
     nv12_conv: Option<Nv12Converter>,
@@ -1308,6 +1347,12 @@ impl StoryboardLayer {
     /// 硬解失败会自动回退 CPU 解码,见 VideoState::hwaccel_failed。
     pub fn set_video_hwaccel(&mut self, hwaccel: VideoHwaccel) {
         self.video_hwaccel = hwaccel;
+    }
+
+    /// 离线导出同步解码模式：开启后 `pump_video` 阻塞等待解码帧追上当前渲染时刻 `t`
+    ///（零丢开头、零掉拍、不因渲染快于实时而误判落后重起）。默认 `false`（实时壁纸非阻塞模式）。
+    pub fn set_video_sync(&mut self, sync: bool) {
+        self.video_sync = sync;
     }
 
     /// 视频通道超分(FSR/Anime4K):原帧经放大链后以 `target`(SB 合成
@@ -1542,6 +1587,66 @@ impl StoryboardLayer {
             Some(v) if !v.finished && v.info.width > 0 => (v.info.width, v.info.height),
             _ => return,
         };
+        if self.video_sync {
+            let v = self.video.as_mut().unwrap();
+            if v.info.duration_ms > 0.0 && (t as f64) > (v.info.start_ms as f64 + v.info.duration_ms as f64) {
+                v.finished = true;
+                return;
+            }
+            if (t as f64) < (v.info.start_ms as f64) {
+                return;
+            }
+            let mut pushed = false;
+            for _ in 0..2 {
+                if v.source.is_none() {
+                    if v.spawn_attempts >= 2 {
+                        v.finished = true;
+                        return;
+                    }
+                    v.spawn_attempts += 1;
+                    let from = v.retry_from_ms.take().unwrap_or(t as f64);
+                    let info = v.info.clone();
+                    let ffmpeg = self.ffmpeg_bin.clone();
+                    let hw = v.effective_hwaccel(self.video_hwaccel);
+                    v.source = VideoPipe::spawn(&info, from, ffmpeg.as_deref(), hw, !self.video_upscale_on);
+                    if v.source.is_none() {
+                        if v.note_hwaccel_failure(hw.resolve().is_some()) {
+                            v.retry_from_ms = Some(from);
+                            continue;
+                        } else {
+                            v.finished = true;
+                            return;
+                        }
+                    }
+                }
+                let pipe_had_hw = v.source.as_ref().is_some_and(|p| p.hwaccel);
+                let (popped, eof) = v.drain_blocking(t as f64);
+                if eof && v.retry_before_first_frame() {
+                    v.note_hwaccel_failure(pipe_had_hw);
+                    continue;
+                } else if eof {
+                    v.finished = true;
+                }
+                if popped > 0 {
+                    pushed = true;
+                }
+                break;
+            }
+            if pushed {
+                if let Some(frame) = v.last_frame.take() {
+                    let nv12 = v.last_frame_nv12;
+                    if nv12 {
+                        self.push_nv12_frame(w, h, &frame);
+                    } else {
+                        self.sb.write_frame(VIDEO_KEY, w, h, &frame);
+                    }
+                    if let Some(v) = &mut self.video {
+                        v.last_frame = Some(frame);
+                    }
+                }
+            }
+            return;
+        }
         let v = self.video.as_mut().unwrap();
         if v.source.is_none() {
             // 懒启动:接近视频开始再 spawn,-ss 直接跳到当前渲染位置。
@@ -2103,5 +2208,35 @@ mod opp_video_chain_tests {
         let parsed2 = parse_beatmap(&osu2, None).expect("带精灵的故事板可解析");
         assert!(!parsed2.video_only, "有精灵 → 按谱面标记 4:3");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nv12_params_size_lands_at_wgsl_offset_64() {
+        let bytes = pack_nv12_params(1280, 720, ColorMatrix::Bt709, false);
+        assert_eq!(bytes.len(), 80);
+        assert_eq!(u32::from_le_bytes(bytes[64..68].try_into().unwrap()), 1280);
+        assert_eq!(u32::from_le_bytes(bytes[68..72].try_into().unwrap()), 720);
+        let ys = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert!(ys > 1.0, "limited-range luma scale should be > 1.0, got {ys}");
+        let off_u = f32::from_le_bytes(bytes[52..56].try_into().unwrap());
+        assert_eq!(off_u, 0.5);
+    }
+
+    #[test]
+    fn drain_blocking_waits_for_frames_up_to_t() {
+        let (pipe, tx) = VideoPipe::fake(0.0, 40.0, std::time::Instant::now(), None);
+        let mut state = fake_state(pipe);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let _ = tx.send(Some(vec![1u8; 4]));
+            let _ = tx.send(Some(vec![2u8; 4]));
+            let _ = tx.send(Some(vec![3u8; 4]));
+        });
+        let (popped, eof) = state.drain_blocking(40.0);
+        assert!(!eof);
+        assert_eq!(popped, 2, "must block until both frames at pts=0 and pts=40 are consumed");
+        assert_eq!(state.frame_pts, 40.0);
+        assert_eq!(state.last_frame.as_deref(), Some(&[2u8; 4][..]));
+        handle.join().unwrap();
     }
 }

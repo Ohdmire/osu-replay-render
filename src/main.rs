@@ -1804,6 +1804,7 @@ fn main() {
         sb.set_elements_enabled(opts.storyboard);
         sb.set_video_enabled(opts.video);
         sb.set_video_hwaccel(opts.video_hwaccel);
+        sb.set_video_sync(true);
         // 视频通道超分(`--upscale`):原帧 → FSR/Anime4K → 槽位分辨率
         sb.set_video_upscale(opts.upscale, sb_slot);
     }
