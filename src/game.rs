@@ -1414,10 +1414,12 @@ pub fn build(
                     }
                 }
                 "slider" => {
+                    // `DrawableSlider.DisplayResult => HitObject.ClassicSliderBehaviour`
+                    // (`DrawableSlider.cs:58`, `OsuPlayfield.cs:194`): in lazer mode the
+                    // slider container never displays a judgement; tail misses are already
+                    // displayed by the nested `"tail"` (`DrawableSliderTail`) entry.
                     if classic {
                         (JudgementDisplay::Text, obj.scale)
-                    } else if entry.result == HitResult::IgnoreMiss {
-                        (JudgementDisplay::TickMiss, obj.scale)
                     } else {
                         (JudgementDisplay::None, obj.scale)
                     }
@@ -3082,5 +3084,85 @@ SliderTickRate:1
 
         // Clean up temp dir.
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_missed_slider_emits_no_duplicate_tick_miss_in_lazer_and_matches_classic() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,2000,2,0,L|296:200,1,196
+";
+        let run_case = |classic: bool| -> GameData {
+            let decoded = beatmap::decode(map).unwrap();
+            let mods = Mods::from_legacy(0, classic).unwrap();
+            let diff = process::apply_difficulty_mods(decoded.difficulty, mods.hard_rock, mods.easy);
+            let proc_map = process::process(&decoded, diff, classic, mods.hard_rock);
+            let mut engine = Engine::new(proc_map, &mods);
+            engine.run(&[]);
+            build(
+                mods,
+                classic,
+                decoded.combo_colours,
+                decoded.custom_colours.clone(),
+                MapMeta::from_metadata(&decoded.metadata),
+                &engine,
+            )
+            .unwrap()
+        };
+
+        // Lazer (non-classic): head emits Text Miss at start, tail emits exactly ONE TickMiss IgnoreMiss at end.
+        let lazer = run_case(false);
+        let lobj = &lazer.objects[0];
+        let lazer_head_miss: Vec<_> = lazer
+            .events
+            .iter()
+            .filter(|e| e.display == JudgementDisplay::Text && e.result == HitResult::Miss)
+            .collect();
+        assert_eq!(lazer_head_miss.len(), 1);
+        assert_eq!(lazer_head_miss[0].position, lobj.position);
+        let lazer_ignore_misses: Vec<_> = lazer
+            .events
+            .iter()
+            .filter(|e| e.display == JudgementDisplay::TickMiss && e.result == HitResult::IgnoreMiss)
+            .collect();
+        assert_eq!(lazer_ignore_misses.len(), 1, "slider container must not emit duplicate TickMiss in lazer mode");
+        assert_eq!(lazer_ignore_misses[0].position, lobj.end_position);
+
+        // Classic: slider emits Text Miss at end, head emits TickMiss LargeTickMiss at start, no IgnoreMiss.
+        let classic = run_case(true);
+        let cobj = &classic.objects[0];
+        let classic_slider_miss: Vec<_> = classic
+            .events
+            .iter()
+            .filter(|e| e.display == JudgementDisplay::Text && e.result == HitResult::Miss)
+            .collect();
+        assert_eq!(classic_slider_miss.len(), 1);
+        assert_eq!(classic_slider_miss[0].position, cobj.end_position);
+        let classic_head_tick_miss: Vec<_> = classic
+            .events
+            .iter()
+            .filter(|e| e.display == JudgementDisplay::TickMiss && e.result == HitResult::LargeTickMiss && e.position == cobj.position)
+            .collect();
+        assert_eq!(classic_head_tick_miss.len(), 1);
+        assert!(
+            classic.events.iter().all(|e| e.result != HitResult::IgnoreMiss),
+            "classic mode must not emit IgnoreMiss"
+        );
     }
 }
