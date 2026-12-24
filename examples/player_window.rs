@@ -45,6 +45,7 @@ struct Player {
     over_bar: bool,
     frames: u64,
     shift: bool,
+    list: DrawList,
 }
 
 impl Player {
@@ -80,6 +81,7 @@ impl Player {
             over_bar: false,
             frames: 0,
             shift: false,
+            list: DrawList::new(),
         })
     }
 
@@ -261,13 +263,15 @@ impl Player {
             regular: &self.fonts.regular,
             skin: &self.skin,
         };
-        let mut list = DrawList::new();
+        let mut list = std::mem::replace(&mut self.list, DrawList::new());
+        list.clear();
         self.state.build_frame(&self.game, &assets, &snap, &mut list);
         self.draw_osd(&mut list);
         list.finish();
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.render(&list, [0.015, 0.02, 0.035, 1.0]);
         }
+        self.list = list;
         self.frames += 1;
     }
 
@@ -372,13 +376,15 @@ impl ApplicationHandler for Player {
                 button: MouseButton::Left,
                 ..
             } => self.dragging = false,
+            WindowEvent::RedrawRequested => {
+                self.frame();
+            }
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         event_loop.set_control_flow(ControlFlow::Poll);
-        self.frame();
         if let Some(window) = &self.window {
             window.request_redraw();
         }

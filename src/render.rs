@@ -940,9 +940,29 @@ pub struct Renderer {
     /// Lazy GPU RGB→YUV420 conversion (see [`YuvPass`]); None until the
     /// first `render_deferred_yuv`.
     yuv: Option<YuvPass>,
+    /// Reusable per-frame staging vectors for slider body prepass and scene merging.
+    body_scratch: BodyScratch,
     pub width: u32,
     pub height: u32,
     pub padded_row: u32,
+}
+
+#[derive(Clone, Copy)]
+enum BodyOp {
+    Run(Blend, u32, u32),
+    Body(usize),
+}
+
+#[derive(Default)]
+struct BodyScratch {
+    body_quads: Vec<Vertex>,
+    body_indices: Vec<u32>,
+    prepass_verts: Vec<PrepassVertex>,
+    prepass_indices: Vec<u32>,
+    prepass_ranges: Vec<(u32, u32)>,
+    all_verts: Vec<Vertex>,
+    all_idx: Vec<u32>,
+    ops: Vec<BodyOp>,
 }
 
 
@@ -1555,6 +1575,7 @@ impl Renderer {
             readback_tx: None,
             readback_return: None,
             yuv: None,
+            body_scratch: BodyScratch::default(),
             width,
             height,
             padded_row,
@@ -1632,45 +1653,46 @@ impl Renderer {
         if list.bodies.is_empty() {
             return self.encode_scene_only_into(list, clear, target_view);
         }
-        let mut body_quads: Vec<Vertex> = Vec::new();
-        let mut body_indices: Vec<u32> = Vec::new();
-        let mut prepass_verts: Vec<PrepassVertex> = Vec::new();
-        let mut prepass_indices: Vec<u32> = Vec::new();
-        let mut prepass_ranges: Vec<(u32, u32)> = Vec::new();
+        let mut scratch = std::mem::take(&mut self.body_scratch);
+        scratch.body_quads.clear();
+        scratch.body_indices.clear();
+        scratch.prepass_verts.clear();
+        scratch.prepass_indices.clear();
+        scratch.prepass_ranges.clear();
         for (layer, body) in list.bodies.iter().enumerate() {
             let pad = body.radius + 1.5;
             let mut minx = f32::MAX;
             let mut miny = f32::MAX;
             let mut maxx = f32::MIN;
             let mut maxy = f32::MIN;
-            let start = prepass_indices.len() as u32;
+            let start = scratch.prepass_indices.len() as u32;
             for (a, b) in &body.segments {
                 minx = minx.min(a[0] - pad).min(b[0] - pad);
                 miny = miny.min(a[1] - pad).min(b[1] - pad);
                 maxx = maxx.max(a[0] + pad).max(b[0] + pad);
                 maxy = maxy.max(a[1] + pad).max(b[1] + pad);
-                let base = prepass_verts.len() as u32;
+                let base = scratch.prepass_verts.len() as u32;
                 for corner in [
                     [a[0].min(b[0]) - pad, a[1].min(b[1]) - pad],
                     [a[0].max(b[0]) + pad, a[1].min(b[1]) - pad],
                     [a[0].max(b[0]) + pad, a[1].max(b[1]) + pad],
                     [a[0].min(b[0]) - pad, a[1].max(b[1]) + pad],
                 ] {
-                    prepass_verts.push(PrepassVertex {
+                    scratch.prepass_verts.push(PrepassVertex {
                         pos: corner,
                         start: [a[0], a[1]],
                         end: [b[0], b[1]],
                         radius: body.radius,
                     });
                 }
-                prepass_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                scratch.prepass_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            prepass_ranges.push((start, prepass_indices.len() as u32));
+            scratch.prepass_ranges.push((start, scratch.prepass_indices.len() as u32));
 
-            let base = body_quads.len() as u32;
+            let base = scratch.body_quads.len() as u32;
             let inner = body.inner_colour;
             for corner in [[minx, miny], [maxx, miny], [maxx, maxy], [minx, maxy]] {
-                body_quads.push(Vertex {
+                scratch.body_quads.push(Vertex {
                     pos: corner,
                     local: match inner {
                         Some(c) => [c.r, c.g],
@@ -1687,11 +1709,11 @@ impl Renderer {
                     ],
                 });
             }
-            body_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            scratch.body_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
 
-        let pre_vbytes = prepass_verts.len() * std::mem::size_of::<PrepassVertex>();
-        let pre_ibytes = prepass_indices.len() * 4;
+        let pre_vbytes = scratch.prepass_verts.len() * std::mem::size_of::<PrepassVertex>();
+        let pre_ibytes = scratch.prepass_indices.len() * 4;
         if pre_vbytes as u64 > self.body_vbo.size() {
             self.body_vbo = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("body vbo(grown)"),
@@ -1709,24 +1731,28 @@ impl Renderer {
             });
         }
 
-        let mut all_verts = body_quads;
-        let mut all_idx = body_indices;
-        let scene_base = all_verts.len() as u32;
-        all_verts.extend_from_slice(&list.vertices);
+        scratch.all_verts.clear();
+        scratch.all_idx.clear();
+        scratch.all_verts.extend_from_slice(&scratch.body_quads);
+        scratch.all_idx.extend_from_slice(&scratch.body_indices);
+        let scene_base = scratch.all_verts.len() as u32;
+        scratch.all_verts.extend_from_slice(&list.vertices);
+        scratch.all_idx.reserve(list.indices.len());
         for i in &list.indices {
-            all_idx.push(*i + scene_base);
+            scratch.all_idx.push(*i + scene_base);
         }
-        self.ensure_mesh(all_verts.len(), all_idx.len());
-        self.queue.write_buffer(&self.body_vbo, 0, cast_slice(&prepass_verts));
-        self.queue.write_buffer(&self.body_ibo, 0, cast_slice(&prepass_indices));
-        self.queue.write_buffer(&self.vbo, 0, cast_slice(&all_verts));
-        self.queue.write_buffer(&self.ibo, 0, cast_slice(&all_idx));
+        self.ensure_mesh(scratch.all_verts.len(), scratch.all_idx.len());
+        self.queue.write_buffer(&self.body_vbo, 0, cast_slice(&scratch.prepass_verts));
+        self.queue.write_buffer(&self.body_ibo, 0, cast_slice(&scratch.prepass_indices));
+        self.queue.write_buffer(&self.vbo, 0, cast_slice(&scratch.all_verts));
+        self.queue.write_buffer(&self.ibo, 0, cast_slice(&scratch.all_idx));
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("frame encoder"),
         });
         let clear_color = wgpu::Color { r: clear[0], g: clear[1], b: clear[2], a: clear[3] };
-        self.draw_bodies_one_pass(&mut encoder, list, &prepass_ranges, target_view, clear_color);
+        self.draw_bodies_one_pass(&mut encoder, list, &scratch.prepass_ranges, &mut scratch.ops, target_view, clear_color);
+        self.body_scratch = scratch;
         encoder
     }
 
@@ -1741,7 +1767,7 @@ impl Renderer {
         {
             return;
         }
-        let layers = needed.next_power_of_two().max(4);
+        let layers = needed.next_power_of_two().max(8);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("body distfield layers"),
             size: wgpu::Extent3d {
@@ -1813,6 +1839,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         list: &DrawList,
         prepass_ranges: &[(u32, u32)],
+        ops: &mut Vec<BodyOp>,
         target_view: &wgpu::TextureView,
         clear_color: wgpu::Color,
     ) {
@@ -1849,35 +1876,30 @@ impl Renderer {
             }
         }
 
-        #[derive(Clone, Copy)]
-        enum Op {
-            Run(crate::draw::Blend, u32, u32),
-            Body(usize),
-        }
-        let mut ops: Vec<Op> = Vec::new();
+        ops.clear();
         let marks = &list.body_marks;
         let mut mi = 0usize;
         for &(blend, off, cnt) in &list.runs {
             let mut start = off;
             while mi < marks.len() && marks[mi].0 <= off {
-                ops.push(Op::Body(marks[mi].1));
+                ops.push(BodyOp::Body(marks[mi].1));
                 mi += 1;
             }
             while mi < marks.len() && marks[mi].0 < off + cnt {
                 let (key, bi) = marks[mi];
                 if key > start {
-                    ops.push(Op::Run(blend, start, key - start));
+                    ops.push(BodyOp::Run(blend, start, key - start));
                 }
-                ops.push(Op::Body(bi));
+                ops.push(BodyOp::Body(bi));
                 start = key;
                 mi += 1;
             }
             if start < off + cnt {
-                ops.push(Op::Run(blend, start, off + cnt - start));
+                ops.push(BodyOp::Run(blend, start, off + cnt - start));
             }
         }
         while mi < marks.len() {
-            ops.push(Op::Body(marks[mi].1));
+            ops.push(BodyOp::Body(marks[mi].1));
             mi += 1;
         }
 
@@ -1901,9 +1923,9 @@ impl Renderer {
         pass.set_bind_group(0, &self.screen_bind, &[]);
         pass.set_vertex_buffer(0, self.vbo.slice(..));
         pass.set_index_buffer(self.ibo.slice(..), wgpu::IndexFormat::Uint32);
-        for op in ops {
+        for &op in ops.iter() {
             match op {
-                Op::Run(blend, off, cnt) => {
+                BodyOp::Run(blend, off, cnt) => {
                     let pipeline = match blend {
                         crate::draw::Blend::Alpha => &self.pipeline_alpha,
                         crate::draw::Blend::Additive => &self.pipeline_additive,
@@ -1913,7 +1935,7 @@ impl Renderer {
                     let o = off + base;
                     pass.draw_indexed(o..(o + cnt), 0, 0..1);
                 }
-                Op::Body(bi) => {
+                BodyOp::Body(bi) => {
                     pass.set_pipeline(&self.body_layer_pipeline);
                     pass.set_bind_group(1, &cache.bind, &[]);
                     let o = (bi * 6) as u32;

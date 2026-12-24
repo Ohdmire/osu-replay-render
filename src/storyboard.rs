@@ -572,6 +572,8 @@ struct VideoPipe {
     /// 管道像素格式:true = NV12(桌面默认,帧字节 w*h*3/2),
     /// false = RGBA(超分开启时,走库内 write_frame 超分链)。
     nv12: bool,
+    /// 回收已替换的帧缓冲，避免读帧线程每帧重新分配多 MB Vec。
+    recycle_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
 }
 
 /// NV12 一帧字节数:Y 平面 w*h + UV 平面 ceil(w/2)*ceil(h/2)*2。
@@ -580,10 +582,19 @@ fn nv12_frame_len(w: u32, h: u32) -> usize {
     (w * h + cw * ch * 2) as usize
 }
 
+/// 计算实际传递给 ffmpeg `-ss` 的 seek 秒数与对应的首帧 map PTS(ms)。
+/// 仅当 `seek_s > 0.01` 时才附带 `-ss`，未跳过时 `next_pts_ms` 保持在 `start_ms`。
+fn initial_video_seek_and_pts(start_ms: f32, from_map_ms: f64) -> (f64, f64) {
+    let raw_seek_s = ((from_map_ms - start_ms as f64).max(0.0) / 1000.0).max(0.0);
+    let actual_seek_s = if raw_seek_s > 0.01 { raw_seek_s } else { 0.0 };
+    let next_pts_ms = start_ms as f64 + actual_seek_s * 1000.0;
+    (actual_seek_s, next_pts_ms)
+}
+
 /// 读帧线程通道容量:解码追帧(快进补播)时限制在途帧的内存
 /// (720p RGBA ≈ 3.7MB/帧),读满即背压。
 #[cfg(not(target_os = "android"))]
-const VIDEO_FRAME_QUEUE: usize = 3;
+const VIDEO_FRAME_QUEUE: usize = 6;
 
 #[cfg(not(target_os = "android"))]
 impl VideoPipe {
@@ -596,7 +607,8 @@ impl VideoPipe {
         nv12: bool,
     ) -> Option<VideoPipe> {
         let bin = ffmpeg.unwrap_or_else(|| std::path::Path::new("ffmpeg"));
-        let seek_s = ((from_map_ms - info.start_ms as f64).max(0.0) / 1000.0).max(0.0);
+        let fps = if info.fps > 0.0 { info.fps } else { 30.0 };
+        let (actual_seek_s, next_pts_ms) = initial_video_seek_and_pts(info.start_ms, from_map_ms);
         let mut cmd = std::process::Command::new(bin);
         cmd.args(["-v", "error", "-nostdin"]).stdout(std::process::Stdio::piped());
         // 硬解参数必须在 -i 前;-ss 同为输入选项,共存不影响快速 seek。
@@ -609,13 +621,16 @@ impl VideoPipe {
                 cmd.args(["-hwaccel_device", "/dev/dri/renderD128"]);
             }
         }
-        if seek_s > 0.01 {
-            cmd.arg("-ss").arg(format!("{seek_s:.3}"));
+        if actual_seek_s > 0.0 {
+            cmd.arg("-ss").arg(format!("{actual_seek_s:.3}"));
         }
         // -i 必不可少:裸路径会被 ffmpeg 当作输出文件,因"没有输入流"
         // 立即退出,管道一个字节都读不到(stderr 已丢弃,完全静默)。
+        // 输出侧强制 CFR 与 `-r fps` 对齐 `step_ms = 1000 / fps`，消除 VFR 漂移。
         cmd.arg("-i")
             .arg(&info.path)
+            .args(["-fps_mode", "cfr", "-r"])
+            .arg(format!("{fps:.6}"))
             .args(["-f", "rawvideo", "-pix_fmt", if nv12 { "nv12" } else { "rgba" }, "-"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -644,10 +659,10 @@ impl VideoPipe {
         } else {
             (info.width * info.height * 4) as usize
         };
-        let frames = Self::spawn_frame_reader(stdout, frame_len);
-        let step_ms = if info.fps > 0.0 { 1000.0 / info.fps } else { 33.0 };
-        let next_pts_ms = info.start_ms as f64 + seek_s * 1000.0;
-        log::info!("[video-probe] spawn: -ss {seek_s:.3}s next_pts={next_pts_ms:.0}ms step={step_ms:.1}ms");
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel(VIDEO_FRAME_QUEUE + 2);
+        let frames = Self::spawn_frame_reader(stdout, frame_len, recycle_rx);
+        let step_ms = 1000.0 / fps;
+        log::info!("[video-probe] spawn: -ss {actual_seek_s:.3}s next_pts={next_pts_ms:.0}ms step={step_ms:.1}ms");
         Some(VideoPipe {
             child: Some(child),
             frames,
@@ -658,6 +673,7 @@ impl VideoPipe {
             last_pts_ms: f64::NEG_INFINITY,
             hwaccel: hw.is_some(),
             nv12,
+            recycle_tx,
         })
     }
 
@@ -666,10 +682,17 @@ impl VideoPipe {
     fn spawn_frame_reader(
         mut stdout: std::process::ChildStdout,
         frame_len: usize,
+        recycle_rx: std::sync::mpsc::Receiver<Vec<u8>>,
     ) -> std::sync::mpsc::Receiver<Option<Vec<u8>>> {
         let (tx, rx) = std::sync::mpsc::sync_channel(VIDEO_FRAME_QUEUE);
         std::thread::spawn(move || {
-            let mut buf = vec![0u8; frame_len];
+            let take_buf = |rx: &std::sync::mpsc::Receiver<Vec<u8>>| {
+                rx.try_recv()
+                    .ok()
+                    .filter(|b| b.len() == frame_len)
+                    .unwrap_or_else(|| vec![0u8; frame_len])
+            };
+            let mut buf = take_buf(&recycle_rx);
             let mut off = 0;
             loop {
                 match stdout.read(&mut buf[off..]) {
@@ -677,7 +700,8 @@ impl VideoPipe {
                     Ok(n) => {
                         off += n;
                         if off == buf.len() {
-                            let frame = std::mem::replace(&mut buf, vec![0u8; frame_len]);
+                            let next = take_buf(&recycle_rx);
+                            let frame = std::mem::replace(&mut buf, next);
                             if tx.send(Some(frame)).is_err() {
                                 return; // 接收端已丢弃
                             }
@@ -720,6 +744,7 @@ impl VideoPipe {
         first_frame_at: Option<std::time::Instant>,
     ) -> (Self, std::sync::mpsc::SyncSender<Option<Vec<u8>>>) {
         let (tx, rx) = std::sync::mpsc::sync_channel(VIDEO_FRAME_QUEUE);
+        let (recycle_tx, _recycle_rx) = std::sync::mpsc::sync_channel(VIDEO_FRAME_QUEUE + 2);
         (
             VideoPipe {
                 child: None,
@@ -731,8 +756,38 @@ impl VideoPipe {
                 last_pts_ms: f64::NEG_INFINITY,
                 hwaccel: false,
                 nv12: false,
+                recycle_tx,
             },
             tx,
+        )
+    }
+
+    #[cfg(test)]
+    fn fake_with_recycle(
+        next_pts_ms: f64,
+        step_ms: f64,
+    ) -> (
+        Self,
+        std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(VIDEO_FRAME_QUEUE);
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel(VIDEO_FRAME_QUEUE + 2);
+        (
+            VideoPipe {
+                child: None,
+                frames: rx,
+                next_pts_ms,
+                step_ms,
+                spawned_at: std::time::Instant::now(),
+                first_frame_at: None,
+                last_pts_ms: f64::NEG_INFINITY,
+                hwaccel: false,
+                nv12: false,
+                recycle_tx,
+            },
+            tx,
+            recycle_rx,
         )
     }
 }
@@ -797,7 +852,9 @@ impl VideoState {
                     pipe.next_pts_ms += pipe.step_ms;
                     self.frame_pts = pipe.last_pts_ms;
                     self.last_frame_nv12 = pipe.nv12;
-                    self.last_frame = Some(frame);
+                    if let Some(old) = self.last_frame.replace(frame) {
+                        let _ = pipe.recycle_tx.try_send(old);
+                    }
                     popped += 1;
                 }
                 Ok(None) => {
@@ -827,7 +884,9 @@ impl VideoState {
                     pipe.next_pts_ms += pipe.step_ms;
                     self.frame_pts = pipe.last_pts_ms;
                     self.last_frame_nv12 = pipe.nv12;
-                    self.last_frame = Some(frame);
+                    if let Some(old) = self.last_frame.replace(frame) {
+                        let _ = pipe.recycle_tx.try_send(old);
+                    }
                     popped += 1;
                 }
                 Ok(None)
@@ -2239,5 +2298,39 @@ mod opp_video_chain_tests {
         assert_eq!(state.frame_pts, 40.0);
         assert_eq!(state.last_frame.as_deref(), Some(&[2u8; 4][..]));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn small_seek_does_not_shift_initial_pts() {
+        let (seek_s, next_pts_ms) = initial_video_seek_and_pts(1000.0, 1008.0);
+        assert_eq!(seek_s, 0.0);
+        assert_eq!(next_pts_ms, 1000.0);
+
+        let (seek_s2, next_pts_ms2) = initial_video_seek_and_pts(1000.0, 1500.0);
+        assert!((seek_s2 - 0.5).abs() < 1e-9);
+        assert!((next_pts_ms2 - 1500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drain_recycles_displaced_frame_buffers() {
+        let (pipe, tx, recycle_rx) = VideoPipe::fake_with_recycle(0.0, 40.0);
+        let mut state = fake_state(pipe);
+        tx.send(Some(vec![1u8; 8])).unwrap();
+        tx.send(Some(vec![2u8; 8])).unwrap();
+        let (popped, eof) = state.drain(40.0, 4);
+        assert_eq!((popped, eof), (2, false));
+        let recycled = recycle_rx.try_recv().expect("old frame buffer recycled");
+        assert_eq!(recycled, vec![1u8; 8]);
+        assert_eq!(state.last_frame.as_deref(), Some(&[2u8; 8][..]));
+
+        let (pipe2, tx2, recycle_rx2) = VideoPipe::fake_with_recycle(0.0, 40.0);
+        let mut state2 = fake_state(pipe2);
+        tx2.send(Some(vec![3u8; 8])).unwrap();
+        tx2.send(Some(vec![4u8; 8])).unwrap();
+        let (popped2, eof2) = state2.drain_blocking(40.0);
+        assert_eq!((popped2, eof2), (2, false));
+        let recycled2 = recycle_rx2.try_recv().expect("old frame buffer recycled in blocking drain");
+        assert_eq!(recycled2, vec![3u8; 8]);
+        assert_eq!(state2.last_frame.as_deref(), Some(&[4u8; 8][..]));
     }
 }

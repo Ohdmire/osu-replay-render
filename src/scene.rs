@@ -152,26 +152,30 @@ pub fn break_lighten_at_rate(
     let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
     let fade_map = FADE * rate;
     // (edge time, lightened target); the lead-in starts lightened
-    // (`isBreakTime` initial value is true).
-    let mut edges: Vec<(f64, bool)> = vec![(f64::NEG_INFINITY, true)];
+    // (`isBreakTime` initial value is true). Single pass matching the
+    // original stable sort's tie-breaking (`>= cur.0`).
+    let mut cur = (f64::NEG_INFINITY, true);
     if let Some(f) = first_start {
-        edges.push((f - 2000.0, false)); // gameplay start
+        let edge_t = f - 2000.0; // gameplay start
+        if edge_t <= t && edge_t >= cur.0 {
+            cur = (edge_t, false);
+        }
     }
     for &(start, end) in breaks {
         if end - start < MIN_BREAK {
             continue;
         }
-        edges.push((start, true));
-        edges.push((end - BREAK_FADE, false));
+        if start <= t && start >= cur.0 {
+            cur = (start, true);
+        }
+        let edge_end = end - BREAK_FADE;
+        if edge_end <= t && edge_end >= cur.0 {
+            cur = (edge_end, false);
+        }
     }
     if let Some(l) = last_end {
-        edges.push((l, true)); // HasCompleted
-    }
-    edges.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut cur = edges[0];
-    for &e in &edges {
-        if e.0 <= t {
-            cur = e;
+        if l <= t && l >= cur.0 {
+            cur = (l, true); // HasCompleted
         }
     }
     let x = ((t - cur.0) / fade_map).clamp(0.0, 1.0);
@@ -2207,7 +2211,8 @@ impl SceneState {
         }
 
         // 6. Approach circles, reverse start-time order (earlier on top, matching hit circles).
-        if std::env::var("NO_APPROACH").is_err() {
+        static NO_APPROACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*NO_APPROACH.get_or_init(|| std::env::var("NO_APPROACH").is_ok()) {
             for idx in (0..game.objects.len()).rev() {
                 let obj = &game.objects[idx];
                 // Spinners have no approach circle in lazer: neither

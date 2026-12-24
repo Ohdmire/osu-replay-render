@@ -378,7 +378,7 @@ impl SurfaceRenderer {
                     present_mode: wgpu::PresentMode::Fifo,
                     alpha_mode: self.alpha_mode,
                     view_formats: vec![],
-                    desired_maximum_frame_latency: 1,
+                    desired_maximum_frame_latency: 2,
                 },
             );
         }
@@ -393,28 +393,29 @@ impl SurfaceRenderer {
         if w == 0 || h == 0 {
             return false;
         }
-        let Some(surface) = &self.surface else {
-            return false;
+        let frame = {
+            let acquired = self.surface.as_ref().unwrap().get_current_texture();
+            match acquired {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                // 嵌入式宿主(OPP 的原生子窗口等)在 WebView 缩放/移动/跨屏
+                // 时会短暂使交换链失效:重配后同帧重试一次,避免白丢一帧。
+                wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                    self.surface_size = (0, 0);
+                    self.resize(w, h);
+                    match self.surface.as_ref().unwrap().get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(frame)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                        _ => None,
+                    }
+                }
+                wgpu::CurrentSurfaceTexture::Timeout
+                | wgpu::CurrentSurfaceTexture::Occluded
+                | wgpu::CurrentSurfaceTexture::Validation => None,
+            }
         };
-        let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                drop(frame);
-                self.surface_size = (0, 0);
-                self.resize(w, h);
-                return false;
-            }
-            // 嵌入式宿主(OPP 的原生子窗口等)在 WebView 缩放/移动/跨屏
-            // 时会短暂使交换链失效:静默丢帧会让画面冻结而音频照播 ——
-            // 强制重配,下一 tick 恢复渲染。
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface_size = (0, 0);
-                self.resize(w, h);
-                return false;
-            }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return false,
+        let Some(frame) = frame else {
+            return false;
         };
         let view = frame.texture.create_view(&Default::default());
         // Full-window preview at scene resolution: render the scene straight

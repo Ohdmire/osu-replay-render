@@ -1502,6 +1502,24 @@ fn probe_sample_rate(path: &str) -> u32 {
         .unwrap_or(44_100)
 }
 
+/// Default GOP length: 2 seconds of video at the target fps so NVENC
+/// (which defaults to `-tune ull`) emits regular keyframes instead of a
+/// single infinite-GOP IDR that breaks seeking and causes player stalls.
+fn default_gop(fps: f64) -> u32 {
+    (fps * 2.0).round().max(1.0) as u32
+}
+
+/// Only pin `-video_track_timescale` when fps is effectively an integer;
+/// for fractional rates (e.g. 59.94 / 29.97), Pass 1's MP4 container already
+/// carries the exact timescale and `-c:v copy` preserves it verbatim.
+fn video_track_timescale(fps: f64) -> Option<u32> {
+    if fps.is_finite() && fps >= 1.0 && (fps - fps.round()).abs() < 1e-6 {
+        Some(fps.round() as u32)
+    } else {
+        None
+    }
+}
+
 fn main() {
     let (opts, map_path, replay_path) = match parse_args() {
         Ok(o) => o,
@@ -2224,10 +2242,9 @@ fn main() {
             encode_args.push("-pix_fmt".into());
             encode_args.push("yuv420p".into());
         }
-        if let Some(g) = opts.gop {
-            encode_args.push("-g".into());
-            encode_args.push(g.to_string());
-        }
+        let gop = opts.gop.unwrap_or_else(|| default_gop(opts.fps));
+        encode_args.push("-g".into());
+        encode_args.push(gop.to_string());
         encode_args.push("-movflags".into());
         encode_args.push("+faststart".into());
         // User extras last so they can override any default above.
@@ -2526,16 +2543,10 @@ fn main() {
             } else {
                 String::new()
             };
-            // Results tail: the video runs past the music by the appended
-            // results frames. Pad the mix with silence and pin the output
-            // length to the video track (plain -shortest would cut the
-            // results off as soon as the music ends).
-            let results_tail = if results_frames > 0 {
-                format!("apad,atrim=duration={:.3}", frame_times.len() as f64 / opts.fps)
-            } else {
-                String::new()
-            };
-            let shortest = if results_frames > 0 { "" } else { "-shortest" };
+            // Always pad/trim audio to the exact rendered video duration so
+            // short BGM never causes trailing video frames to be dropped, and
+            // long BGM on clipped segments trims cleanly (never pass -shortest).
+            let audio_dur_tail = format!("apad,atrim=duration={:.6}", frame_times.len() as f64 / opts.fps);
             match (&audio_path, &hits_path) {
                 (Some(_), Some(hits)) => {
                     cmd.arg("-i").arg(hits);
@@ -2544,8 +2555,7 @@ fn main() {
                     let mut bgm_chain = bgm_filters.clone();
                     bgm_chain.push("aformat=channel_layouts=stereo".to_string());
                     let head = format!("[1:a]{}[bgm];[bgm][2:a]", bgm_chain.join(","));
-                    let pad = if results_tail.is_empty() { String::new() } else { format!(",{}", results_tail) };
-                    cmd.arg("-filter_complex").arg(format!("{head}amix=inputs=2:normalize=0{master}{pad}[aout]"));
+                    cmd.arg("-filter_complex").arg(format!("{head}amix=inputs=2:normalize=0{master},{audio_dur_tail}[aout]"));
                     cmd.arg("-map").arg("0:v").arg("-map").arg("[aout]");
                 }
                 (Some(_), None) => {
@@ -2553,12 +2563,8 @@ fn main() {
                     if !master.is_empty() {
                         filters.push(master.trim_start_matches(',').to_string());
                     }
-                    if !results_tail.is_empty() {
-                        filters.push(results_tail.clone());
-                    }
-                    if !filters.is_empty() {
-                        cmd.arg("-af").arg(filters.join(","));
-                    }
+                    filters.push(audio_dur_tail.clone());
+                    cmd.arg("-af").arg(filters.join(","));
                     cmd.arg("-map").arg("0:v").arg("-map").arg("1:a");
                 }
                 (None, Some(hits)) => {
@@ -2567,27 +2573,21 @@ fn main() {
                     if !master.is_empty() {
                         filters.push(master.trim_start_matches(',').to_string());
                     }
-                    if !results_tail.is_empty() {
-                        filters.push(results_tail.clone());
-                    }
-                    if !filters.is_empty() {
-                        cmd.arg("-af").arg(filters.join(","));
-                    }
+                    filters.push(audio_dur_tail.clone());
+                    cmd.arg("-af").arg(filters.join(","));
                     cmd.arg("-map").arg("0:v").arg("-map").arg("1:a");
                 }
                 (None, None) => unreachable!(),
             }
-            cmd.arg("-c:v").arg("copy")
-                // Pin the video track timescale to the fps so each frame is
-                // exactly one tick and the container reports avg_frame_rate
-                // 60/1; a source with microsecond timestamps (e.g. the
-                // raw-h264 demuxer rounds 1/60s to 16667us) would otherwise
-                // yield 1000000/16667 (~59.9988).
-                .arg("-video_track_timescale").arg(opts.fps.round().max(1.0).to_string())
-                .arg("-c:a").arg("aac").arg("-b:a").arg("192k");
-            if !shortest.is_empty() {
-                cmd.arg(shortest);
+            cmd.arg("-c:v").arg("copy");
+            // For integer FPS, pin the video track timescale to the fps so each
+            // frame is exactly one tick and the container reports exact fps
+            // (e.g. 60/1 instead of 1000000/16667); for fractional FPS, leave
+            // Pass 1's timescale untouched so 59.94/29.97 are not rounded.
+            if let Some(ts) = video_track_timescale(opts.fps) {
+                cmd.arg("-video_track_timescale").arg(ts.to_string());
             }
+            cmd.arg("-c:a").arg("aac").arg("-b:a").arg("192k");
             let status = cmd
                 .arg("-movflags").arg("+faststart")
                 .arg(out)
@@ -2607,4 +2607,29 @@ fn main() {
         }
     }
     eprintln!("done: {} frames in {:.1}s", total, t0.elapsed().as_secs_f32());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_gop_is_two_seconds() {
+        assert_eq!(default_gop(60.0), 120);
+        assert_eq!(default_gop(59.94), 120);
+        assert_eq!(default_gop(30.0), 60);
+        assert_eq!(default_gop(120.0), 240);
+        assert_eq!(default_gop(0.2), 1);
+    }
+
+    #[test]
+    fn video_track_timescale_preserves_fractional_fps() {
+        assert_eq!(video_track_timescale(60.0), Some(60));
+        assert_eq!(video_track_timescale(120.0), Some(120));
+        assert_eq!(video_track_timescale(30.0), Some(30));
+        assert_eq!(video_track_timescale(59.94), None);
+        assert_eq!(video_track_timescale(29.97), None);
+        assert_eq!(video_track_timescale(23.976), None);
+        assert_eq!(video_track_timescale(0.0), None);
+    }
 }
