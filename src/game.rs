@@ -787,6 +787,10 @@ pub struct GameData {
     pub mods: Mods,
     /// Beatmap metadata (`[Metadata]`) for the results screen header.
     pub map_meta: MapMeta,
+    /// Unmodified base beatmap difficulty (`[Difficulty]`, before HR/EZ/DT/HT).
+    pub map_base_difficulty: beatmap::Difficulty,
+    /// Mod-adjusted beatmap difficulty (`[Difficulty]`, HR/EZ applied).
+    pub map_difficulty: beatmap::Difficulty,
     /// `[General] AudioFilename` (beatmap's own BGM, relative to the map).
     pub map_audio: Option<String>,
     /// `[Events]` background image filename (relative to the map).
@@ -915,6 +919,79 @@ impl GameData {
         self.base_bpm_at(t) * rate
     }
 
+    /// Dominant (longest-duration) unmodified base BPM across the beatmap.
+    pub fn base_dominant_bpm(&self) -> Option<f64> {
+        if self.timing_points.is_empty() {
+            return None;
+        }
+        let last_end = self.objects.iter().map(|o| o.end_time).fold(0.0_f64, f64::max);
+        let mut best_bl = None;
+        let mut best_dur = -1.0_f64;
+        for (i, tp) in self.timing_points.iter().enumerate() {
+            if !tp.beat_length.is_finite() || tp.beat_length <= 0.0 {
+                continue;
+            }
+            let next_t = self
+                .timing_points
+                .get(i + 1)
+                .map(|n| n.time)
+                .unwrap_or_else(|| last_end.max(tp.time));
+            let dur = (next_t - tp.time).max(0.0);
+            if best_bl.is_none() || dur > best_dur {
+                best_dur = dur;
+                best_bl = Some(tp.beat_length);
+            }
+        }
+        best_bl.map(|bl| 60_000.0 / bl)
+    }
+
+    /// Dominant (longest-duration) effective BPM across the beatmap, scaled by gameplay rate.
+    pub fn dominant_bpm(&self) -> Option<f64> {
+        let rate = if self.rate.is_finite() && self.rate > 0.0 { self.rate } else { 1.0 };
+        self.base_dominant_bpm().map(|b| b * rate)
+    }
+
+    /// Effective AR after HR/EZ and gameplay rate (DT/HT).
+    pub fn effective_ar(&self) -> f64 {
+        let ar = self.map_difficulty.ar as f64;
+        let rate = if self.rate.is_finite() && self.rate > 0.0 { self.rate } else { 1.0 };
+        let preempt = if ar < 5.0 {
+            1800.0 - 120.0 * ar
+        } else {
+            1200.0 - 150.0 * (ar - 5.0)
+        };
+        let eff = preempt / rate;
+        if eff > 1200.0 {
+            (1800.0 - eff) / 120.0
+        } else {
+            5.0 + (1200.0 - eff) / 150.0
+        }
+    }
+
+    /// Effective OD after HR/EZ and gameplay rate (DT/HT).
+    pub fn effective_od(&self) -> f64 {
+        let od = self.map_difficulty.od as f64;
+        let rate = if self.rate.is_finite() && self.rate > 0.0 { self.rate } else { 1.0 };
+        let hw300 = (80.0 - 6.0 * od) / rate;
+        (80.0 - hw300) / 6.0
+    }
+
+    /// Unmodified playable beatmap length in seconds (rate = 1.0).
+    pub fn base_length_sec(&self) -> Option<u32> {
+        let first = self.objects.first()?;
+        let last_end = self.objects.iter().map(|o| o.end_time).fold(first.start_time, f64::max);
+        Some(((last_end - first.start_time).max(0.0) / 1000.0).round() as u32)
+    }
+
+    /// Playable beatmap length in seconds, adjusted for gameplay rate.
+    pub fn effective_length_sec(&self) -> Option<u32> {
+        let first = self.objects.first()?;
+        let last_end = self.objects.iter().map(|o| o.end_time).fold(first.start_time, f64::max);
+        let rate = if self.rate.is_finite() && self.rate > 0.0 { self.rate } else { 1.0 };
+        let secs = ((last_end - first.start_time).max(0.0) / (1000.0 * rate)).round();
+        Some(secs as u32)
+    }
+
     /// Cumulative basic judgement counts `[great(300), ok(100), meh(50), miss]`
     /// at beatmap time `t` (ms). Stateless and seek-safe.
     pub fn judgement_counts_at(&self, t: f64) -> [u32; 4] {
@@ -1031,6 +1108,8 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     // parsed once here instead of re-reading the .osu downstream.
     data.map_audio = map.general.audio_filename.clone();
     data.map_background = map.background.clone();
+    data.map_base_difficulty = map.difficulty;
+    data.map_difficulty = difficulty;
     data.letterbox_in_breaks = map.general.letterbox_in_breaks.unwrap_or(false);
     data.preview_time = map.general.preview_time;
     data.sample_data = std::mem::take(&mut map.sample_data);
@@ -1298,6 +1377,8 @@ pub fn load_autoplay_content(osu_text: &str, mods_bits: u32, hidden: bool, with_
     data.player = "osu!".to_string();
     data.map_audio = map.general.audio_filename.clone();
     data.map_background = map.background.clone();
+    data.map_base_difficulty = map.difficulty;
+    data.map_difficulty = difficulty;
     data.letterbox_in_breaks = map.general.letterbox_in_breaks.unwrap_or(false);
     data.preview_time = map.general.preview_time;
     data.sample_data = std::mem::take(&mut map.sample_data);
@@ -1876,6 +1957,8 @@ pub fn build(
         .max(engine.score.highest_combo),
         mods: mods.clone(),
         map_meta,
+        map_base_difficulty: beatmap::Difficulty::default(),
+        map_difficulty: beatmap::Difficulty::default(),
         map_audio: None,
         map_background: None,
         letterbox_in_breaks: false,
