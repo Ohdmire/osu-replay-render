@@ -319,7 +319,7 @@ const CURSOR_SMOKE_PNG: &[u8] = include_bytes!("../assets/cursor/cursor-smoke.pn
 
 /// Built-in lazer mod icons (`osu-resources` `Textures/Icons/Mods`,
 /// MIT-licensed). Index order matches `Region::ModIcon`.
-pub const MOD_ICON_NAMES: [&str; 14] = [
+pub const MOD_ICON_NAMES: [&str; 22] = [
     "easy",
     "no-fail",
     "hidden",
@@ -334,8 +334,16 @@ pub const MOD_ICON_NAMES: [&str; 14] = [
     "classic",
     "score-v2",
     "touch-device",
+    "traceable",
+    "blinds",
+    "daycore",
+    "accuracy-challenge",
+    "alternate",
+    "single-tap",
+    "muted",
+    "no-scope",
 ];
-const MOD_ICON_PNGS: [&[u8]; 14] = [
+const MOD_ICON_PNGS: [&[u8]; 22] = [
     include_bytes!("../assets/modicons/mod-easy.png"),
     include_bytes!("../assets/modicons/mod-no-fail.png"),
     include_bytes!("../assets/modicons/mod-hidden.png"),
@@ -350,6 +358,14 @@ const MOD_ICON_PNGS: [&[u8]; 14] = [
     include_bytes!("../assets/modicons/mod-classic.png"),
     include_bytes!("../assets/modicons/mod-score-v2.png"),
     include_bytes!("../assets/modicons/mod-touch-device.png"),
+    include_bytes!("../assets/modicons/mod-traceable.png"),
+    include_bytes!("../assets/modicons/mod-blinds.png"),
+    include_bytes!("../assets/modicons/mod-daycore.png"),
+    include_bytes!("../assets/modicons/mod-accuracy-challenge.png"),
+    include_bytes!("../assets/modicons/mod-alternate.png"),
+    include_bytes!("../assets/modicons/mod-single-tap.png"),
+    include_bytes!("../assets/modicons/mod-muted.png"),
+    include_bytes!("../assets/modicons/mod-no-scope.png"),
 ];
 const MOD_ICON_BG_PNG: &[u8] = include_bytes!("../assets/modicons/mod-icon.png");
 const REPEAT_EDGE_PNG: &[u8] = include_bytes!("../assets/cursor/repeat-edge-piece.png");
@@ -357,6 +373,13 @@ const APPROACH_CIRCLE_PNG: &[u8] = include_bytes!("../assets/cursor/approachcirc
 /// `osu-resources` `Textures/Gameplay/osu/spinner-glow.png`: the 1x107 white
 /// ramp sampled by `sh_SpinnerGlow.fs` (the Argon spinner side-bar halo).
 const SPINNER_GLOW_PNG: &[u8] = include_bytes!("../assets/spinner/spinner-glow.png");
+/// `osu-resources` `Skins/Legacy/slidertickmiss@2x.png` & `sliderendmiss@2x.png`
+/// (`DefaultLegacySkin` fallback for legacy skins missing these sprites).
+const LEGACY_SLIDER_TICK_MISS_PNG: &[u8] = include_bytes!("../assets/legacy/slidertickmiss@2x.png");
+const LEGACY_SLIDER_END_MISS_PNG: &[u8] = include_bytes!("../assets/legacy/sliderendmiss@2x.png");
+/// `osu-resources` `Textures/Gameplay/osu/blinds-panel.png` (4x downscaled
+/// to 328x512 RGBA for `OsuModBlinds`).
+const BLINDS_PANEL_PNG: &[u8] = include_bytes!("../assets/blinds-panel.png");
 
 /// Lazer `ResultsScreen.BACKGROUND_BLUR` (blur sigma) expressed in
 /// virtual 1024x768 canvas units: 10 screen px at 1080p is
@@ -726,6 +749,18 @@ pub fn build_atlas_full_with_cover_head(
     {
         let (w, h, rgba) = decode_png_bytes(MOD_ICON_BG_PNG).expect("embedded mod icon bg png");
         images.push((Region::ModIconBg, Image { width: w, height: h, rgba }));
+    }
+    {
+        let (w, h, rgba) = decode_png_bytes(LEGACY_SLIDER_TICK_MISS_PNG).expect("embedded legacy slidertickmiss png");
+        images.push((Region::LegacySliderTickMiss, Image { width: w, height: h, rgba }));
+    }
+    {
+        let (w, h, rgba) = decode_png_bytes(LEGACY_SLIDER_END_MISS_PNG).expect("embedded legacy sliderendmiss png");
+        images.push((Region::LegacySliderEndMiss, Image { width: w, height: h, rgba }));
+    }
+    {
+        let (w, h, rgba) = decode_png_bytes(BLINDS_PANEL_PNG).expect("embedded blinds-panel png");
+        images.push((Region::BlindsPanel, Image { width: w, height: h, rgba }));
     }
 
     // Skin textures (`--skin <dir>` / built-in argon sprites): decode,

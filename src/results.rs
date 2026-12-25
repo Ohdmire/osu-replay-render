@@ -287,28 +287,51 @@ pub struct ModChip {
 /// (`osu.Game/Rulesets/Mods/ModExtensions.cs`: `OrderBy(m => m.Type).ThenBy(m => m.Acronym)`).
 /// NC replaces DT and PF replaces SD, matching `OsuRuleset.ConvertFromLegacyMods`.
 pub fn active_mods(mods: &Mods) -> Vec<ModChip> {
+    active_mods_with_lazer(mods, false)
+}
+
+pub fn active_mods_with_lazer(mods: &Mods, traceable: bool) -> Vec<ModChip> {
+    let lm = crate::game::LazerMods {
+        traceable,
+        ..Default::default()
+    };
+    active_mods_full(mods, &lm)
+}
+
+pub fn active_mods_full(mods: &Mods, lazer: &crate::game::LazerMods) -> Vec<ModChip> {
     let mut v = Vec::new();
-    // DifficultyReduction (Lime1): EZ, HT, NF.
+    // DifficultyReduction (Lime1): DC, EZ, HT, NF.
     let lime = 0xB2FF66;
-    // DifficultyIncrease (Red1): DT, FL, HD, HR, NC, PF, SD.
+    // DifficultyIncrease (Red1): AC, BL, DT, FL, HD, HR, NC, PF, SD, TC.
     let red = 0xFF6666;
-    // Conversion (Purple1): CL.
+    // Conversion (Purple1): AL, CL, SG.
     let purple = 0x8C66FF;
     // Automation (Blue1): SO.
     let blue = 0x66CCFF;
+    // Fun (Pink1): MU, NS.
+    let pink = 0xFF66AB;
     // System (Yellow): SV2, TD.
     let yellow = 0xFFCC22;
     let push = |v: &mut Vec<ModChip>, acronym, colour, icon, legacy: Option<&'static str>| {
         v.push(ModChip { acronym, colour, icon, legacy });
     };
+    if lazer.daycore {
+        push(&mut v, "DC", lime, 16, None);
+    }
     if mods.easy {
         push(&mut v, "EZ", lime, 0, Some("selection-mod-easy"));
     }
-    if mods.half_time {
+    if mods.half_time && !lazer.daycore {
         push(&mut v, "HT", lime, 8, Some("selection-mod-halftime"));
     }
     if mods.no_fail {
         push(&mut v, "NF", lime, 1, Some("selection-mod-nofail"));
+    }
+    if lazer.accuracy_challenge {
+        push(&mut v, "AC", red, 17, None);
+    }
+    if lazer.blinds {
+        push(&mut v, "BL", red, 15, None);
     }
     if mods.double_time && !mods.nightcore {
         push(&mut v, "DT", red, 6, Some("selection-mod-doubletime"));
@@ -330,11 +353,26 @@ pub fn active_mods(mods: &Mods) -> Vec<ModChip> {
     } else if mods.sudden_death {
         push(&mut v, "SD", red, 4, Some("selection-mod-suddendeath"));
     }
+    if lazer.traceable {
+        push(&mut v, "TC", red, 14, None);
+    }
+    if lazer.alternate {
+        push(&mut v, "AL", purple, 18, None);
+    }
     if mods.classic {
         push(&mut v, "CL", purple, 11, None);
     }
+    if lazer.single_tap {
+        push(&mut v, "SG", purple, 19, None);
+    }
     if mods.spun_out {
         push(&mut v, "SO", blue, 10, Some("selection-mod-spunout"));
+    }
+    if lazer.muted {
+        push(&mut v, "MU", pink, 20, None);
+    }
+    if lazer.no_scope {
+        push(&mut v, "NS", pink, 21, None);
     }
     if mods.score_v2 {
         push(&mut v, "SV2", yellow, 12, Some("selection-mod-scorev2"));
@@ -1029,7 +1067,7 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
     };
     let creator_name = if creator_line.is_empty() { String::new() } else { game.map_meta.creator.clone() };
     let creator_h = if creator_line.is_empty() { 0.0 } else { line_h(assets.regular, &creator_line, 12.0) };
-    let mods = active_mods(&game.mods);
+    let mods = active_mods_full(&game.mods, &game.lazer_mods);
     let mods_row_h = if mods.is_empty() { 22.0 } else { 40.0 };
 
     let (row1, row2) = HitStat::rows(&game.final_statistics, &game.final_maximum_statistics);
@@ -3000,7 +3038,7 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
 
     let mut mx = cw - 64.0;
     let my = 416.0;
-    for chip in active_mods(&game.mods).into_iter().rev() {
+    for chip in active_mods_full(&game.mods, &game.lazer_mods).into_iter().rev() {
         draw_mod_icon(list, assets, [mx, my], ModIconFit::Native { scale: s, fallback: 80.0 }, &chip);
         mx -= 32.0;
     }
@@ -3107,6 +3145,36 @@ mod tests {
         assert_eq!(cl.len(), 1);
         assert_eq!(cl[0].acronym, "CL");
         assert!(cl[0].legacy.is_none());
+
+        // TC sorts alphabetically after SD/PF under DifficultyIncrease (`0xFF6666`, icon 14, no legacy sprite).
+        let sd_hr = Mods::from_legacy(legacy_bits::HARDROCK | legacy_bits::SUDDENDEATH, false).unwrap();
+        let chips = super::active_mods_with_lazer(&sd_hr, true);
+        let names: Vec<_> = chips.iter().map(|m| m.acronym).collect();
+        assert_eq!(names, ["HR", "SD", "TC"]);
+        assert_eq!(chips[2].colour, 0xFF6666);
+        assert_eq!(chips[2].icon, 14);
+        assert!(chips[2].legacy.is_none());
+
+        // All 7 additional lazer Ranked mods in exact `ModExtensions.AsOrdered()` order.
+        let mut lm = crate::game::LazerMods::default();
+        lm.daycore = true;
+        lm.accuracy_challenge = true;
+        lm.blinds = true;
+        lm.traceable = true;
+        lm.alternate = true;
+        lm.single_tap = true;
+        lm.muted = true;
+        lm.no_scope = true;
+        let base = Mods::from_legacy(legacy_bits::HALFTIME | legacy_bits::EASY, true).unwrap();
+        let full = super::active_mods_full(&base, &lm);
+        let full_names: Vec<_> = full.iter().map(|m| m.acronym).collect();
+        assert_eq!(full_names, ["DC", "EZ", "AC", "BL", "TC", "AL", "CL", "SG", "MU", "NS"]);
+        assert_eq!(full[0].colour, 0xB2FF66); // DC replaces HT (DifficultyReduction)
+        assert_eq!(full[2].colour, 0xFF6666); // AC (DifficultyIncrease)
+        assert_eq!(full[3].colour, 0xFF6666); // BL (DifficultyIncrease)
+        assert_eq!(full[5].colour, 0x8C66FF); // AL (Conversion)
+        assert_eq!(full[8].colour, 0xFF66AB); // MU (Fun / Pink1)
+        assert_eq!(full[9].colour, 0xFF66AB); // NS (Fun / Pink1)
     }
 
     fn near(c: super::Colour, hex: u32, alpha: f32) {

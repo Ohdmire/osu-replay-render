@@ -668,6 +668,44 @@ pub struct SmokeStroke {
     pub samples: Vec<(f64, f32, f32)>,
 }
 
+/// Lazer-only Ranked osu!standard mods (parsed from the trailing
+/// `LegacyReplaySoloScoreInfo` JSON block in `.osr` files with
+/// `version >= 30_000_001`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LazerMods {
+    pub traceable: bool,
+    pub blinds: bool,
+    pub daycore: bool,
+    pub accuracy_challenge: bool,
+    pub alternate: bool,
+    pub single_tap: bool,
+    pub muted: bool,
+    pub muted_inverse: bool,
+    pub muted_combo_count: i32,
+    pub muted_affects_hit_sounds: bool,
+    pub no_scope: bool,
+    pub no_scope_hidden_combo: i32,
+}
+
+impl Default for LazerMods {
+    fn default() -> Self {
+        Self {
+            traceable: false,
+            blinds: false,
+            daycore: false,
+            accuracy_challenge: false,
+            alternate: false,
+            single_tap: false,
+            muted: false,
+            muted_inverse: false,
+            muted_combo_count: 100,
+            muted_affects_hit_sounds: true,
+            no_scope: false,
+            no_scope_hidden_combo: 10,
+        }
+    }
+}
+
 pub struct GameData {
     pub score_events: Vec<ScoreEvent>,
     /// Timed hits for the unstable-rate bar (UR-relevant events only).
@@ -807,6 +845,13 @@ pub struct GameData {
     /// (`IsFirstAdjustableObject`): under HD it keeps its approach circle
     /// (`IncreaseFirstObjectVisibility`, default on).
     pub hd_first_object: usize,
+    /// Traceable mod (`OsuModTraceable`, lazer-only Ranked mod): hides
+    /// hitcircle pieces, slider head/tail/repeat circle pieces, and slider
+    /// body fills (leaving hollow combo-coloured borders, approach circles,
+    /// reverse arrows, ticks, ball, follow circle, and judgements).
+    pub traceable: bool,
+    /// All lazer-only Ranked mods and their parsed JSON settings.
+    pub lazer_mods: LazerMods,
     /// Flashlight mod (`OsuModFlashlight`): visual blackout overlay with a
     /// cursor-following circular cutout, combo-shrinking radius, break
     /// expansion, and slider-tracking extra dim.
@@ -929,7 +974,19 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
 
     let is_legacy_score = (rep.header.version as i64) < 30_000_000;
     let classic = is_legacy_score;
-    let mods = Mods::from_legacy(rep.header.mods, classic)?;
+    let lazer_mods = if !classic {
+        read_lazer_replay_mods(replay_path)
+    } else {
+        LazerMods::default()
+    };
+    let traceable = lazer_mods.traceable;
+    // Daycore runs at 0.75x with HalfTime's 0.55x multiplier.
+    let effective_bits = if lazer_mods.daycore {
+        rep.header.mods | osu_replay_judge::mods::legacy_bits::HALFTIME
+    } else {
+        rep.header.mods
+    };
+    let mods = Mods::from_legacy(effective_bits, classic)?;
     let difficulty = process::apply_difficulty_mods(map.difficulty, mods.hard_rock, mods.easy);
     let processed = process::process(&map, difficulty, classic, mods.hard_rock);
     let breaks = processed.breaks.clone();
@@ -977,8 +1034,31 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     data.letterbox_in_breaks = map.general.letterbox_in_breaks.unwrap_or(false);
     data.preview_time = map.general.preview_time;
     data.sample_data = std::mem::take(&mut map.sample_data);
+    data.traceable = traceable;
+    data.lazer_mods = lazer_mods;
+    // `OsuScoreMultiplierCalculatorV2.cs:34-52`:
+    // - Combination<HD, BL> = 1.24 (replaces HD's 1.04)
+    // - Combination<TC, BL> = 1.24 (does not stack with TC's 1.02)
+    // - Single<BL> = 1.24
+    // - Single<TC> = 1.02
+    let extra_mult: f64 = if data.lazer_mods.blinds {
+        if data.mods.hidden { 1.24 / 1.04 } else { 1.24 }
+    } else if data.lazer_mods.traceable {
+        1.02
+    } else {
+        1.0
+    };
+    if (extra_mult - 1.0).abs() > 1e-9 {
+        data.final_score = (data.final_score as f64 * extra_mult).round() as i64;
+        for ev in &mut data.events {
+            ev.score = (ev.score as f64 * extra_mult).round() as i64;
+        }
+        for ev in &mut data.score_events {
+            ev.score = (ev.score as f64 * extra_mult).round() as i64;
+        }
+    }
     if with_pp {
-        if let Some(pp) = crate::pp::calculate(content.as_bytes(), rep.header.mods, classic, &engine) {
+        if let Some(pp) = crate::pp::calculate_with_lazer_mods(content.as_bytes(), effective_bits, classic, &data.lazer_mods, &engine) {
             data.pp = pp.pp;
             data.pp_max = pp.pp_max;
             data.pp_events = pp.events;
@@ -990,6 +1070,156 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
         }
     }
     Ok(data)
+}
+
+/// Read lazer-only Ranked mods (and settings) from the trailing
+/// LZMA-compressed `LegacyReplaySoloScoreInfo` JSON block in a lazer `.osr`
+/// file (`version >= 30_000_001`).
+fn read_lazer_replay_mods(path: &str) -> LazerMods {
+    let Ok(bytes) = std::fs::read(path) else {
+        return LazerMods::default();
+    };
+    parse_lazer_replay_mods(&bytes)
+}
+
+fn read_lazer_score_info_json(data: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let take_bytes = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let slice = data.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    };
+    let read_u8 = |pos: &mut usize| -> Option<u8> { Some(take_bytes(pos, 1)?[0]) };
+    let read_i32 = |pos: &mut usize| -> Option<i32> {
+        Some(i32::from_le_bytes(take_bytes(pos, 4)?.try_into().ok()?))
+    };
+    let skip_string = |pos: &mut usize| -> Option<()> {
+        let marker = read_u8(pos)?;
+        if marker == 0 {
+            return Some(());
+        }
+        if marker != 0x0b {
+            return None;
+        }
+        let mut len = 0usize;
+        let mut shift = 0u32;
+        loop {
+            let b = read_u8(pos)?;
+            len |= ((b & 0x7f) as usize).checked_shl(shift)?;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift = shift.checked_add(7)?;
+            if shift > 28 {
+                return None;
+            }
+        }
+        take_bytes(pos, len)?;
+        Some(())
+    };
+    let read_byte_array = |pos: &mut usize| -> Option<&[u8]> {
+        let len = read_i32(pos)?;
+        if len <= 0 {
+            return Some(&[]);
+        }
+        take_bytes(pos, len as usize)
+    };
+
+    let _mode = read_u8(&mut pos)?;
+    let version = read_i32(&mut pos)?;
+    if version < 30_000_001 {
+        return None;
+    }
+    skip_string(&mut pos)?;
+    skip_string(&mut pos)?;
+    skip_string(&mut pos)?;
+    // 6 u16 counts (12) + i32 total_score (4) + u16 max_combo (2) + u8 perfect (1) + u32 mods (4) = 23
+    take_bytes(&mut pos, 23)?;
+    skip_string(&mut pos)?;
+    // timestamp (8)
+    take_bytes(&mut pos, 8)?;
+    // compressed replay frames
+    read_byte_array(&mut pos)?;
+    // online_id (u64 for version >= 20140721)
+    take_bytes(&mut pos, 8)?;
+    let compressed_score_info = read_byte_array(&mut pos)?;
+    if compressed_score_info.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    lzma_rs::lzma_decompress(&mut std::io::Cursor::new(compressed_score_info), &mut out).ok()?;
+    Some(out)
+}
+
+pub(crate) fn parse_lazer_replay_mods(data: &[u8]) -> LazerMods {
+    let mut lm = LazerMods::default();
+    let Some(json) = read_lazer_score_info_json(data) else {
+        return lm;
+    };
+    #[derive(serde::Deserialize)]
+    struct ApiMod {
+        acronym: String,
+        #[serde(default)]
+        settings: serde_json::Map<String, serde_json::Value>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SoloScoreMods {
+        #[serde(default)]
+        mods: Vec<ApiMod>,
+    }
+    let Ok(parsed) = serde_json::from_slice::<SoloScoreMods>(&json) else {
+        return lm;
+    };
+    for m in parsed.mods {
+        match m.acronym.to_ascii_uppercase().as_str() {
+            "TC" => lm.traceable = true,
+            "BL" => lm.blinds = true,
+            "DC" => lm.daycore = true,
+            "AC" => lm.accuracy_challenge = true,
+            "AL" => lm.alternate = true,
+            "SG" => lm.single_tap = true,
+            "MU" => {
+                lm.muted = true;
+                if let Some(v) = m.settings.get("inverse_muting").and_then(|v| v.as_bool()) {
+                    lm.muted_inverse = v;
+                }
+                if let Some(v) = m.settings.get("mute_combo_count").and_then(|v| v.as_i64()) {
+                    lm.muted_combo_count = (v as i32).clamp(0, 500);
+                }
+                if let Some(v) = m.settings.get("affects_hit_sounds").and_then(|v| v.as_bool()) {
+                    lm.muted_affects_hit_sounds = v;
+                }
+            }
+            "NS" => {
+                lm.no_scope = true;
+                if let Some(v) = m.settings.get("hidden_combo_count").and_then(|v| v.as_i64()) {
+                    lm.no_scope_hidden_combo = (v as i32).clamp(0, 50);
+                }
+            }
+            _ => {}
+        }
+    }
+    lm
+}
+
+#[cfg(test)]
+pub(crate) fn parse_lazer_replay_mod_acronyms(data: &[u8]) -> Vec<String> {
+    let Some(json) = read_lazer_score_info_json(data) else {
+        return Vec::new();
+    };
+    #[derive(serde::Deserialize)]
+    struct ApiMod {
+        acronym: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct SoloScoreMods {
+        #[serde(default)]
+        mods: Vec<ApiMod>,
+    }
+    serde_json::from_slice::<SoloScoreMods>(&json)
+        .map(|s| s.mods.into_iter().map(|m| m.acronym.to_ascii_uppercase()).collect())
+        .unwrap_or_default()
 }
 
 /// [`load_with_pp`] with the rosu-pp pass always on (previous behaviour).
@@ -1665,6 +1895,8 @@ pub fn build(
         hit_times,
         hidden: mods.hidden,
         hd_first_object,
+        traceable: false,
+        lazer_mods: LazerMods::default(),
         flashlight: mods.flashlight,
         timing_points: Vec::new(),
         kiai_points: Vec::new(),
@@ -2144,6 +2376,76 @@ pub fn key_counts_at(game: &GameData, t: f64) -> [u32; 3] {
     } else {
         game.key_events[n - 1].counts
     }
+}
+
+/// Current combo at beatmap time `t` (latest `score_events` entry at/before `t`).
+pub fn combo_at(game: &GameData, t: f64) -> i32 {
+    let n = game.score_events.partition_point(|e| e.time <= t);
+    if n == 0 { 0 } else { game.score_events[n - 1].combo }
+}
+
+/// Precomputed piecewise 500ms `OutQuint` volume envelope for `OsuModMuted`
+/// (`ModMuted.cs:79-91`). Each entry is `(start_ms, from_vol, to_vol)`.
+pub fn muted_volume_timeline(game: &GameData) -> Vec<(f64, f64, f64)> {
+    let lm = &game.lazer_mods;
+    if !lm.muted {
+        return Vec::new();
+    }
+    let target_for = |combo: i32| -> f64 {
+        let mut dim = if lm.muted_combo_count <= 0 {
+            1.0
+        } else {
+            (combo as f64 / lm.muted_combo_count as f64).clamp(0.0, 1.0)
+        };
+        if lm.muted_inverse {
+            dim = 1.0 - dim;
+        }
+        (1.0 - dim).clamp(0.0, 1.0)
+    };
+    let mut cur_combo = 0i32;
+    let mut cur_target = target_for(0);
+    let mut segs: Vec<(f64, f64, f64)> = vec![(f64::NEG_INFINITY, cur_target, cur_target)];
+    for ev in &game.score_events {
+        if ev.combo == cur_combo {
+            continue;
+        }
+        let next_target = target_for(ev.combo);
+        cur_combo = ev.combo;
+        if (next_target - cur_target).abs() < 1e-6 {
+            continue;
+        }
+        let &(t0, from, to) = segs.last().unwrap();
+        let cur_val = if t0.is_finite() {
+            crate::draw::value_at(ev.time, t0, t0 + 500.0, from, to, crate::draw::Easing::OutQuint)
+        } else {
+            to
+        };
+        segs.push((ev.time, cur_val, next_target));
+        cur_target = next_target;
+    }
+    segs
+}
+
+/// Evaluate a precomputed [`muted_volume_timeline`] at beatmap time `t`.
+pub fn eval_muted_volume(timeline: &[(f64, f64, f64)], t: f64) -> f64 {
+    if timeline.is_empty() {
+        return 1.0;
+    }
+    let idx = timeline.partition_point(|e| e.0 <= t).saturating_sub(1);
+    let (t0, from, to) = timeline[idx];
+    if !t0.is_finite() {
+        return to;
+    }
+    crate::draw::value_at(t, t0, t0 + 500.0, from, to, crate::draw::Easing::OutQuint)
+}
+
+/// `OsuModMuted` volume multiplier at beatmap time `t` (`1.0` when MU is off).
+pub fn muted_volume_at(game: &GameData, t: f64) -> f64 {
+    if !game.lazer_mods.muted {
+        return 1.0;
+    }
+    let tl = muted_volume_timeline(game);
+    eval_muted_volume(&tl, t)
 }
 
 /// Health at time `t` (judge `HealthProcessor` reconstruction: latest
@@ -3164,5 +3466,114 @@ SliderTickRate:1
             classic.events.iter().all(|e| e.result != HitResult::IgnoreMiss),
             "classic mode must not emit IgnoreMiss"
         );
+    }
+
+    #[test]
+    fn parse_lazer_replay_mod_acronyms_reads_tc_and_ignores_stable() {
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            if s.is_empty() {
+                buf.push(0);
+            } else {
+                buf.push(0x0b);
+                let mut n = s.len();
+                loop {
+                    let mut b = (n & 0x7f) as u8;
+                    n >>= 7;
+                    if n != 0 {
+                        b |= 0x80;
+                    }
+                    buf.push(b);
+                    if n == 0 {
+                        break;
+                    }
+                }
+                buf.extend_from_slice(s.as_bytes());
+            }
+        };
+        let build_osr = |version: i32, score_info_json: Option<&str>| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.push(0);
+            b.extend_from_slice(&version.to_le_bytes());
+            push_str(&mut b, "md5");
+            push_str(&mut b, "player");
+            push_str(&mut b, "rmd5");
+            b.extend_from_slice(&[0u8; 23]);
+            push_str(&mut b, "");
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes()); // empty replay frames
+            b.extend_from_slice(&0u64.to_le_bytes()); // online_id
+            if let Some(json) = score_info_json {
+                let mut comp = Vec::new();
+                lzma_rs::lzma_compress(&mut std::io::Cursor::new(json.as_bytes()), &mut comp).unwrap();
+                b.extend_from_slice(&(comp.len() as i32).to_le_bytes());
+                b.extend_from_slice(&comp);
+            }
+            b
+        };
+
+        let lazer = build_osr(30_000_014, Some(r#"{"mods":[{"acronym":"tc"},{"acronym":"DT"}]}"#));
+        assert_eq!(parse_lazer_replay_mod_acronyms(&lazer), vec!["TC", "DT"]);
+
+        let stable = build_osr(20_240_101, Some(r#"{"mods":[{"acronym":"TC"}]}"#));
+        assert!(parse_lazer_replay_mod_acronyms(&stable).is_empty());
+
+        let all_json = r#"{"mods":[
+            {"acronym":"TC"},
+            {"acronym":"BL"},
+            {"acronym":"DC"},
+            {"acronym":"AC"},
+            {"acronym":"AL"},
+            {"acronym":"SG"},
+            {"acronym":"MU","settings":{"inverse_muting":true,"mute_combo_count":50,"affects_hit_sounds":false}},
+            {"acronym":"NS","settings":{"hidden_combo_count":20}}
+        ]}"#;
+        let all_osr = build_osr(30_000_014, Some(all_json));
+        let lm = parse_lazer_replay_mods(&all_osr);
+        assert!(lm.traceable && lm.blinds && lm.daycore && lm.accuracy_challenge && lm.alternate && lm.single_tap);
+        assert!(lm.muted && lm.muted_inverse && lm.muted_combo_count == 50 && !lm.muted_affects_hit_sounds);
+        assert!(lm.no_scope && lm.no_scope_hidden_combo == 20);
+    }
+
+    #[test]
+    fn muted_volume_envelope_supports_normal_and_inverse_muting() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+";
+        let mut game = load_autoplay_content(map, 0, false, false).unwrap();
+        game.score_events = vec![
+            ScoreEvent { time: 1000.0, combo: 5, score: 0, classic_score: 0, accuracy: 1.0, counts: [0; 4], slider_breaks: 0 },
+            ScoreEvent { time: 2000.0, combo: 10, score: 0, classic_score: 0, accuracy: 1.0, counts: [0; 4], slider_breaks: 0 },
+        ];
+        // Normal MU: starts at 1.0, fades to 0.5 at combo 5, 0.0 at combo 10.
+        game.lazer_mods.muted = true;
+        game.lazer_mods.muted_inverse = false;
+        game.lazer_mods.muted_combo_count = 10;
+        assert!((muted_volume_at(&game, 0.0) - 1.0).abs() < 1e-6);
+        assert!((muted_volume_at(&game, 1500.0) - 0.5).abs() < 1e-6);
+        assert!(muted_volume_at(&game, 1100.0) < 1.0 && muted_volume_at(&game, 1100.0) > 0.5);
+        assert!((muted_volume_at(&game, 2500.0) - 0.0).abs() < 1e-6);
+
+        // Inverse MU: starts at 0.0, rises to 1.0 at combo 10.
+        game.lazer_mods.muted_inverse = true;
+        assert!((muted_volume_at(&game, 0.0) - 0.0).abs() < 1e-6);
+        assert!((muted_volume_at(&game, 1500.0) - 0.5).abs() < 1e-6);
+        assert!((muted_volume_at(&game, 2500.0) - 1.0).abs() < 1e-6);
     }
 }

@@ -1584,6 +1584,7 @@ dependencies = [
  "ab_glyph",
  "jpeg-decoder",
  "log",
+ "lzma-rs",
  "osu-parse",
  "osu-storyboard-render",
  "osu_replay_judge",

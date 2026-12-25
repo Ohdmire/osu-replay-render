@@ -168,6 +168,7 @@ pub enum Easing {
     OutElasticQuarter,
     OutBack,
     OutPow10,
+    OutBounce,
 }
 
 impl Easing {
@@ -219,6 +220,20 @@ impl Easing {
             Easing::OutPow10 => {
                 let t = time - 1.0;
                 t * t.powf(10.0) + 1.0
+            }
+            Easing::OutBounce => {
+                if time < 1.0 / 2.75 {
+                    7.5625 * time * time
+                } else if time < 2.0 / 2.75 {
+                    let t = time - 1.5 / 2.75;
+                    7.5625 * t * t + 0.75
+                } else if time < 2.5 / 2.75 {
+                    let t = time - 2.25 / 2.75;
+                    7.5625 * t * t + 0.9375
+                } else {
+                    let t = time - 2.625 / 2.75;
+                    7.5625 * t * t + 0.984375
+                }
             }
         }
     }
@@ -2356,6 +2371,13 @@ pub enum Region {
     /// the Argon side-arc glow shader (sh_SpinnerGlow.fs).
     SpinnerGlow,
     ApproachCircle,
+    /// `DefaultLegacySkin` fallback sprites (`Skins/Legacy/slidertickmiss@2x.png`
+    /// & `sliderendmiss@2x.png`) for legacy skins that do not provide them.
+    LegacySliderTickMiss,
+    LegacySliderEndMiss,
+    /// `osu-resources` `Textures/Gameplay/osu/blinds-panel.png` (downscaled
+    /// 328x512 RGBA) used by `OsuModBlinds`.
+    BlindsPanel,
     /// Full-screen beatmap background (`--bg`).
     Background,
     /// The beatmap background pre-blurred for the results screen

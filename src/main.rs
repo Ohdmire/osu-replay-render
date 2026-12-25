@@ -105,6 +105,7 @@ use osu_replay_render::{build_atlas_with_fonts, decode_image_file, draw, draw::I
 use scene::{Assets, SceneState};
 
 /// Hidden mod visual override.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HdMode {
     /// Follow the replay's own mods (default).
     Auto,
@@ -114,13 +115,41 @@ enum HdMode {
     Off,
 }
 
+/// Traceable mod visual override.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TcMode {
+    /// Follow the replay's own mods (default).
+    Auto,
+    /// `--tc`: force TC visuals on regardless of the replay's mods.
+    On,
+    /// `--tc off` / `--no-tc`: force TC visuals off even when the replay has the mod.
+    Off,
+}
+
 /// Flashlight mod visual override.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum FlMode {
     /// Follow the replay's own mods (default).
     Auto,
     /// `--fl`: force FL visuals on regardless of the replay's mods.
     On,
     /// `--fl off`: force FL visuals off even when the replay has the mod.
+    Off,
+}
+
+/// Blinds mod visual override.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlMode {
+    Auto,
+    On,
+    Off,
+}
+
+/// No Scope mod visual override.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NsMode {
+    Auto,
+    On,
     Off,
 }
 
@@ -235,10 +264,18 @@ struct Options {
     /// stay computed from the replay's actual mods (HD changes no
     /// judgement anyway).
     hd: HdMode,
+    /// Force the Traceable mod visuals (`--tc [auto|on|off]` / `--no-tc`),
+    /// overriding the replay's own mods. Visual only — score/PP/judgement
+    /// stay computed from the replay's actual mods.
+    tc: TcMode,
     /// Force the Flashlight mod visuals (`--fl [auto|on|off]`), overriding the
     /// replay's own mods. Visual only — score/judgement/rank stay from the
     /// replay's actual mods.
     fl: FlMode,
+    /// Force Blinds mod visuals (`--bl [auto|on|off]` / `--no-bl`).
+    bl: BlMode,
+    /// Force No Scope mod visuals (`--ns [auto|on|off]` / `--no-ns`).
+    ns: NsMode,
     fl_follow_delay: f64,
     fl_size: f32,
     fl_combo_size: bool,
@@ -418,7 +455,10 @@ struct ConfigJson {
     torus_dir: Option<String>,
     autoplay: Option<bool>,
     hd: Option<String>,
+    tc: Option<String>,
     fl: Option<String>,
+    bl: Option<String>,
+    ns: Option<String>,
     fl_follow_delay: Option<f64>,
     fl_size: Option<f32>,
     fl_combo_size: Option<bool>,
@@ -597,12 +637,36 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
             other => return Err(format!("config hd must be auto, on or off (got {})", other)),
         };
     }
+    if let Some(v) = c.tc {
+        opts.tc = match v.as_str() {
+            "on" => TcMode::On,
+            "off" => TcMode::Off,
+            "auto" => TcMode::Auto,
+            other => return Err(format!("config tc must be auto, on or off (got {})", other)),
+        };
+    }
     if let Some(v) = c.fl {
         opts.fl = match v.as_str() {
             "on" => FlMode::On,
             "off" => FlMode::Off,
             "auto" => FlMode::Auto,
             other => return Err(format!("config fl must be auto, on or off (got {})", other)),
+        };
+    }
+    if let Some(v) = c.bl {
+        opts.bl = match v.as_str() {
+            "on" => BlMode::On,
+            "off" => BlMode::Off,
+            "auto" => BlMode::Auto,
+            other => return Err(format!("config bl must be auto, on or off (got {})", other)),
+        };
+    }
+    if let Some(v) = c.ns {
+        opts.ns = match v.as_str() {
+            "on" => NsMode::On,
+            "off" => NsMode::Off,
+            "auto" => NsMode::Auto,
+            other => return Err(format!("config ns must be auto, on or off (got {})", other)),
         };
     }
     if let Some(v) = c.fl_follow_delay { opts.fl_follow_delay = v; }
@@ -746,7 +810,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
     let autoplay = args.iter().any(|a| a == "--autoplay");
     let min_args = if autoplay { 2 } else { 3 };
     if args.len() < min_args {
-        return Err(format!("usage: {} <beatmap.osu> [replay.osr] [--autoplay] [--hud on|off] [--hd auto|on|off] [--out file.mp4] [--png-dir dir] [--size WxH] [--fps n] [--start ms] [--end ms] [--score classic] [--skin argon|argon-pro|dir] [--argon-hud] [--guides on|off] [--pp on|off] [--audio [file.mp3]] [--audio-offset ms] [--bg on|off] [--bg-opacity 0..1] [--storyboard on|off] [--video on|off] [--video-hwaccel auto|off|vaapi|d3d11va|videotoolbox|cuda] [--cursor-size 0.1..=2] [--hitsounds] [--hitsounds-volume 0..1] [--hitsounds-mixer-volume 0..1] [--skin-colours] [--upscale off|fsr|anime4k] [--results secs|off] [--results-style lazer|stable] [--results-only] [--avatar image] [--encoder auto|x264|x265|nvenc|hevc-nvenc|vaapi|hevc-vaapi] [--preset name] [--tune name] [--crf n] [--cq n] [--rc vbr|constqp|cbr] [--qp n] [--gop n] [--ffmpeg-extra arg] [--render-only] [--no-gpu-yuv] [--config file.json] [--limit n]  (--help 查看编码推荐)", args.get(0).map(|s| s.as_str()).unwrap_or("osu_replay_render")));
+        return Err(format!("usage: {} <beatmap.osu> [replay.osr] [--autoplay] [--hud on|off] [--hd auto|on|off] [--tc auto|on|off] [--bl auto|on|off] [--ns auto|on|off] [--out file.mp4] [--png-dir dir] [--size WxH] [--fps n] [--start ms] [--end ms] [--score classic] [--skin argon|argon-pro|dir] [--argon-hud] [--guides on|off] [--pp on|off] [--audio [file.mp3]] [--audio-offset ms] [--bg on|off] [--bg-opacity 0..1] [--storyboard on|off] [--video on|off] [--video-hwaccel auto|off|vaapi|d3d11va|videotoolbox|cuda] [--cursor-size 0.1..=2] [--hitsounds] [--hitsounds-volume 0..1] [--hitsounds-mixer-volume 0..1] [--skin-colours] [--upscale off|fsr|anime4k] [--results secs|off] [--results-style lazer|stable] [--results-only] [--avatar image] [--encoder auto|x264|x265|nvenc|hevc-nvenc|vaapi|hevc-vaapi] [--preset name] [--tune name] [--crf n] [--cq n] [--rc vbr|constqp|cbr] [--qp n] [--gop n] [--ffmpeg-extra arg] [--render-only] [--no-gpu-yuv] [--config file.json] [--limit n]  (--help 查看编码推荐)", args.get(0).map(|s| s.as_str()).unwrap_or("osu_replay_render")));
     }
     let map_path = args[1].clone();
     let replay_path = if autoplay { None } else { Some(args[2].clone()) };
@@ -795,7 +859,10 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         torus_dir: None,
         autoplay,
         hd: HdMode::Auto,
+        tc: TcMode::Auto,
         fl: FlMode::Auto,
+        bl: BlMode::Auto,
+        ns: NsMode::Auto,
         fl_follow_delay: 120.0,
         fl_size: 1.0,
         fl_combo_size: true,
@@ -1137,6 +1204,24 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
                     _ => HdMode::On,
                 };
             }
+            "--tc" => {
+                opts.tc = match args.get(i + 1) {
+                    Some(v) if !v.starts_with("--") => {
+                        let v = v.clone();
+                        i += 1;
+                        match v.as_str() {
+                            "on" | "true" | "1" => TcMode::On,
+                            "off" | "false" | "0" => TcMode::Off,
+                            "auto" => TcMode::Auto,
+                            other => return Err(format!("--tc must be auto, on or off (got {})", other)),
+                        }
+                    }
+                    _ => TcMode::On,
+                };
+            }
+            "--no-tc" => {
+                opts.tc = TcMode::Off;
+            }
             "--fl" => {
                 opts.fl = match args.get(i + 1) {
                     Some(v) if !v.starts_with("--") => {
@@ -1151,6 +1236,42 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
                     }
                     _ => FlMode::On,
                 };
+            }
+            "--bl" => {
+                opts.bl = match args.get(i + 1) {
+                    Some(v) if !v.starts_with("--") => {
+                        let v = v.clone();
+                        i += 1;
+                        match v.as_str() {
+                            "on" | "true" | "1" => BlMode::On,
+                            "off" | "false" | "0" => BlMode::Off,
+                            "auto" => BlMode::Auto,
+                            other => return Err(format!("--bl must be auto, on or off (got {})", other)),
+                        }
+                    }
+                    _ => BlMode::On,
+                };
+            }
+            "--no-bl" => {
+                opts.bl = BlMode::Off;
+            }
+            "--ns" => {
+                opts.ns = match args.get(i + 1) {
+                    Some(v) if !v.starts_with("--") => {
+                        let v = v.clone();
+                        i += 1;
+                        match v.as_str() {
+                            "on" | "true" | "1" => NsMode::On,
+                            "off" | "false" | "0" => NsMode::Off,
+                            "auto" => NsMode::Auto,
+                            other => return Err(format!("--ns must be auto, on or off (got {})", other)),
+                        }
+                    }
+                    _ => NsMode::On,
+                };
+            }
+            "--no-ns" => {
+                opts.ns = NsMode::Off;
             }
             "--fl-follow-delay" => {
                 i += 1;
@@ -1554,10 +1675,41 @@ fn main() {
         HdMode::On => game.hidden = true,
         HdMode::Off => game.hidden = false,
     }
+    match opts.tc {
+        TcMode::Auto => {}
+        TcMode::On => {
+            game.traceable = true;
+            game.lazer_mods.traceable = true;
+            // `OsuModTraceable.IncompatibleMods` includes `IHidesApproachCircles`.
+            if opts.hd == HdMode::Auto {
+                game.hidden = false;
+            }
+        }
+        TcMode::Off => {
+            game.traceable = false;
+            game.lazer_mods.traceable = false;
+        }
+    }
     match opts.fl {
         FlMode::Auto => {}
         FlMode::On => game.flashlight = true,
         FlMode::Off => game.flashlight = false,
+    }
+    match opts.bl {
+        BlMode::Auto => {}
+        BlMode::On => {
+            game.lazer_mods.blinds = true;
+            // `OsuModBlinds.IncompatibleMods` includes `OsuModFlashlight`.
+            if opts.fl == FlMode::Auto {
+                game.flashlight = false;
+            }
+        }
+        BlMode::Off => game.lazer_mods.blinds = false,
+    }
+    match opts.ns {
+        NsMode::Auto => {}
+        NsMode::On => game.lazer_mods.no_scope = true,
+        NsMode::Off => game.lazer_mods.no_scope = false,
     }
     eprintln!(
         "player: {} | objects: {} | snapshots: {} | final score: {} (max combo {}) | pp: {} / {} max | stars: {}",
@@ -2490,6 +2642,7 @@ fn main() {
                 .arg("-v").arg("error")
                 .arg("-i").arg(&tmp);
             let mut bgm_filters: Vec<String> = Vec::new();
+            let mut muted_cmd_path: Option<String> = None;
             if let Some(audio) = &audio_path {
                 if (opts.bgm_volume - 1.0).abs() > 1e-6 {
                     bgm_filters.push(format!("volume={:.4}", opts.bgm_volume));
@@ -2515,10 +2668,8 @@ fn main() {
                     bgm_filters.push(format!("adelay={}:all=1", total_delay_map_ms.round() as i64));
                 }
                 if (rate - 1.0).abs() > 1e-9 {
-                    if game.nightcore {
-                        // Nightcore keeps the game's pitch-up: resampling,
-                        // tempo and pitch scale together (rate 1.5) —
-                        // nightcore without the pitch isn't nightcore.
+                    if game.nightcore || game.lazer_mods.daycore {
+                        // Nightcore (1.5x) / Daycore (0.75x) scale pitch and tempo together.
                         let sr = probe_sample_rate(audio);
                         bgm_filters.push(format!("asetrate={},aresample={}", (sr as f64 * rate).round() as i64, sr));
                     } else {
@@ -2528,6 +2679,37 @@ fn main() {
                         // (pitch and tempo together). DT 1.5 / HT 0.75
                         // are within atempo's 0.5..100 range.
                         bgm_filters.push(format!("atempo={:.6}", rate));
+                    }
+                }
+                if game.lazer_mods.muted {
+                    if game.lazer_mods.muted_combo_count <= 0 && !game.lazer_mods.muted_inverse {
+                        bgm_filters.push("volume=0".to_string());
+                    } else {
+                        // Emit 50ms-stepped `asendcmd` volume commands along wall time.
+                        let tl = osu_replay_render::game::muted_volume_timeline(&game);
+                        let wall_dur = frame_times.len() as f64 / opts.fps;
+                        let intro_wall = intro_delay_map_ms / 1000.0 / rate.max(1e-6);
+                        let step = 0.05f64;
+                        let mut script = String::new();
+                        let mut wt = 0.0f64;
+                        let mut last_v = -1.0f64;
+                        while wt <= wall_dur {
+                            let map_t = first + (wt - intro_wall) * 1000.0 * rate;
+                            let v = osu_replay_render::game::eval_muted_volume(&tl, map_t);
+                            if (v - last_v).abs() >= 0.004 || last_v < 0.0 {
+                                script.push_str(&format!("{wt:.3} volume volume {v:.4};\n"));
+                                last_v = v;
+                            }
+                            wt += step;
+                        }
+                        if !script.is_empty() {
+                            let p = format!("{tmp}.muted.cmd");
+                            if std::fs::write(&p, script).is_ok() {
+                                let esc = p.replace('\\', "/").replace(':', "\\:");
+                                bgm_filters.push(format!("asendcmd=f='{esc}',volume=1.0:eval=frame"));
+                                muted_cmd_path = Some(p);
+                            }
+                        }
                     }
                 }
                 cmd.arg("-i").arg(audio);
@@ -2596,6 +2778,9 @@ fn main() {
             let keep_tmp = std::env::var("HITSOUND_DEBUG").is_ok();
             if !keep_tmp {
                 let _ = std::fs::remove_file(&tmp);
+                if let Some(p) = muted_cmd_path {
+                    let _ = std::fs::remove_file(&p);
+                }
                 if let Some(hits) = &hits_path {
                     let _ = std::fs::remove_file(hits);
                 }

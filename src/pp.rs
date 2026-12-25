@@ -135,12 +135,62 @@ fn fold(label: &str, result: HitResult, classic: bool, state: &mut rosu_pp::osu:
 /// numbers). Takes the beatmap's bytes so zero-copy hosts (lazer content
 /// addressing) can feed it straight from their blob store.
 pub fn calculate(map_bytes: &[u8], mods_bits: u32, classic: bool, engine: &Engine) -> Option<PpData> {
+    calculate_with_lazer(map_bytes, mods_bits, classic, false, engine)
+}
+
+/// [`calculate`] with lazer-only mods (`TC` / `OsuModTraceable`).
+pub fn calculate_with_lazer(
+    map_bytes: &[u8],
+    mods_bits: u32,
+    classic: bool,
+    traceable: bool,
+    engine: &Engine,
+) -> Option<PpData> {
+    let lm = crate::game::LazerMods {
+        traceable,
+        ..Default::default()
+    };
+    calculate_with_lazer_mods(map_bytes, mods_bits, classic, &lm, engine)
+}
+
+/// [`calculate`] with all lazer-only PP/difficulty mods (`TC`, `BL`, `DC`).
+pub fn calculate_with_lazer_mods(
+    map_bytes: &[u8],
+    mods_bits: u32,
+    classic: bool,
+    lazer_mods: &crate::game::LazerMods,
+    engine: &Engine,
+) -> Option<PpData> {
     let map = rosu_pp::Beatmap::from_bytes(map_bytes).ok()?;
     map.check_suspicion().ok()?;
 
+    let rosu_mods: rosu_pp::GameMods =
+        if lazer_mods.traceable || lazer_mods.blinds || lazer_mods.daycore {
+            let base_bits = if lazer_mods.daycore {
+                mods_bits & !osu_replay_judge::mods::legacy_bits::HALFTIME
+            } else {
+                mods_bits
+            };
+            let mut gm = rosu_pp::model::mods::rosu_mods::GameModsIntermode::from(
+                rosu_pp::model::mods::rosu_mods::GameModsLegacy::from_bits(base_bits),
+            );
+            if lazer_mods.traceable {
+                gm.insert(rosu_pp::model::mods::rosu_mods::GameModIntermode::Traceable);
+            }
+            if lazer_mods.blinds {
+                gm.insert(rosu_pp::model::mods::rosu_mods::GameModIntermode::Blinds);
+            }
+            if lazer_mods.daycore {
+                gm.insert(rosu_pp::model::mods::rosu_mods::GameModIntermode::Daycore);
+            }
+            gm.into()
+        } else {
+            rosu_pp::model::mods::rosu_mods::GameModsLegacy::from_bits(mods_bits).into()
+        };
+
     let difficulty = rosu_pp::Difficulty::new()
         .lazer(!classic)
-        .mods(rosu_pp::model::mods::rosu_mods::GameModsLegacy::from_bits(mods_bits));
+        .mods(rosu_mods.clone());
 
     // FC max PP off the full difficulty attributes.
     let attrs = match difficulty.clone().calculate(&map) {
@@ -174,7 +224,7 @@ pub fn calculate(map_bytes: &[u8], mods_bits: u32, classic: bool, engine: &Engin
     };
     let max_pp = rosu_pp::osu::OsuPerformance::new(attrs.clone())
         .lazer(!classic)
-        .mods(rosu_pp::model::mods::rosu_mods::GameModsLegacy::from_bits(mods_bits))
+        .mods(rosu_mods)
         .calculate()
         .ok()?;
     let breakdown_max = PpBreakdown::of(&max_pp);
@@ -270,5 +320,114 @@ pub fn pp_at(events: &[(f64, f64)], t: f64) -> f64 {
     match events.partition_point(|e| e.0 <= t) {
         0 => 0.0,
         n => events[n - 1].1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use osu_parse::{beatmap, process};
+    use osu_replay_judge::engine::Engine;
+    use osu_replay_judge::mods::Mods;
+
+    #[test]
+    fn traceable_increases_lazer_pp_over_nomod() {
+        let osu = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,300,4,1,0,100,1,0
+
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+350,250,1150,1,0,0:0:0:0:
+100,250,1300,1,0,0:0:0:0:
+350,100,1450,1,0,0:0:0:0:
+256,192,1600,2,0,L|420:192,1,164
+";
+        let map = beatmap::decode(osu).unwrap();
+        let mods = Mods::from_legacy(0, false).unwrap();
+        let diff = process::apply_difficulty_mods(map.difficulty, mods.hard_rock, mods.easy);
+        let processed = process::process(&map, diff, false, mods.hard_rock);
+        let frames = crate::autoplay::AutoGenerator::with_rate(&processed.objects, diff.ar as f64, mods.rate).generate();
+        let mut engine = Engine::new(processed, &mods);
+        engine.run(&frames);
+
+        let nm = calculate_with_lazer(osu.as_bytes(), 0, false, false, &engine).unwrap();
+        let tc = calculate_with_lazer(osu.as_bytes(), 0, false, true, &engine).unwrap();
+        assert!(tc.pp_max > nm.pp_max, "expected TC max PP ({}) > NM max PP ({})", tc.pp_max, nm.pp_max);
+        assert!(tc.pp > nm.pp, "expected TC PP ({}) > NM PP ({})", tc.pp, nm.pp);
+    }
+
+    #[test]
+    fn blinds_and_daycore_affect_pp() {
+        let osu = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,300,4,1,0,100,1,0
+
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+350,250,1150,1,0,0:0:0:0:
+100,250,1300,1,0,0:0:0:0:
+350,100,1450,1,0,0:0:0:0:
+256,192,1600,2,0,L|420:192,1,164
+";
+        let map = beatmap::decode(osu).unwrap();
+        let mods = Mods::from_legacy(0, false).unwrap();
+        let diff = process::apply_difficulty_mods(map.difficulty, mods.hard_rock, mods.easy);
+        let processed = process::process(&map, diff, false, mods.hard_rock);
+        let frames = crate::autoplay::AutoGenerator::with_rate(&processed.objects, diff.ar as f64, mods.rate).generate();
+        let mut engine = Engine::new(processed, &mods);
+        engine.run(&frames);
+
+        let nm = calculate_with_lazer_mods(osu.as_bytes(), 0, false, &crate::game::LazerMods::default(), &engine).unwrap();
+        let bl = calculate_with_lazer_mods(
+            osu.as_bytes(),
+            0,
+            false,
+            &crate::game::LazerMods { blinds: true, ..Default::default() },
+            &engine,
+        ).unwrap();
+        assert!(bl.pp_max > nm.pp_max, "expected BL max PP ({}) > NM max PP ({})", bl.pp_max, nm.pp_max);
+
+        let ht = calculate_with_lazer_mods(
+            osu.as_bytes(),
+            osu_replay_judge::mods::legacy_bits::HALFTIME,
+            false,
+            &crate::game::LazerMods::default(),
+            &engine,
+        ).unwrap();
+        let dc = calculate_with_lazer_mods(
+            osu.as_bytes(),
+            osu_replay_judge::mods::legacy_bits::HALFTIME,
+            false,
+            &crate::game::LazerMods { daycore: true, ..Default::default() },
+            &engine,
+        ).unwrap();
+        assert!((dc.pp_max - ht.pp_max).abs() < 1e-6, "expected DC max PP ({}) == HT max PP ({})", dc.pp_max, ht.pp_max);
     }
 }

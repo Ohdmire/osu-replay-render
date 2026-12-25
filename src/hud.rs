@@ -3265,7 +3265,7 @@ impl HudState {
 
     /// Vertical space the mod row occupies under the counters (gap + chip).
     fn mod_row_span(&self, game: &GameData) -> f32 {
-        if crate::results::active_mods(&game.mods).is_empty() {
+        if crate::results::active_mods_full(&game.mods, &game.lazer_mods).is_empty() {
             0.0
         } else {
             10.0 + crate::results::GAMEPLAY_MOD_BOX
@@ -3276,7 +3276,7 @@ impl HudState {
     /// one margin below the accuracy/PP column. Chips are
     /// `MOD_ICON_SIZE * MOD_ICON_SCALE` (48) with expanded spacing 5.
     fn draw_mods(&self, game: &GameData, assets: &Assets, list: &mut DrawList, m: &Mapper) {
-        let mods = crate::results::active_mods(&game.mods);
+        let mods = crate::results::active_mods_full(&game.mods, &game.lazer_mods);
         if mods.is_empty() {
             return;
         }

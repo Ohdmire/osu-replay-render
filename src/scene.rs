@@ -466,6 +466,43 @@ impl SliderAnim {
     }
 }
 
+/// `OsuModBlinds.DrawableOsuBlinds.LoadComplete` break-opening multiplier:
+/// starts at 0, closes 0 -> 1 over 2500ms OutBounce at `first_appear + 250`,
+/// opens -> 0 over 1000ms OutSine at `break_start - 500`, and closes -> 1
+/// over 2500ms OutBounce at `break_end + 250`.
+pub(crate) fn blinds_break_multiplier(game: &GameData, t: f64) -> f64 {
+    const BREAK_OPEN_EARLY: f64 = 500.0;
+    const BREAK_CLOSE_LATE: f64 = 250.0;
+    let Some(first) = game.objects.first() else {
+        return 1.0;
+    };
+    let mut val = 0.0f64;
+    let mut anim: Option<(f64, f64, f64, f64, Easing)> = None;
+    let mut events: Vec<(f64, f64, f64, Easing)> = Vec::new();
+    events.push((first.start_time - first.preempt + BREAK_CLOSE_LATE, 1.0, 2500.0, Easing::OutBounce));
+    for &(b_start, b_end) in &game.breaks {
+        if b_end - b_start >= 650.0 {
+            events.push((b_start - BREAK_OPEN_EARLY, 0.0, 1000.0, Easing::OutSine));
+            events.push((b_end + BREAK_CLOSE_LATE, 1.0, 2500.0, Easing::OutBounce));
+        }
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (et, target, dur, easing) in events {
+        if t < et {
+            break;
+        }
+        if let Some((t0, d, from, to, e)) = anim {
+            val = value_at(et, t0, t0 + d, from, to, e);
+        }
+        anim = Some((et, dur, val, target, easing));
+    }
+    if let Some((t0, d, from, to, e)) = anim {
+        value_at(t, t0, t0 + d, from, to, e)
+    } else {
+        val
+    }
+}
+
 /// Stateless exact `ArgonFollowCircle` evaluator (`FollowCircle.cs` +
 /// `ArgonFollowCircle.cs`): returns `(scale, alpha)` at time `t` from the
 /// slider's pre-sorted `follow_events`. Zero heap allocations, `O(log M)`
@@ -1826,9 +1863,28 @@ pub struct SceneState {
     /// Hidden mod active (from `GameData::hidden`); pub so a host can
     /// force HD visuals live on top of the replay's own mods.
     pub hidden: bool,
+    /// Traceable mod active (from `GameData::traceable`); pub so a host
+    /// can force TC visuals live on top of the replay's own mods.
+    pub traceable: bool,
+    /// First non-spinner object index (`game.hd_first_object`), kept
+    /// normally visible under TC (`IncreaseFirstObjectVisibility`).
+    first_adjustable: usize,
     /// Flashlight mod visual toggle (`OsuModFlashlight`): initialized from
     /// `game.flashlight`, overrideable via `--fl [auto|on|off]`.
     pub flashlight: bool,
+    /// Blinds mod visual toggle (`OsuModBlinds`): HP-driven left/right
+    /// blind shutters (`blinds-panel`).
+    pub blinds: bool,
+    blinds_easing: f64,
+    blinds_easing_init: bool,
+    blinds_last_hp: f64,
+    blinds_anim: Option<(f64, f64, f64)>,
+    /// No Scope mod visual toggle (`OsuModNoScope`): combo-driven cursor
+    /// and smoke fade-out (restored on breaks and spinners).
+    pub no_scope: bool,
+    pub no_scope_hidden_combo: i32,
+    ns_alpha: f32,
+    ns_init: bool,
     /// `OsuModFlashlight.FollowDelay` (ms, default 120.0).
     pub fl_follow_delay: f64,
     /// `ModFlashlight.SizeMultiplier` (default 1.0).
@@ -1931,7 +1987,18 @@ impl SceneState {
             hud: hud::HudState::new(),
             gameplay_hidden: false,
             hidden: game.hidden,
+            traceable: game.traceable,
+            first_adjustable: game.hd_first_object,
             flashlight: game.flashlight,
+            blinds: game.lazer_mods.blinds,
+            blinds_easing: 1.0,
+            blinds_easing_init: false,
+            blinds_last_hp: 1.0,
+            blinds_anim: None,
+            no_scope: game.lazer_mods.no_scope,
+            no_scope_hidden_combo: game.lazer_mods.no_scope_hidden_combo,
+            ns_alpha: 1.0,
+            ns_init: false,
             fl_follow_delay: 120.0,
             fl_size_multiplier: 1.0,
             fl_combo_based_size: true,
@@ -1998,6 +2065,9 @@ impl SceneState {
         self.trail.clear();
         self.cursor_expand = 1.0;
         self.fl_initialized = false;
+        self.blinds_easing_init = false;
+        self.blinds_anim = None;
+        self.ns_init = false;
         self.break_bar_width = 0.0;
         self.break_bar_initialized = false;
     }
@@ -2156,8 +2226,40 @@ impl SceneState {
             return;
         }
 
+        // 0.94 No Scope cursor & smoke opacity (`OsuModNoScope.cs` + `ModNoScope.cs`).
+        if self.no_scope {
+            let combo = crate::game::combo_at(game, t);
+            let combo_alpha = if self.no_scope_hidden_combo <= 0 {
+                0.0
+            } else {
+                (1.0 - combo as f32 / self.no_scope_hidden_combo as f32).max(0.0002)
+            };
+            let in_break = game.breaks.iter().any(|&(s, e)| (e - s) >= 650.0 && t >= s && t <= e);
+            let in_spinner = game
+                .objects
+                .iter()
+                .any(|o| o.kind == ObjKind::Spinner && t >= o.start_time - 100.0 && t <= o.end_time);
+            let target = if in_break || in_spinner { 1.0 } else { combo_alpha };
+            if !self.ns_init {
+                self.ns_alpha = target;
+                self.ns_init = true;
+            } else {
+                let wall_dt = (dt / rate.max(1e-6)).max(0.0);
+                let frac = (wall_dt / 100.0).clamp(0.0, 1.0) as f32;
+                self.ns_alpha += (target - self.ns_alpha) * frac;
+            }
+        } else {
+            self.ns_alpha = 1.0;
+            self.ns_init = false;
+        }
+
         // 0.95 Smoke (`OsuPlayfield.cs:67` -> `SmokeContainer`, behind spinners/objects).
-        self.draw_smoke(game, assets, list, t);
+        if self.ns_alpha > 0.001 {
+            let saved = list.global_alpha;
+            list.global_alpha *= self.ns_alpha;
+            self.draw_smoke(game, assets, list, t);
+            list.global_alpha = saved;
+        }
 
         // 1. Spinners.
         for i in 0..game.objects.len() {
@@ -2247,6 +2349,15 @@ impl SceneState {
             self.fl_initialized = false;
         }
 
+        // 6.6 Blinds overlay (`OsuModBlinds`: HP-driven left/right shutters
+        //     underneath HUD and cursor, mutually exclusive with FL).
+        if self.blinds && !self.flashlight {
+            self.update_and_draw_blinds(game, assets, list, t);
+        } else {
+            self.blinds_easing_init = false;
+            self.blinds_anim = None;
+        }
+
         // 7. Overlay storyboard, then HUD, then the cursor.
         // `Player.createOverlayComponents`: Overlay proxy, HUDOverlay,
         // cursor proxy. Foreground stays in the underlay slot.
@@ -2266,7 +2377,9 @@ impl SceneState {
             self.draw_break_overlay(game, assets, list, t, break_dt);
         }
 
-        if self.show_cursor {
+        if self.show_cursor && self.ns_alpha > 0.001 {
+            let saved = list.global_alpha;
+            list.global_alpha *= self.ns_alpha;
             if self.show_cursor_trail {
                 self.draw_trail(list, assets, t, rate);
             }
@@ -2274,6 +2387,7 @@ impl SceneState {
                 self.draw_ripples(game, list, assets, t);
             }
             draw_cursor(self.legacy.as_ref(), assets, list, cursor_screen, self.cursor_expand as f32, self.cursor_size, self.mapper.virt, t, rate);
+            list.global_alpha = saved;
         }
         }
 
@@ -2775,6 +2889,56 @@ impl SceneState {
         }
     }
 
+    fn update_and_draw_blinds(&mut self, game: &GameData, assets: &Assets, list: &mut DrawList, t: f64) {
+        let hp = crate::game::health_at(game, t).clamp(0.0, 1.0);
+        if !self.blinds_easing_init {
+            self.blinds_easing = hp;
+            self.blinds_last_hp = hp;
+            self.blinds_anim = None;
+            self.blinds_easing_init = true;
+        } else {
+            if let Some((t0, from, to)) = self.blinds_anim {
+                self.blinds_easing = value_at(t, t0, t0 + 200.0, from, to, Easing::OutQuint);
+                if t >= t0 + 200.0 {
+                    self.blinds_anim = None;
+                }
+            }
+            if (hp - self.blinds_last_hp).abs() > 1e-4 {
+                self.blinds_anim = Some((t, self.blinds_easing, hp));
+                self.blinds_last_hp = hp;
+            }
+        }
+        let m = &self.mapper;
+        let start_pf = m.pf([0.0, 0.0])[0];
+        let end_pf = m.pf([512.0, 0.0])[0];
+        let raw_w = end_pf - start_pf;
+        let start = start_pf - raw_w * 0.05; // leniency = 0.1
+        let end = end_pf + raw_w * 0.05;
+        let gap = (self.blinds_easing.clamp(0.0, 1.0) * blinds_break_multiplier(game, t)) as f32;
+        let adj = 0.6 * gap * gap + 0.4 * gap;
+        let width = (end - start) * 0.5 * adj;
+
+        let lw = (start + width).max(0.0);
+        let rw = (m.screen_w - (end - width)).max(0.0);
+        if lw > 0.0 {
+            list.rounded_rect([lw * 0.5, m.screen_h * 0.5], [lw, m.screen_h], 0.0, Colour::BLACK, Colour::BLACK, Blend::Alpha);
+        }
+        if rw > 0.0 {
+            list.rounded_rect([m.screen_w - rw * 0.5, m.screen_h * 0.5], [rw, m.screen_h], 0.0, Colour::BLACK, Colour::BLACK, Blend::Alpha);
+        }
+
+        // `OsuModBlinds.cs:121-128, 165-168`: 1310x2048 virtual-space panel sprites
+        // (stored downscaled 4x in atlas, drawn at full 1310x2048 * virt).
+        let pw = 1310.0 * m.virt;
+        let ph = 2048.0 * m.virt;
+        let py = ph * 0.5;
+        let gray = Colour::from_hex(0x808080);
+        list.image(assets.atlas, crate::draw::Region::BlindsPanel, [start - pw * 0.5, py], [pw, ph], 0.0, gray, Blend::Alpha);
+        list.image(assets.atlas, crate::draw::Region::BlindsPanel, [start + width - pw * 0.5, py], [pw, ph], 0.0, Colour::WHITE, Blend::Alpha);
+        list.image(assets.atlas, crate::draw::Region::BlindsPanel, [end + pw * 0.5, py], [pw, ph], 0.0, gray, Blend::Alpha);
+        list.image(assets.atlas, crate::draw::Region::BlindsPanel, [end - width + pw * 0.5, py], [pw, ph], 0.0, Colour::WHITE, Blend::Alpha);
+    }
+
     fn update_and_draw_flashlight(
         &mut self,
         game: &GameData,
@@ -2886,7 +3050,14 @@ impl SceneState {
     // Circles
     // -------------------------------------------------------------------
 
+    fn is_traceable_hidden(&self, obj_index: usize) -> bool {
+        self.traceable && obj_index != self.first_adjustable
+    }
+
     fn draw_circle(&mut self, assets: &Assets, list: &mut DrawList, obj: &ObjView, t: f64, kiai_alpha: f32) {
+        if self.is_traceable_hidden(obj.index) {
+            return;
+        }
         let appear = obj.start_time - obj.preempt;
         if t < appear {
             return;
@@ -3019,6 +3190,7 @@ impl SceneState {
         // both, so they do not move.
         let body_dx = slider_body_shake_dx(obj, t);
         let head_dx = shake_dx(obj, t);
+        let tc = self.is_traceable_hidden(obj.index);
 
         // --- Follow circle animation state (stateless O(log M), zero alloc) --
         let has_legacy_fc = self.legacy.as_ref().is_some_and(|l| l.followcircle.is_some());
@@ -3094,32 +3266,45 @@ impl SceneState {
                 let (cap_border, border_col, body_col, inner_col, shadow_alpha) =
                     match legacy.filter(|_| has_legacy_body) {
                         Some(lg) => {
-                            // `LegacyDrawableSliderPath.ColourAt`: from the edge
-                            // inward - transparent-black rim over `[0, 0.078]`,
-                            // the border colour over `(0.078, 0.1875]`, then the
-                            // sRGB lerp `accent.Darken(0.1) -> lighten(accent,
-                            // 0.5)` carrying the constant 0.7 track alpha.
-                            let accent = lg
-                                .slider_track_colour
-                                .unwrap_or(obj.colour)
-                                .with_alpha(0.7 * fade);
-                            (
-                                (LEGACY_SLIDER_BORDER_PORTION - LEGACY_SLIDER_SHADOW_PORTION) * cap_r,
-                                apply_dim(lg.slider_border_colour, dim).opacity(fade),
-                                apply_dim(accent.darken(0.1), dim),
-                                Some(apply_dim(accent.lighten(0.5), dim)),
-                                fade,
-                            )
+                            if tc {
+                                // `OsuModTraceable.cs:74-78`: transparent interior,
+                                // combo-coloured border (preserving outer shadow rim).
+                                (
+                                    (LEGACY_SLIDER_BORDER_PORTION - LEGACY_SLIDER_SHADOW_PORTION) * cap_r,
+                                    apply_dim(obj.colour, dim).opacity(fade),
+                                    Colour::rgb(0.0, 0.0, 0.0).with_alpha(0.0),
+                                    Some(Colour::rgb(0.0, 0.0, 0.0).with_alpha(0.0)),
+                                    fade,
+                                )
+                            } else {
+                                // `LegacyDrawableSliderPath.ColourAt`: from the edge
+                                // inward - transparent-black rim over `[0, 0.078]`,
+                                // the border colour over `(0.078, 0.1875]`, then the
+                                // sRGB lerp `accent.Darken(0.1) -> lighten(accent,
+                                // 0.5)` carrying the constant 0.7 track alpha.
+                                let accent = lg
+                                    .slider_track_colour
+                                    .unwrap_or(obj.colour)
+                                    .with_alpha(0.7 * fade);
+                                (
+                                    (LEGACY_SLIDER_BORDER_PORTION - LEGACY_SLIDER_SHADOW_PORTION) * cap_r,
+                                    apply_dim(lg.slider_border_colour, dim).opacity(fade),
+                                    apply_dim(accent.darken(0.1), dim),
+                                    Some(apply_dim(accent.lighten(0.5), dim)),
+                                    fade,
+                                )
+                            }
                         }
                         None => {
                             // Deliberate: built-in Argon is exclusively Argon Pro
                             // (`OsuArgonSkinTransformer.cs`: `BodyAlpha = 0.92f`;
                             // plain Argon's `0.98f` is deliberately omitted).
                             const ARGON_PRO_BODY_ALPHA: f32 = 0.92;
+                            let body_alpha = if tc { 0.0 } else { fade * ARGON_PRO_BODY_ALPHA };
                             (
                                 GRADIENT_THICKNESS * obj.scale * m.pf,
                                 apply_dim(obj.colour, dim).with_alpha(fade),
-                                apply_dim(obj.colour.darken(4.0), dim).with_alpha(fade * ARGON_PRO_BODY_ALPHA),
+                                apply_dim(obj.colour.darken(4.0), dim).with_alpha(body_alpha),
                                 None,
                                 0.0,
                             )
@@ -3147,7 +3332,8 @@ impl SceneState {
         // via `ApplyRepeatFadeIn`, rides the head's HD fade-out, and runs
         // `LegacyMainCirclePiece`'s 240ms 1.0 -> 1.4 Out hit-expand on Hit
         // (60ms Out when `!hit_animations`) or 100ms Linear fade on Miss.
-        if let Some(lg) = legacy.filter(|l| l.hitcircle.is_some())
+        if !tc
+            && let Some(lg) = legacy.filter(|l| l.hitcircle.is_some())
             && let Some((end_circle, end_overlay)) = lg.sliderendcircle.or(lg.hitcircle)
         {
             let span_duration = obj.duration / obj.span_count.max(1) as f64;
@@ -3308,6 +3494,7 @@ impl SceneState {
                     ri,
                     self.snaking_in,
                     self.hidden,
+                    tc,
                     self.hit_animations,
                     slider_end_fade,
                     dim,
@@ -3360,7 +3547,7 @@ impl SceneState {
         };
         let combined = head_base * head_parent_fade;
         let split_legacy_head = has_legacy_head && !deferred_legacy_arrows.is_empty();
-        if combined > 0.003 {
+        if !tc && combined > 0.003 {
             draw_circle_piece(
                 self.legacy.as_ref(),
                 assets,
@@ -3414,7 +3601,7 @@ impl SceneState {
                 );
             }
         }
-        if combined > 0.003 && split_legacy_head {
+        if !tc && combined > 0.003 && split_legacy_head {
             draw_circle_piece(
                 self.legacy.as_ref(),
                 assets,
@@ -5083,6 +5270,7 @@ fn draw_repeat_arrow(
     repeat_index: usize,
     snaking_in: bool,
     hidden: bool,
+    hide_circle_piece: bool,
     hit_animations: bool,
     parent_alpha: f64,
     dim: f32,
@@ -5148,7 +5336,8 @@ fn draw_repeat_arrow(
     // `ApplyRepeatFadeIn` fade-in at `hd_fs`), and expanding 1.0 -> 1.4 over
     // 240ms Out on hit (unaffected by `HitAnimations`).
     let _ = hit_animations;
-    if let Some(lg) = legacy.filter(|l| l.hitcircle.is_some())
+    if !hide_circle_piece
+        && let Some(lg) = legacy.filter(|l| l.hitcircle.is_some())
         && let Some((end_circle, end_overlay)) = lg.sliderendcircle.or(lg.hitcircle)
     {
         let circle_fade_time = slider_end_circle_fade_in(obj, repeat_index, span_duration, hidden);
@@ -6872,6 +7061,7 @@ SliderTickRate:1
             0,
             true,
             true,
+            false,
             true,
             1.0,
             1.0,
@@ -7361,6 +7551,403 @@ SliderTickRate:1
         draw_judgement_text(Some(&lg), &assets, &mut tlist2, &m, &ev_tick, 2050.0, JudgementPass::AboveObjects);
         assert!(tlist2.vertices.is_empty(), "v2.0+ must not draw sliderpoint30");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_legacy_slider_miss_small_x_fallback_and_overrides() {
+        let write_png = |path: &std::path::Path, w: u32, h: u32| {
+            let file = std::fs::File::create(path).unwrap();
+            let mut enc = png::Encoder::new(file, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(&vec![255u8; (w * h * 4) as usize]).unwrap();
+            wr.finish().unwrap();
+        };
+        let make_ev = |result: HitResult| EventView {
+            time: 1000.0,
+            position: [256.0, 192.0],
+            result,
+            display: JudgementDisplay::TickMiss,
+            scale: 1.0,
+            combo: 1,
+            score: 0,
+            classic_score: 0,
+            accuracy: 1.0,
+        };
+        let m = Mapper::new(1280, 720);
+        let base_tmp = std::env::temp_dir().join(format!("legacy_miss_fb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+
+        // 1. Legacy v2.x skin without sliderendmiss / slidertickmiss -> DefaultLegacySkin small X.
+        let v2_dir = base_tmp.join("v2_empty");
+        std::fs::create_dir_all(&v2_dir).unwrap();
+        std::fs::write(v2_dir.join("skin.ini"), "[General]\nVersion: 2.5\n").unwrap();
+        let mut skin = crate::skin::load_skin(Some(&v2_dir)).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let lg = LegacyCache::new(&skin, &[]);
+
+        let ev_end = make_ev(HitResult::IgnoreMiss);
+        let mut below = DrawList::new();
+        draw_judgement_text(Some(&lg), &assets, &mut below, &m, &ev_end, 1120.0, JudgementPass::BelowObjects);
+        assert!(below.vertices.is_empty(), "fallback IgnoreMiss must not draw BelowObjects");
+
+        let mut above = DrawList::new();
+        draw_judgement_text(Some(&lg), &assets, &mut above, &m, &ev_end, 1120.0, JudgementPass::AboveObjects);
+        above.finish();
+        assert_eq!(above.vertices.len(), 4);
+        assert_eq!(above.runs.len(), 1);
+        assert_eq!(above.runs[0].0, Blend::Alpha, "DefaultLegacySkin fallback must use Blend::Alpha, not Argon additive disc");
+        let end_rect = atlas.region_rect(crate::draw::Region::LegacySliderEndMiss);
+        assert!((above.vertices[0].uv[0] - end_rect.x0 / atlas.width as f32).abs() < 1e-6);
+        assert!((above.vertices[0].uv[1] - end_rect.y0 / atlas.height as f32).abs() < 1e-6);
+        let w = above.vertices[1].pos[0] - above.vertices[0].pos[0];
+        let h = above.vertices[2].pos[1] - above.vertices[0].pos[1];
+        assert!((w - 16.0 * m.pf).abs() < 0.05, "expected display width 16.0 * pf, got {w}");
+        assert!((h - 16.5 * m.pf).abs() < 0.05, "expected display height 16.5 * pf, got {h}");
+
+        let ev_tick = make_ev(HitResult::LargeTickMiss);
+        let mut tick_list = DrawList::new();
+        draw_judgement_text(Some(&lg), &assets, &mut tick_list, &m, &ev_tick, 1120.0, JudgementPass::AboveObjects);
+        tick_list.finish();
+        assert_eq!(tick_list.vertices.len(), 4);
+        assert_eq!(tick_list.runs[0].0, Blend::Alpha);
+        let tick_rect = atlas.region_rect(crate::draw::Region::LegacySliderTickMiss);
+        assert!((tick_list.vertices[0].uv[0] - tick_rect.x0 / atlas.width as f32).abs() < 1e-6);
+        assert!((tick_list.vertices[0].uv[1] - tick_rect.y0 / atlas.height as f32).abs() < 1e-6);
+
+        // 4. Argon Pro (legacy = None) still draws additive disc for IgnoreMiss.
+        let mut argon_list = DrawList::new();
+        draw_judgement_text(None, &assets, &mut argon_list, &m, &ev_end, 1120.0, JudgementPass::AboveObjects);
+        argon_list.finish();
+        assert_eq!(argon_list.vertices.len(), 4);
+        assert_eq!(argon_list.runs[0].0, Blend::Additive, "Argon Pro must still draw additive disc");
+
+        // 2. Legacy v2.x skin WITH custom sliderendmiss.png overrides the fallback.
+        let custom_dir = base_tmp.join("v2_custom");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(custom_dir.join("skin.ini"), "[General]\nVersion: 2.5\n").unwrap();
+        write_png(&custom_dir.join("sliderendmiss.png"), 20, 20);
+        let mut cskin = crate::skin::load_skin(Some(&custom_dir)).unwrap();
+        let (catlas, cfonts) = crate::build_atlas(None, None, None, &mut cskin, 4096, None);
+        let cassets = Assets {
+            atlas: &catlas,
+            bold: &cfonts.bold,
+            semibold: &cfonts.semibold,
+            light: &cfonts.light,
+            venera: &cfonts.venera,
+            regular: &cfonts.regular,
+            skin: &cskin,
+        };
+        let clg = LegacyCache::new(&cskin, &[]);
+        let mut custom_list = DrawList::new();
+        draw_judgement_text(Some(&clg), &cassets, &mut custom_list, &m, &ev_end, 1120.0, JudgementPass::AboveObjects);
+        custom_list.finish();
+        assert_eq!(custom_list.vertices.len(), 4);
+        let custom_tex = clg.judgement_end_miss.as_ref().unwrap().frames[0];
+        let custom_rect = catlas.region_rect(custom_tex.region);
+        let fb_rect = catlas.region_rect(crate::draw::Region::LegacySliderEndMiss);
+        assert_ne!(custom_tex.region, crate::draw::Region::LegacySliderEndMiss);
+        assert!((custom_list.vertices[0].uv[0] - custom_rect.x0 / catlas.width as f32).abs() < 1e-6);
+        assert!((custom_list.vertices[0].uv[0] - fb_rect.x0 / catlas.width as f32).abs() > 1e-6 || (custom_list.vertices[0].uv[1] - fb_rect.y0 / catlas.height as f32).abs() > 1e-6);
+
+        // 3. Legacy v1.x skin with sliderpoint10 / sliderpoint30 suppresses the fallback.
+        let v1_dir = base_tmp.join("v1_sliderpoints");
+        std::fs::create_dir_all(&v1_dir).unwrap();
+        std::fs::write(v1_dir.join("skin.ini"), "[General]\nVersion: 1\n").unwrap();
+        write_png(&v1_dir.join("sliderpoint10.png"), 16, 16);
+        write_png(&v1_dir.join("sliderpoint30.png"), 16, 16);
+        let mut v1skin = crate::skin::load_skin(Some(&v1_dir)).unwrap();
+        let (v1atlas, v1fonts) = crate::build_atlas(None, None, None, &mut v1skin, 4096, None);
+        let v1assets = Assets {
+            atlas: &v1atlas,
+            bold: &v1fonts.bold,
+            semibold: &v1fonts.semibold,
+            light: &v1fonts.light,
+            venera: &v1fonts.venera,
+            regular: &v1fonts.regular,
+            skin: &v1skin,
+        };
+        let v1lg = LegacyCache::new(&v1skin, &[]);
+        let mut v1_end = DrawList::new();
+        draw_judgement_text(Some(&v1lg), &v1assets, &mut v1_end, &m, &ev_end, 1120.0, JudgementPass::AboveObjects);
+        assert!(v1_end.vertices.is_empty(), "v1.x sliderpoint10 must suppress sliderendmiss fallback");
+        let mut v1_tick = DrawList::new();
+        draw_judgement_text(Some(&v1lg), &v1assets, &mut v1_tick, &m, &ev_tick, 1120.0, JudgementPass::AboveObjects);
+        assert!(v1_tick.vertices.is_empty(), "v1.x sliderpoint30 must suppress slidertickmiss fallback");
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn traceable_hides_circle_and_slider_fill_preserving_first_object_and_guides() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+120,192,1000,1,0,0:0:0:0:
+260,192,1500,1,0,0:0:0:0:
+120,250,2000,2,0,L|360:250,2,240
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        game.traceable = true;
+
+        // Argon Pro
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mut scene = SceneState::new(&game, 1280, 720);
+        assert!(scene.traceable);
+        assert_eq!(scene.first_adjustable, 0);
+
+        // Object 0 (first non-spinner): IncreaseFirstObjectVisibility keeps it visible.
+        let mut l0 = DrawList::new();
+        scene.draw_circle(&assets, &mut l0, &game.objects[0], 700.0, 0.0);
+        assert!(!l0.vertices.is_empty(), "first object must stay visible under TC");
+
+        // Object 1 (second circle): circle piece hidden, approach circle stays visible.
+        let mut l1 = DrawList::new();
+        scene.draw_circle(&assets, &mut l1, &game.objects[1], 1200.0, 0.0);
+        assert!(l1.vertices.is_empty(), "circle piece must be hidden under TC");
+        let mut ac1 = DrawList::new();
+        draw_approach_circle(None, &assets, &mut ac1, &scene.mapper, &game.objects[1], 1200.0, scene.hidden, 0.0);
+        assert!(!ac1.vertices.is_empty(), "approach circle must stay visible under TC");
+
+        // Object 2 (slider, Argon Pro): hollow fill (body.a == 0) + combo border + repeat arrow + tick.
+        let mut s_argon = DrawList::new();
+        let sl = &game.objects[2];
+        scene.draw_slider(&assets, &mut s_argon, sl, 1800.0, 16.0, 0.0);
+        assert_eq!(s_argon.bodies.len(), 1);
+        assert_eq!(s_argon.bodies[0].body.a, 0.0, "Argon TC slider interior must be transparent");
+        assert!((s_argon.bodies[0].border_colour.r - sl.colour.r).abs() < 0.02);
+        assert!((s_argon.bodies[0].border_colour.g - sl.colour.g).abs() < 0.02);
+        assert!((s_argon.bodies[0].border_colour.b - sl.colour.b).abs() < 0.02);
+        assert!(!s_argon.vertices.is_empty(), "TC slider ticks/repeat arrow must remain visible");
+
+        // Legacy skin slider: hollow interior, combo border (not white SliderBorder),
+        // head/tail/repeat CirclePiece hidden while reversearrow still draws.
+        let tmp = std::env::temp_dir().join(format!("tc_legacy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("skin.ini"), "[General]\nVersion: 2.5\n[Colours]\nSliderBorder: 255,255,255\n").unwrap();
+        for (name, w, h) in [
+            ("hitcircle.png", 128u32, 128u32),
+            ("hitcircleoverlay.png", 128, 128),
+            ("sliderendcircle.png", 128, 128),
+            ("reversearrow.png", 64, 64),
+            ("sliderscorepoint.png", 16, 16),
+        ] {
+            let file = std::fs::File::create(tmp.join(name)).unwrap();
+            let mut enc = png::Encoder::new(file, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(&vec![255u8; (w * h * 4) as usize]).unwrap();
+            wr.finish().unwrap();
+        }
+        let mut lskin = crate::skin::load_skin(Some(&tmp)).unwrap();
+        let (latlas, lfonts) = crate::build_atlas(None, None, None, &mut lskin, 4096, None);
+        let lassets = Assets {
+            atlas: &latlas,
+            bold: &lfonts.bold,
+            semibold: &lfonts.semibold,
+            light: &lfonts.light,
+            venera: &lfonts.venera,
+            regular: &lfonts.regular,
+            skin: &lskin,
+        };
+        let mut lscene = SceneState::new(&game, 1280, 720);
+        let lg = LegacyCache::new(&lskin, &[]);
+        let arrow_rect = latlas.region_rect(lg.reversearrow.unwrap().region);
+        let hc_rect = latlas.region_rect(lg.hitcircle.unwrap().0.region);
+        let end_rect = latlas.region_rect(lg.sliderendcircle.unwrap().0.region);
+        lscene.legacy = Some(lg);
+
+        let mut s_leg = DrawList::new();
+        lscene.draw_slider(&lassets, &mut s_leg, sl, 1800.0, 16.0, 0.0);
+        assert_eq!(s_leg.bodies.len(), 1);
+        assert_eq!(s_leg.bodies[0].body.a, 0.0, "Legacy TC slider interior must be transparent");
+        assert!(s_leg.bodies[0].inner_colour.is_some_and(|c| c.a == 0.0));
+        assert!((s_leg.bodies[0].border_colour.r - sl.colour.r).abs() < 0.02);
+        assert!((s_leg.bodies[0].border_colour.g - sl.colour.g).abs() < 0.02);
+        assert!((s_leg.bodies[0].border_colour.b - sl.colour.b).abs() < 0.02);
+
+        let mut saw_arrow = false;
+        let mut saw_circle = false;
+        for q in s_leg.vertices.chunks_exact(4) {
+            let u0 = q[0].uv[0];
+            let v0 = q[0].uv[1];
+            if (u0 - arrow_rect.x0 / latlas.width as f32).abs() < 1e-6
+                && (v0 - arrow_rect.y0 / latlas.height as f32).abs() < 1e-6
+            {
+                saw_arrow = true;
+            }
+            if ((u0 - hc_rect.x0 / latlas.width as f32).abs() < 1e-6
+                && (v0 - hc_rect.y0 / latlas.height as f32).abs() < 1e-6)
+                || ((u0 - end_rect.x0 / latlas.width as f32).abs() < 1e-6
+                    && (v0 - end_rect.y0 / latlas.height as f32).abs() < 1e-6)
+            {
+                saw_circle = true;
+            }
+        }
+        assert!(saw_arrow, "Legacy reversearrow must still render under TC");
+        assert!(!saw_circle, "Legacy head/tail/repeat CirclePiece must be hidden under TC");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blinds_opens_on_breaks_and_closes_with_high_hp() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+120,192,2000,1,0,0:0:0:0:
+380,192,8000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        game.lazer_mods.blinds = true;
+        game.breaks = vec![(3000.0, 6000.0)];
+
+        // Before first appear + 250 -> open (0.0); closed after 2500ms; opens during break.
+        assert_eq!(blinds_break_multiplier(&game, 0.0), 0.0);
+        assert!((blinds_break_multiplier(&game, 4500.0) - 0.0).abs() < 1e-6);
+        let closed = blinds_break_multiplier(&game, 2400.0);
+        assert!(closed > 0.5, "expected blinds closing after start, got {closed}");
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mut scene = SceneState::new(&game, 1280, 720);
+        assert!(scene.blinds);
+        let mut list = DrawList::new();
+        scene.update_and_draw_blinds(&game, &assets, &mut list, 2400.0);
+        // 2 black boxes + 4 blinds-panel sprites = 6 quads (24 vertices).
+        assert_eq!(list.vertices.len(), 24, "expected 2 black boxes + 4 blinds-panel quads");
+    }
+
+    #[test]
+    fn no_scope_fades_cursor_and_smoke_by_combo_and_restores_on_spinner_and_break() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+120,192,1000,1,0,0:0:0:0:
+256,192,5000,12,0,7000
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        game.lazer_mods.no_scope = true;
+        game.lazer_mods.no_scope_hidden_combo = 10;
+        game.breaks = vec![(2000.0, 4000.0)];
+        game.score_events = vec![
+            crate::game::ScoreEvent { time: 1000.0, combo: 5, score: 0, classic_score: 0, accuracy: 1.0, counts: [0; 4], slider_breaks: 0 },
+            crate::game::ScoreEvent { time: 1500.0, combo: 10, score: 0, classic_score: 0, accuracy: 1.0, counts: [0; 4], slider_breaks: 0 },
+        ];
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mut scene = SceneState::new(&game, 1280, 720);
+        let mut list = DrawList::new();
+        // Combo 0 -> alpha 1.0 (snap on first frame).
+        let snap = crate::game::snapshot_at(&game, 500.0);
+        scene.build_frame(&game, &assets, &snap, &mut list);
+        assert!((scene.ns_alpha - 1.0).abs() < 1e-4);
+
+        // Seek to combo 10 -> reset snaps to hidden (MIN_ALPHA = 0.0002).
+        scene.reset_animations();
+        let mut list2 = DrawList::new();
+        let snap2 = crate::game::snapshot_at(&game, 1600.0);
+        scene.build_frame(&game, &assets, &snap2, &mut list2);
+        assert!(scene.ns_alpha < 0.01, "expected NS cursor hidden at combo 10, got {}", scene.ns_alpha);
+
+        // During break -> restored to 1.0.
+        scene.reset_animations();
+        let mut list3 = DrawList::new();
+        let snap3 = crate::game::snapshot_at(&game, 2500.0);
+        scene.build_frame(&game, &assets, &snap3, &mut list3);
+        assert!((scene.ns_alpha - 1.0).abs() < 1e-4, "expected NS cursor restored during break");
+
+        // During spinner -> restored to 1.0.
+        scene.reset_animations();
+        let mut list4 = DrawList::new();
+        let snap4 = crate::game::snapshot_at(&game, 5500.0);
+        scene.build_frame(&game, &assets, &snap4, &mut list4);
+        assert!((scene.ns_alpha - 1.0).abs() < 1e-4, "expected NS cursor restored during spinner");
     }
 
     #[test]
@@ -8769,8 +9356,8 @@ fn draw_judgement_text(
 
     // Legacy v1.x slider tick/tail sprites (`OsuLegacySkinTransformer.cs:132-163`):
     // when `Version < 2.0` and `sliderpoint30` / `sliderpoint10` exist, render the
-    // rising sprite for hits and suppress Argon's `TickMiss` dot fallback when no
-    // `slidertickmiss` / `sliderendmiss` override was provided.
+    // rising sprite for hits and suppress `DefaultLegacySkin`'s `slidertickmiss` /
+    // `sliderendmiss` fallback when no override was provided.
     if ev.display == JudgementDisplay::TickHit {
         if pass == JudgementPass::AboveObjects
             && let Some(lg) = legacy
@@ -8813,17 +9400,34 @@ fn draw_judgement_text(
     // `LegacyJudgementPieceNew`: particle explosion + 0.9->1.05 main piece stay
     // BELOW hit objects (`OsuPlayfield.judgementLayer`), while only `temporaryOldStyle`
     // proxies ABOVE hit objects (`judgementAboveHitObjectLayer`).
-    let legacy_anim = legacy.and_then(|lg| match ev.result {
-        HitResult::LargeTickMiss => lg.judgement_tick_miss.as_ref().map(|a| (lg, a, None)),
-        HitResult::IgnoreMiss => lg.judgement_end_miss.as_ref().map(|a| (lg, a, None)),
+    // When a legacy skin omits `slidertickmiss` / `sliderendmiss`, fall back to
+    // `DefaultLegacySkin`'s `@2x` small X sprites (`SkinManager.cs:341`,
+    // `LegacySkin.cs:639-644`).
+    let default_legacy_tex = |region: crate::draw::Region| {
+        let r = assets.atlas.region_rect(region);
+        SkinTexture {
+            region,
+            width: (r.x1 - r.x0).round() as u32,
+            height: (r.y1 - r.y0).round() as u32,
+            scale_adjust: 2.0,
+        }
+    };
+    let legacy_piece = legacy.and_then(|lg| match ev.result {
+        HitResult::LargeTickMiss => match lg.judgement_tick_miss.as_ref() {
+            Some(a) => Some((lg, a.frame_at(x.max(0.0)), a.frames.len() > 1, None)),
+            None => Some((lg, default_legacy_tex(crate::draw::Region::LegacySliderTickMiss), false, None)),
+        },
+        HitResult::IgnoreMiss => match lg.judgement_end_miss.as_ref() {
+            Some(a) => Some((lg, a.frame_at(x.max(0.0)), a.frames.len() > 1, None)),
+            None => Some((lg, default_legacy_tex(crate::draw::Region::LegacySliderEndMiss), false, None)),
+        },
         r => judgement_index(r).and_then(|idx| {
             lg.judgement[idx]
                 .as_ref()
-                .map(|a| (lg, a, lg.judgement_particles[idx]))
+                .map(|a| (lg, a.frame_at(x.max(0.0)), a.frames.len() > 1, lg.judgement_particles[idx]))
         }),
     });
-    if let Some((lg, anim, particle_tex)) = legacy_anim {
-        let frame = anim.frame_at(x.max(0.0));
+    if let Some((lg, frame, multi_frame, particle_tex)) = legacy_piece {
         let fade_in_length = 120.0f64;
         let fade_out_delay = 500.0f64;
         let fade_out_length = 600.0f64;
@@ -8833,7 +9437,6 @@ fn draw_judgement_text(
         // `LegacyJudgementPieceOld.cs:52-66`: multi-frame animations return early
         // before the `isMissedTick()` branch, so they keep the full 500ms
         // `fade_out_delay` (and play no scale/rotation transforms).
-        let multi_frame = anim.frames.len() > 1;
 
         // `LegacyJudgementPieceNew`: used whenever `particle50`/`100`/`300` exists on hits.
         if !is_miss

@@ -8,7 +8,7 @@
 
 use crate::draw::{draw_ttf_text, ttf_measure, value_at, Blend, Colour, DrawList, Easing, Region, TtfFont};
 use crate::game::GameData;
-use crate::results::{active_mods, draw_mod_icon, draw_star, star_colour, star_text_colour, ModChip, ModIconFit, Rank};
+use crate::results::{active_mods_full, draw_mod_icon, draw_star, star_colour, star_text_colour, ModChip, ModIconFit, Rank};
 use crate::scene::{Assets, Mapper};
 use osu_replay_judge::mods::Mods;
 use osu_replay_judge::score::HitResult;
@@ -124,13 +124,18 @@ pub fn parse_rank(s: &str) -> Option<Rank> {
     }
 }
 
-fn mods_from_acronyms(list: &[String]) -> Mods {
+fn mods_from_acronyms(list: &[String]) -> (Mods, crate::game::LazerMods) {
     let mut m = Mods::from_legacy(0, false).unwrap();
+    let mut lm = crate::game::LazerMods::default();
     for s in list {
         match s.trim().to_ascii_uppercase().as_str() {
             "EZ" => m.easy = true,
             "NF" => m.no_fail = true,
             "HT" => m.half_time = true,
+            "DC" => {
+                lm.daycore = true;
+                m.half_time = true;
+            }
             "HD" => m.hidden = true,
             "HR" => m.hard_rock = true,
             "SD" => m.sudden_death = true,
@@ -145,10 +150,17 @@ fn mods_from_acronyms(list: &[String]) -> Mods {
             "CL" => m.classic = true,
             "SV2" => m.score_v2 = true,
             "TD" => m.touch_device = true,
+            "TC" => lm.traceable = true,
+            "BL" => lm.blinds = true,
+            "AC" => lm.accuracy_challenge = true,
+            "AL" => lm.alternate = true,
+            "SG" => lm.single_tap = true,
+            "MU" => lm.muted = true,
+            "NS" => lm.no_scope = true,
             _ => {}
         }
     }
-    m
+    (m, lm)
 }
 
 fn fmt_thousands(n: i32) -> String {
@@ -413,8 +425,11 @@ pub fn draw_intro(
         .unwrap_or_else(|| game.slider_breaks_at(f64::INFINITY) as i32);
 
     let mod_chips: Vec<ModChip> = match &spec.mods {
-        Some(list_s) => active_mods(&mods_from_acronyms(list_s)),
-        None => active_mods(&game.mods),
+        Some(list_s) => {
+            let (m, lm) = mods_from_acronyms(list_s);
+            active_mods_full(&m, &lm)
+        }
+        None => active_mods_full(&game.mods, &game.lazer_mods),
     };
     let silver = mod_chips.iter().any(|c| matches!(c.acronym, "HD" | "FL"));
     let rank = spec

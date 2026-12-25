@@ -2292,6 +2292,31 @@ fn render_track(
         }
         render_spin_loops(gameplay_buf, &loops, &mut resolver, t0, rate, mixer_gain);
 
+        // `OsuModMuted`: attenuate hitsounds along the combo-driven 500ms
+        // OutQuint volume envelope when `AffectsHitSounds` is enabled.
+        if game.lazer_mods.muted && game.lazer_mods.muted_affects_hit_sounds {
+            let tl = crate::game::muted_volume_timeline(game);
+            if !tl.is_empty() {
+                let mut cur = 0usize;
+                let n_frames = gameplay_buf.len() / 2;
+                let ms_per_sample = (1000.0 * rate) / SAMPLE_RATE as f64;
+                for i in 0..n_frames {
+                    let map_t = t0 + i as f64 * ms_per_sample;
+                    while cur + 1 < tl.len() && tl[cur + 1].0 <= map_t {
+                        cur += 1;
+                    }
+                    let (seg_t0, from, to) = tl[cur];
+                    let g = if seg_t0.is_finite() {
+                        crate::draw::value_at(map_t, seg_t0, seg_t0 + 500.0, from, to, crate::draw::Easing::OutQuint) as f32
+                    } else {
+                        to as f32
+                    };
+                    gameplay_buf[i * 2] *= g;
+                    gameplay_buf[i * 2 + 1] *= g;
+                }
+            }
+        }
+
         placements
     } else {
         Vec::new()
@@ -3182,5 +3207,50 @@ SliderTickRate:1
         s_split.end_time = 1500.0;
         s_split.tracking_events = vec![(990.0, true), (1120.0, false), (1210.0, true)];
         assert_eq!(tracked_runs(&game, &s_split), vec![(1000.0, 1120.0), (1210.0, 1500.0)]);
+    }
+
+    #[test]
+    fn muted_mod_scales_hitsound_pcm_by_combo() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        let decoded = osu_parse::beatmap::decode(map).unwrap();
+        let skin = crate::skin::argon::ArgonSkin::new();
+        let peak_of = |wav: &[u8]| -> f32 {
+            // Skip 44-byte WAV header, read f32 LE samples.
+            wav[44..]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs())
+                .fold(0.0f32, f32::max)
+        };
+        game.lazer_mods.muted = true;
+        game.lazer_mods.muted_inverse = false;
+        game.lazer_mods.muted_combo_count = 0; // always muted
+
+        game.lazer_mods.muted_affects_hit_sounds = true;
+        let wav_muted = render_track(&game, &decoded.sample_data, 500.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, WavEncoding::Float32Linear, &skin, None);
+        assert!(peak_of(&wav_muted) < 1e-5, "expected hitsounds muted when affects_hit_sounds=true");
+
+        game.lazer_mods.muted_affects_hit_sounds = false;
+        let wav_full = render_track(&game, &decoded.sample_data, 500.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, WavEncoding::Float32Linear, &skin, None);
+        assert!(peak_of(&wav_full) > 0.05, "expected hitsounds audible when affects_hit_sounds=false");
     }
 }
