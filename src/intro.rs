@@ -591,11 +591,16 @@ fn resolve_spec_chips(
     let base_bpm = game.base_dominant_bpm();
     let (bpm_base_resolved, eff_bpm) = match spec.bpm.filter(|v| v.is_finite() && *v > 0.0) {
         Some(v) => {
-            let b = base_bpm.unwrap_or(v);
-            if (mod_rate - 1.0).abs() > 0.01 && (v - b).abs() < 1.5 {
-                (v, Some(v * mod_rate))
+            if (mod_rate - 1.0).abs() > 0.01 {
+                let b = base_bpm.unwrap_or(v);
+                if (v - b).abs() < 1.5 {
+                    (v, Some(v * mod_rate))
+                } else {
+                    (b, Some(v))
+                }
             } else {
-                (b, Some(v))
+                // Rate is 1.0 (NoMod / HR / HD / EZ / FL): BPM never changes.
+                (v, Some(v))
             }
         }
         None => (base_bpm.unwrap_or(0.0), base_bpm.map(|b| b * mod_rate)),
@@ -643,7 +648,9 @@ fn resolve_spec_chips(
                     (Some(l), Some(((l as f64) / mod_rate.max(0.1)).round() as u32))
                 }
             } else {
-                (base_len.or(Some(l)), Some(l))
+                // Rate is 1.0 (NoMod / HR / HD / EZ / FL): length never changes.
+                // Avoid false diff when API total_length differs from playable span.
+                (Some(l), Some(l))
             }
         }
         None => {
@@ -2546,5 +2553,22 @@ SliderTickRate:1
         assert_eq!(api_chips[4].display, "180");
         assert_eq!(api_chips[5].trend, super::StatTrend::Lower); // LEN 180 -> 120
         assert_eq!(api_chips[5].display, "02:00");
+
+        // HR (rate = 1.0) with API total_length / bpm differing slightly from
+        // playable span must NEVER mark BPM or LEN as changed.
+        let mut hr_api = ShowcaseIntro::default();
+        hr_api.mods = Some(vec!["HR".into()]);
+        hr_api.cs = Some(4.0);
+        hr_api.ar = Some(9.0);
+        hr_api.od = Some(5.0);
+        hr_api.hp = Some(5.0);
+        hr_api.bpm = Some(122.0);
+        hr_api.length_sec = Some(190); // > g_long's 180s playable span
+        let hr_chips = super::resolve_spec_chips(&hr_api, &g_long, 2.5, true, 1.0);
+        assert_eq!(hr_chips[0].trend, super::StatTrend::Higher); // CS
+        assert_eq!(hr_chips[4].trend, super::StatTrend::Same); // BPM unchanged at 1.0x
+        assert_eq!(hr_chips[4].display, "122");
+        assert_eq!(hr_chips[5].trend, super::StatTrend::Same); // LEN unchanged at 1.0x
+        assert_eq!(hr_chips[5].display, "03:10");
     }
 }
