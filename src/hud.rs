@@ -2418,11 +2418,11 @@ impl HudState {
         }
 
         // Live UR value above the bar (`TrianglesUnstableRateCounter`:
-        // Venera 16px fixedWidth digits + 2px + Venera 8px "UR", `#DDFFFF`).
+        // numeric fixedWidth digits + 2px + suffix "UR", `#DDFFFF`).
         let v = m.virt;
         let ur_text = format!("{}", last.ur.round() as i64);
-        let (uw, _, _) = ttf_measure(assets.venera, "UR", 8.0 * v, 0.0);
-        let (slot_w, _, _) = ttf_measure(assets.venera, "5", 16.0 * v, 0.0);
+        let (_, suffix_size, slot_w) = suffixed_count_metrics(assets.venera, v);
+        let (uw, _, _) = ttf_measure(assets.venera, "UR", suffix_size, 0.0);
         let total_w = slot_w * ur_text.len() as f32 + 2.0 * v + uw;
         draw_venera_suffixed_count(
             list,
@@ -3014,8 +3014,25 @@ fn legacy_fill_colour(hp: f64) -> Colour {
     }
 }
 
+/// Font sizing & fixed-width digit slot for `BPMCounter` /
+/// `TrianglesUnstableRateCounter`: exact lazer Venera metrics when using a wide
+/// display font, scaled up to matching cap height when falling back to Exo 2 / Torus.
+fn suffixed_count_metrics(font: &crate::draw::TtfFont, v: f32) -> (f32, f32, f32) {
+    if font.is_wide_numeric() {
+        let num_size = 16.0 * v;
+        let suffix_size = 8.0 * v;
+        let (slot_w, _, _) = ttf_measure(font, "5", num_size, 0.0);
+        (num_size, suffix_size, slot_w)
+    } else {
+        let num_size = 18.5 * v;
+        let suffix_size = 9.5 * v;
+        let (slot_w, _, _) = ttf_measure(font, "0", num_size, 0.0);
+        (num_size, suffix_size, slot_w)
+    }
+}
+
 /// Draws osu!lazer `Triangles*Counter` (`BPMCounter` / `TrianglesUnstableRateCounter`):
-/// Venera 16px fixed-width digits + 2px + Venera 8px suffix, baseline-aligned in `#DDFFFF`.
+/// fixed-width digits + 2px + suffix, baseline-aligned in `#DDFFFF`.
 #[allow(clippy::too_many_arguments)]
 fn draw_venera_suffixed_count(
     list: &mut DrawList,
@@ -3028,8 +3045,8 @@ fn draw_venera_suffixed_count(
     colour: Colour,
 ) {
     let ink_bottom = top_y + 16.0 * v;
+    let (num_size, suffix_size, slot_w) = suffixed_count_metrics(assets.venera, v);
 
-    let suffix_size = 8.0 * v;
     let (sw, stop, sbot) = ttf_measure(assets.venera, suffix, suffix_size, 0.0);
     draw_ttf_text(
         list,
@@ -3044,8 +3061,7 @@ fn draw_venera_suffixed_count(
         Blend::Alpha,
     );
 
-    let num_size = 16.0 * v;
-    let (slot_w, ntop, nbot) = ttf_measure(assets.venera, "5", num_size, 0.0);
+    let (_, ntop, nbot) = ttf_measure(assets.venera, "5", num_size, 0.0);
     let num_h = nbot - ntop;
     let num_right = right_x - sw - 2.0 * v;
     let num_left = num_right - slot_w * digits.len() as f32;

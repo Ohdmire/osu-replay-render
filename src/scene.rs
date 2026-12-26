@@ -8845,7 +8845,7 @@ SliderTickRate:1
         let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
         let mut skin = crate::skin::load_skin(None).unwrap();
         let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
-        // Verify Venera-500 carries countdown digits '0'..='9'.
+        // Verify numeric/venera font carries countdown digits '0'..='9'.
         for d in ["0", "1", "2", "3", "4", "9"] {
             assert!(
                 crate::draw::ttf_measure(&fonts.venera, d, 33.0, 0.0).0 > 0.0,

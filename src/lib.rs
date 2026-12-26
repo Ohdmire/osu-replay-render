@@ -95,14 +95,12 @@ const EXO2_LIGHT_FONT: &[u8] = include_bytes!("../assets/fonts/Exo2-Light.ttf");
 /// Regular: the judgement/statistic counter values
 /// (`StatisticCounter`, Exo 2 20 fixedWidth in the lazer reference).
 const EXO2_REGULAR_FONT: &[u8] = include_bytes!("../assets/fonts/Exo2-Regular.ttf");
-/// Venera: the rank letter's typeface (`RankText`, OsuFont.Numeric Bold;
-/// the official ppy distribution is Venera 500 from osu-web).
-const VENERA_FONT: &[u8] = include_bytes!("../assets/fonts/Venera-500.otf");
 
 /// Glyph-region weights (`Region::Glyph::weight`).
 pub const WEIGHT_SEMIBOLD: u8 = 0;
 pub const WEIGHT_BOLD: u8 = 1;
 pub const WEIGHT_LIGHT: u8 = 2;
+/// Reserved glyph weight for optional runtime-loaded Venera numeric font.
 pub const WEIGHT_VENERA: u8 = 3;
 pub const WEIGHT_REGULAR: u8 = 4;
 
@@ -110,11 +108,12 @@ pub const WEIGHT_REGULAR: u8 = 4;
 /// 未覆盖/收尾空帧)必须是不带色调的真黑,宿主不要再各自硬编码偏灰值。
 pub const CLEAR: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
-/// Optional user-supplied font overrides (e.g. commercial Torus `.otf`/`.ttf`
-/// files loaded at runtime; never bundled in git). Any `None` slot falls back
-/// to the embedded SIL OFL Exo 2 font. Explicit `alt_*` overrides populate
-/// `OsuFont.TorusAlternate`; when omitted, `GSUB` `ss01` alternates inside
-/// the base font files (as shipped by Torus `.otf`) are used automatically.
+/// Optional user-supplied font overrides (e.g. commercial Torus / Venera
+/// `.otf`/`.ttf` files loaded at runtime; never bundled in git). Any `None`
+/// slot falls back to the embedded SIL OFL Exo 2 font (`venera` falls back to
+/// `bold`). Explicit `alt_*` overrides populate `OsuFont.TorusAlternate`; when
+/// omitted, `GSUB` `ss01` alternates inside the base font files (as shipped by
+/// Torus `.otf`) are used automatically.
 #[derive(Clone, Default, Debug)]
 pub struct FontOverrides {
     pub bold: Option<Vec<u8>>,
@@ -127,6 +126,9 @@ pub struct FontOverrides {
     pub alt_regular: Option<Vec<u8>>,
     /// Counter digit font (retained for backwards API compatibility).
     pub counter: Option<Vec<u8>>,
+    /// Optional numeric display font override (e.g. `Venera-500.otf`). When
+    /// `None`, `Fonts::venera` reuses `Fonts::bold` (Exo 2 Bold or Torus Bold).
+    pub venera: Option<Vec<u8>>,
 }
 
 impl FontOverrides {
@@ -191,6 +193,12 @@ impl FontOverrides {
                 Ok(bytes)
             };
 
+            if stem_norm.contains("venera") {
+                out.venera = Some(load_checked(&path)?);
+                matched += 1;
+                continue;
+            }
+
             if stem_norm.contains("alternate") {
                 if stem_norm.ends_with("light") {
                     out.alt_light = Some(load_checked(&path)?);
@@ -243,7 +251,7 @@ impl FontOverrides {
 
         if matched == 0 {
             return Err(format!(
-                "no Torus .otf/.ttf font files found in {}",
+                "no Torus/Venera .otf/.ttf font files found in {}",
                 dir.display()
             ));
         }
@@ -273,9 +281,81 @@ impl FontOverrides {
         Ok(out)
     }
 
+    /// Load an optional numeric font override (e.g. `Venera-500.otf`) from a
+    /// font file or a directory (scanning top-level and 1-level subdirs for
+    /// a `.otf`/`.ttf` file whose normalized stem contains `"venera"`).
+    pub fn load_venera(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let load_checked = |p: &std::path::Path| -> Result<Vec<u8>, String> {
+            let bytes = std::fs::read(p)
+                .map_err(|e| format!("failed to read font {}: {}", p.display(), e))?;
+            ab_glyph::FontArc::try_from_vec(bytes.clone())
+                .map_err(|e| format!("invalid font {}: {}", p.display(), e))?;
+            Ok(bytes)
+        };
+
+        if path.is_file() {
+            self.venera = Some(load_checked(path)?);
+            return Ok(());
+        }
+        if path.is_dir() {
+            let mut files = Vec::new();
+            let entries = std::fs::read_dir(path)
+                .map_err(|e| format!("failed to read font dir {}: {}", path.display(), e))?;
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    files.push(p);
+                } else if p.is_dir() {
+                    if let Ok(sub) = std::fs::read_dir(&p) {
+                        for s in sub.flatten() {
+                            if s.path().is_file() {
+                                files.push(s.path());
+                            }
+                        }
+                    }
+                }
+            }
+            files.sort();
+            for p in files {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext != "otf" && ext != "ttf" {
+                    continue;
+                }
+                let stem_norm: String = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if stem_norm.contains("venera") {
+                    self.venera = Some(load_checked(&p)?);
+                    return Ok(());
+                }
+            }
+            return Err(format!(
+                "no Venera .otf/.ttf font file found in {}",
+                path.display()
+            ));
+        }
+        Err(format!("venera font path does not exist: {}", path.display()))
+    }
+
     /// Summary of overridden weights for logging.
     pub fn summary(&self) -> String {
         let mark = |on: bool| if on { "custom" } else { "exo2" };
+        let venera_mark = if self.venera.is_some() {
+            "custom"
+        } else if self.bold.is_some() {
+            "bold"
+        } else {
+            "exo2"
+        };
         let alt_mark = |explicit: bool, base: bool| {
             if explicit {
                 "alt-file"
@@ -286,11 +366,12 @@ impl FontOverrides {
             }
         };
         format!(
-            "bold={}, semibold={}, regular={}, light={}, alt=[b:{}, sb:{}, r:{}, l:{}]",
+            "bold={}, semibold={}, regular={}, light={}, venera={}, alt=[b:{}, sb:{}, r:{}, l:{}]",
             mark(self.bold.is_some()),
             mark(self.semibold.is_some()),
             mark(self.regular.is_some()),
             mark(self.light.is_some()),
+            venera_mark,
             alt_mark(self.alt_bold.is_some(), self.bold.is_some()),
             alt_mark(self.alt_semibold.is_some(), self.semibold.is_some()),
             alt_mark(self.alt_regular.is_some(), self.regular.is_some()),
@@ -299,8 +380,8 @@ impl FontOverrides {
     }
 }
 
-/// The five text fonts packed into the atlas (Exo 2 or user Torus family +
-/// Venera for numeric displays).
+/// The five text font slots packed into the atlas (Exo 2 or user Torus family,
+/// plus optional user Venera for numeric displays; falls back to `bold`).
 #[derive(Clone)]
 pub struct Fonts {
     /// Exo 2 Bold (emphasis, avatar placeholder).
@@ -309,7 +390,8 @@ pub struct Fonts {
     pub semibold: TtfFont,
     /// Exo 2 Light: the score counter (`TotalScoreCounter`, Exo 2 60 Light).
     pub light: TtfFont,
-    /// Venera: the rank letter (`RankText`, OsuFont.Numeric).
+    /// Numeric display font (`RankText`, `BPMCounter`, `UR`, countdown):
+    /// user-supplied Venera when loaded, otherwise clones `bold`.
     pub venera: TtfFont,
     /// Exo 2 Regular: the judgement/statistic counter values.
     pub regular: TtfFont,
@@ -634,7 +716,9 @@ pub fn build_atlas_full(
     let (mut semibold, mut semibold_images) =
         TtfFont::rasterize_with_alt(semibold_bytes, alt_semibold_bytes, WEIGHT_SEMIBOLD);
     let (mut light, mut light_images) = TtfFont::rasterize_with_alt(light_bytes, alt_light_bytes, WEIGHT_LIGHT);
-    let (mut venera, mut venera_images) = TtfFont::rasterize(VENERA_FONT, WEIGHT_VENERA);
+    let mut venera_override = font_overrides
+        .and_then(|f| f.venera.as_deref())
+        .map(|bytes| TtfFont::rasterize(bytes, WEIGHT_VENERA));
     let (mut regular, mut regular_images) =
         TtfFont::rasterize_with_alt(regular_bytes, alt_regular_bytes, WEIGHT_REGULAR);
 
@@ -674,7 +758,9 @@ pub fn build_atlas_full(
     images.append(&mut bold_images);
     images.append(&mut semibold_images);
     images.append(&mut light_images);
-    images.append(&mut venera_images);
+    if let Some((_, ref mut venera_images)) = venera_override {
+        images.append(venera_images);
+    }
     images.append(&mut regular_images);
 
     // HUD counter digits: procedural segmented `argon-counter-*` sprites
@@ -786,7 +872,12 @@ pub fn build_atlas_full(
     bold.patch_rects(&atlas, WEIGHT_BOLD);
     semibold.patch_rects(&atlas, WEIGHT_SEMIBOLD);
     light.patch_rects(&atlas, WEIGHT_LIGHT);
-    venera.patch_rects(&atlas, WEIGHT_VENERA);
+    let venera = if let Some((mut v, _)) = venera_override {
+        v.patch_rects(&atlas, WEIGHT_VENERA);
+        v
+    } else {
+        bold.clone()
+    };
     regular.patch_rects(&atlas, WEIGHT_REGULAR);
     if std::env::var("ATLAS_DUMP").is_ok() {
         let file = std::fs::File::create("atlas_dump.png").unwrap();
@@ -917,5 +1008,53 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             "unsupported png colour type {:?} depth {:?}",
             other, info.bit_depth
         )),
+    }
+}
+
+#[cfg(test)]
+mod font_override_tests {
+    use super::*;
+
+    #[test]
+    fn default_venera_slot_falls_back_to_exo2_bold() {
+        let mut skin = skin::load_skin(None).unwrap();
+        let (_atlas, fonts) = build_atlas(None, None, None, &mut skin, 4096, None);
+        assert!(
+            !fonts.venera.is_wide_numeric(),
+            "default Exo 2 Bold fallback must not report wide Venera proportions"
+        );
+        for token in ["0", "5", "9", "SS", "S", "A", "B", "C", "D", "BPM", "UR"] {
+            let (w, _, _) = draw::ttf_measure(&fonts.venera, token, 24.0, 0.0);
+            assert!(w > 0.0, "default venera fallback missing glyph width for {token}");
+        }
+    }
+
+    #[test]
+    fn font_overrides_load_venera_and_from_dir() {
+        let mut fo = FontOverrides::default();
+        assert_eq!(fo.summary(), "bold=exo2, semibold=exo2, regular=exo2, light=exo2, venera=exo2, alt=[b:exo2, sb:exo2, r:exo2, l:exo2]");
+        assert!(fo.load_venera(std::path::Path::new("/nonexistent_venera_font_xyz.otf")).is_err());
+
+        let dir = std::env::temp_dir().join(format!("orr_venera_override_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bad_file = dir.join("Venera-bad.otf");
+        std::fs::write(&bad_file, b"not a font").unwrap();
+        assert!(fo.load_venera(&bad_file).is_err());
+        let _ = std::fs::remove_file(&bad_file);
+
+        let valid_venera = dir.join("Venera-500.ttf");
+        std::fs::write(&valid_venera, EXO2_BOLD_FONT).unwrap();
+
+        fo.load_venera(&valid_venera).unwrap();
+        assert!(fo.venera.is_some());
+        assert!(fo.summary().contains("venera=custom"));
+
+        let from_dir = FontOverrides::from_dir(&dir).unwrap();
+        assert!(from_dir.venera.is_some());
+        assert!(from_dir.bold.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

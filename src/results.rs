@@ -1178,6 +1178,12 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
     // at 100%).
     let bx = (CIRCLE_SIZE * 0.5 + 20.0) * s;
     let by = (CIRCLE_SIZE * 0.5 + 15.0) * s;
+    let wide_rank = assets.venera.is_wide_numeric();
+    let (badge_size, badge_spacing) = if wide_rank {
+        (10.0 * s, -0.5)
+    } else {
+        (11.5 * s, 0.0)
+    };
     for (pos, b_rank) in [
         (ACC_D_BADGE + (ACC_C - ACC_D_BADGE) * 0.5, Rank::D),
         (ACC_C + (ACC_B - ACC_C) * 0.5, Rank::C),
@@ -1222,15 +1228,20 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
             true,
             b_rank.letter(),
             bc,
-            10.0 * s,
+            badge_size,
             b_rank.badge_letter_colour(),
-            -0.5,
+            badge_spacing,
             Blend::Alpha,
         );
     }
 
     // Rank letter (lazer `RankText`: OsuFont.Numeric = Venera, size 76,
-    // spacing -15, white with the rank-coloured glow).
+    // spacing -15, white with the rank-coloured glow; adapted for Exo 2 / Torus).
+    let (rank_size, rank_spacing) = if wide_rank {
+        (76.0 * s, -15.0)
+    } else {
+        (86.0 * s, -2.0 * s)
+    };
     list.glow(px(cc), 95.0 * s, rank.colour().opacity(0.30));
     let rank_font = assets.venera;
     draw_ttf_text(
@@ -1240,9 +1251,9 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
         true,
         rank.letter(),
         px(cc),
-        76.0 * s,
+        rank_size,
         Colour::WHITE,
-        -15.0,
+        rank_spacing,
         Blend::Alpha,
     );
 

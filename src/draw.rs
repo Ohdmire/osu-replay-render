@@ -1759,6 +1759,14 @@ impl TtfFont {
             96
         }
     }
+
+    /// Returns `true` when the font has wide extended display proportions like
+    /// Venera (`S` advance > 1.15x cap ink height; Venera-500 is ~1.38, Exo 2 / Torus ~0.85).
+    pub fn is_wide_numeric(&self) -> bool {
+        let (w, top, bot) = ttf_measure(self, "S", 100.0, 0.0);
+        let h = (bot - top).max(1.0);
+        w > h * 1.15
+    }
 }
 
 /// Expands a polyline with circular corner fillets of radius `corner_r`

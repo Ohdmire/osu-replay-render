@@ -17,3 +17,5 @@ testset/
 # optional local user-provided commercial fonts (never commit)
 assets/fonts/Torus*
 assets/fonts/torus/
+assets/fonts/Venera*
+assets/fonts/venera/
