@@ -982,20 +982,22 @@ impl GameData {
         (80.0 - hw300) / 6.0
     }
 
-    /// Unmodified playable beatmap length in seconds (rate = 1.0).
+    /// Unmodified beatmap total length in seconds (rate = 1.0), matching osu!
+    /// API `total_length` (`last_object.end_time / 1000`, from 0ms including
+    /// leading intro).
     pub fn base_length_sec(&self) -> Option<u32> {
-        let first = self.objects.first()?;
-        let last_end = self.objects.iter().map(|o| o.end_time).fold(first.start_time, f64::max);
-        Some(((last_end - first.start_time).max(0.0) / 1000.0).round() as u32)
+        if self.objects.is_empty() {
+            return None;
+        }
+        let last_end = self.objects.iter().map(|o| o.end_time).fold(0.0_f64, f64::max);
+        Some((last_end.max(0.0) / 1000.0).round() as u32)
     }
 
-    /// Playable beatmap length in seconds, adjusted for gameplay rate.
+    /// Beatmap total length in seconds, adjusted for gameplay rate.
     pub fn effective_length_sec(&self) -> Option<u32> {
-        let first = self.objects.first()?;
-        let last_end = self.objects.iter().map(|o| o.end_time).fold(first.start_time, f64::max);
         let rate = if self.rate.is_finite() && self.rate > 0.0 { self.rate } else { 1.0 };
-        let secs = ((last_end - first.start_time).max(0.0) / (1000.0 * rate)).round();
-        Some(secs as u32)
+        self.base_length_sec()
+            .map(|l| ((l as f64) / rate).round().max(0.0) as u32)
     }
 
     /// Cumulative basic judgement counts `[great(300), ok(100), meh(50), miss]`

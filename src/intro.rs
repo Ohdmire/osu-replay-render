@@ -53,7 +53,8 @@ pub struct ShowcaseIntro {
     pub client_mode: Option<String>,
     pub played_at: Option<String>,
 
-    // Beatmap metadata overrides
+    // Beatmap metadata overrides (base/unmodified beatmap values; active mods
+    // are applied on top when rendering the CS/AR/OD/HP/BPM/LEN chips).
     pub beatmap_id: Option<u64>,
     pub status: Option<String>,
     pub title: Option<String>,
@@ -531,14 +532,31 @@ fn resolve_spec_chips(
     static_poster: bool,
     anim_start: f64,
 ) -> Vec<SpecChip> {
-    let base = game.map_base_difficulty;
-    let (base_cs, base_ar, base_od, base_hp) = (
-        clean_f32_stat(base.cs),
-        clean_f32_stat(base.ar),
-        clean_f32_stat(base.od),
-        clean_f32_stat(base.hp),
-    );
+    // 1. Resolve one single canonical base (unmodified) value per stat.
+    //    External metadata (`spec.*`, e.g. from osu! API) supplies the base
+    //    value when present; otherwise we fall back to the parsed `.osu` map.
+    let map_base = game.map_base_difficulty;
+    let pick_stat = |ovr: Option<f64>, fallback: f32| -> f64 {
+        let fb = clean_f32_stat(fallback);
+        match ovr {
+            Some(v) if v.is_finite() && (v != 0.0 || fb == 0.0) => v,
+            _ => fb,
+        }
+    };
+    let base_cs = pick_stat(spec.cs, map_base.cs);
+    let base_ar = pick_stat(spec.ar, map_base.ar);
+    let base_od = pick_stat(spec.od, map_base.od);
+    let base_hp = pick_stat(spec.hp, map_base.hp);
+    let base_bpm = spec
+        .bpm
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| game.base_dominant_bpm());
+    let base_len = spec
+        .length_sec
+        .filter(|&l| l > 0)
+        .or_else(|| game.base_length_sec());
 
+    // 2. Resolve active mods (explicit `spec.mods` override or replay mods).
     let (hard_rock, easy, mod_rate) = if let Some(list_s) = &spec.mods {
         let (m, _) = mods_from_acronyms(list_s);
         let r = if m.rate.is_finite() && m.rate > 0.0 { m.rate } else { 1.0 };
@@ -547,6 +565,11 @@ fn resolve_spec_chips(
         let r = if game.rate.is_finite() && game.rate > 0.0 { game.rate } else { 1.0 };
         (game.mods.hard_rock, game.mods.easy, r)
     };
+
+    // 3. Apply active mods directly to those SAME base values.
+    //    Every trend (Higher/Lower/Same) and roll animation (`base -> eff`)
+    //    strictly reflects ONLY the effect of mods on the current base data,
+    //    never a cross-source diff between API metadata and `.osu` heuristics.
     let (m_cs, m_ar, m_od, m_hp) =
         apply_difficulty_mods_f64(base_cs, base_ar, base_od, base_hp, hard_rock, easy);
     let (eff_cs, eff_ar, eff_od, eff_hp) = (
@@ -556,28 +579,11 @@ fn resolve_spec_chips(
         m_hp,
     );
 
-    // External callers (e.g. osu! API metadata in studio configs) often pass
-    // raw unmodded beatmap stats (or 0.0 when unavailable). If an override is
-    // 0.0 on a non-zero base stat, or matches the unmodified base value while
-    // active mods actually alter that stat, use the mod-adjusted effective value.
-    let resolve_stat = |ovr: Option<f64>, b: f64, eff: f64| -> f64 {
-        match ovr {
-            Some(v) if v.is_finite() && (v != 0.0 || b == 0.0) => {
-                if (v - b).abs() < 0.05 && (eff - b).abs() > 0.05 {
-                    eff
-                } else {
-                    v
-                }
-            }
-            _ => eff,
-        }
-    };
-
     let four = [
-        ("CS", base_cs, resolve_stat(spec.cs, base_cs, eff_cs)),
-        ("AR", base_ar, resolve_stat(spec.ar, base_ar, eff_ar)),
-        ("OD", base_od, resolve_stat(spec.od, base_od, eff_od)),
-        ("HP", base_hp, resolve_stat(spec.hp, base_hp, eff_hp)),
+        ("CS", base_cs, eff_cs),
+        ("AR", base_ar, eff_ar),
+        ("OD", base_od, eff_od),
+        ("HP", base_hp, eff_hp),
     ];
 
     let mut chips = Vec::with_capacity(6);
@@ -622,30 +628,8 @@ fn resolve_spec_chips(
         });
     }
 
-    let base_bpm = game.base_dominant_bpm();
-    let (bpm_base_resolved, eff_bpm) = match spec.bpm.filter(|v| v.is_finite() && *v > 0.0) {
-        Some(v) => {
-            if (mod_rate - 1.0).abs() > 0.01 {
-                if let Some(b) = base_bpm.filter(|&b| b > 0.0) {
-                    let expected_mod = b * mod_rate;
-                    if (v - b).abs() <= (v - expected_mod).abs() {
-                        // Caller passed raw unmodded API BPM: scale by mod_rate.
-                        (v, Some(v * mod_rate))
-                    } else {
-                        (b, Some(v))
-                    }
-                } else {
-                    (v, Some(v * mod_rate))
-                }
-            } else {
-                // Rate is 1.0 (NoMod / HR / HD / EZ / FL): BPM never changes.
-                (v, Some(v))
-            }
-        }
-        None => (base_bpm.unwrap_or(0.0), base_bpm.map(|b| b * mod_rate)),
-    };
-    if let Some(target) = eff_bpm {
-        let b_val = if bpm_base_resolved > 0.0 { bpm_base_resolved } else { target };
+    if let Some(b_val) = base_bpm {
+        let target = b_val * mod_rate;
         let delta = target - b_val;
         let trend = if delta > 0.5 {
             StatTrend::Higher
@@ -671,38 +655,8 @@ fn resolve_spec_chips(
         });
     }
 
-    let base_len = game.base_length_sec();
-    let (len_base_resolved, eff_len) = match spec.length_sec.filter(|&l| l > 0) {
-        Some(l) => {
-            if (mod_rate - 1.0).abs() > 0.01 {
-                if let Some(bl) = base_len.filter(|&bl| bl > 0) {
-                    let expected_mod = (bl as f64) / mod_rate.max(0.1);
-                    if ((l as f64) - (bl as f64)).abs() <= ((l as f64) - expected_mod).abs() {
-                        // Caller passed raw unmodded API length: scale by mod_rate.
-                        (Some(l), Some(((l as f64) / mod_rate.max(0.1)).round() as u32))
-                    } else {
-                        (Some(bl), Some(l))
-                    }
-                } else {
-                    (Some(l), Some(((l as f64) / mod_rate.max(0.1)).round() as u32))
-                }
-            } else {
-                // Rate is 1.0 (NoMod / HR / HD / EZ / FL): length never changes.
-                // Avoid false diff when API total_length differs from playable span.
-                (Some(l), Some(l))
-            }
-        }
-        None => {
-            let eff = if spec.mods.is_some() {
-                base_len.map(|l| ((l as f64) / mod_rate.max(0.1)).round() as u32)
-            } else {
-                game.effective_length_sec()
-            };
-            (base_len, eff)
-        }
-    };
-    if let Some(target) = eff_len {
-        let b_val = len_base_resolved.unwrap_or(target);
+    if let Some(b_val) = base_len {
+        let target = ((b_val as f64) / mod_rate).round().max(0.0) as u32;
         let delta = target as f64 - b_val as f64;
         let trend = if delta > 0.5 {
             StatTrend::Higher
@@ -2558,14 +2512,14 @@ SliderTickRate:1
         assert_eq!(bpm_ht.trend, super::StatTrend::Lower);
         assert_eq!(bpm_ht.display, "90");
 
-        // DT raises BPM (120 -> 180, Higher/red) and shortens LEN (Lower/green)
+        // DT raises BPM (120 -> 180, Higher/red) and shortens LEN (180 -> 120, Lower/green)
         let mut dt = ShowcaseIntro::default();
         dt.mods = Some(vec!["DT".into()]);
-        dt.length_sec = Some(120);
+        dt.length_sec = Some(180);
         let mut g_long = minimal_game();
         g_long.objects.push(g_long.objects[0].clone());
-        g_long.objects[1].start_time = 181_000.0;
-        g_long.objects[1].end_time = 181_000.0;
+        g_long.objects[1].start_time = 180_000.0;
+        g_long.objects[1].end_time = 180_000.0;
         let dt_chips = super::resolve_spec_chips(&dt, &g_long, 2.5, true, 1.0);
         let bpm_dt = dt_chips.iter().find(|c| c.label == "BPM").unwrap();
         let len_dt = dt_chips.iter().find(|c| c.label == "LEN").unwrap();
@@ -2623,8 +2577,8 @@ SliderTickRate:1
             g.map_base_difficulty.hp = hp;
             g.map_difficulty = g.map_base_difficulty;
             g.objects.push(g.objects[0].clone());
-            g.objects[1].start_time = 181_000.0;
-            g.objects[1].end_time = 181_000.0; // 180s playable, 120 BPM
+            g.objects[1].start_time = 180_000.0;
+            g.objects[1].end_time = 180_000.0; // 180s total_length (0..180s), 120 BPM
             g
         };
 
@@ -2711,5 +2665,22 @@ SliderTickRate:1
         let bpm_c = chips.iter().find(|c| c.label == "BPM").unwrap();
         assert_eq!(bpm_c.trend, H);
         assert_eq!(bpm_c.display, "192"); // 128 * 1.5
+
+        // Pure mod-effect invariant: under NoMod, arbitrary API base values
+        // differing from `.osu` must NEVER produce a fake Higher/Lower diff.
+        let mut nomod_api = ShowcaseIntro::default();
+        nomod_api.mods = Some(vec![]);
+        nomod_api.cs = Some(5.0);
+        nomod_api.ar = Some(9.2);
+        nomod_api.od = Some(8.5);
+        nomod_api.hp = Some(4.5);
+        nomod_api.bpm = Some(199.0);
+        nomod_api.length_sec = Some(215);
+        let nm_chips = super::resolve_spec_chips(&nomod_api, &g, 2.5, true, 1.0);
+        assert_eq!(nm_chips.iter().map(|c| c.trend).collect::<Vec<_>>(), vec![S, S, S, S, S, S]);
+        assert_eq!(
+            nm_chips.iter().map(|c| c.display.as_str()).collect::<Vec<_>>(),
+            vec!["5.0", "9.2", "8.5", "4.5", "199", "03:35"]
+        );
     }
 }
