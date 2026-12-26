@@ -490,6 +490,40 @@ fn rate_adjusted_od(od: f64, rate: f64) -> f64 {
     (80.0 - hw300) / 6.0
 }
 
+fn clean_f32_stat(v: f32) -> f64 {
+    ((v as f64) * 100.0).round() / 100.0
+}
+
+fn apply_difficulty_mods_f64(
+    cs: f64,
+    ar: f64,
+    od: f64,
+    hp: f64,
+    hard_rock: bool,
+    easy: bool,
+) -> (f64, f64, f64, f64) {
+    let (mut cs, mut ar, mut od, mut hp) = (cs, ar, od, hp);
+    if hard_rock {
+        cs = (cs * 1.3).min(10.0);
+        ar = (ar * 1.4).min(10.0);
+        od = (od * 1.4).min(10.0);
+        hp = (hp * 1.4).min(10.0);
+    }
+    if easy {
+        cs *= 0.5;
+        ar *= 0.5;
+        od *= 0.5;
+        hp *= 0.5;
+    }
+    (cs, ar, od, hp)
+}
+
+fn fmt_one_decimal(v: f64) -> String {
+    let r = (v * 10.0).round() / 10.0;
+    let r = if r == 0.0 { 0.0 } else { r };
+    format!("{r:.1}")
+}
+
 fn resolve_spec_chips(
     spec: &ShowcaseIntro,
     game: &GameData,
@@ -498,37 +532,37 @@ fn resolve_spec_chips(
     anim_start: f64,
 ) -> Vec<SpecChip> {
     let base = game.map_base_difficulty;
-    let (base_cs, base_ar, base_od, base_hp) = (base.cs as f64, base.ar as f64, base.od as f64, base.hp as f64);
+    let (base_cs, base_ar, base_od, base_hp) = (
+        clean_f32_stat(base.cs),
+        clean_f32_stat(base.ar),
+        clean_f32_stat(base.od),
+        clean_f32_stat(base.hp),
+    );
 
-    let (eff_cs, eff_ar, eff_od, eff_hp, mod_rate) = if let Some(list_s) = &spec.mods {
+    let (hard_rock, easy, mod_rate) = if let Some(list_s) = &spec.mods {
         let (m, _) = mods_from_acronyms(list_s);
-        let d = osu_replay_judge::process::apply_difficulty_mods(base, m.hard_rock, m.easy);
         let r = if m.rate.is_finite() && m.rate > 0.0 { m.rate } else { 1.0 };
-        (
-            d.cs as f64,
-            rate_adjusted_ar(d.ar as f64, r),
-            rate_adjusted_od(d.od as f64, r),
-            d.hp as f64,
-            r,
-        )
+        (m.hard_rock, m.easy, r)
     } else {
         let r = if game.rate.is_finite() && game.rate > 0.0 { game.rate } else { 1.0 };
-        (
-            game.map_difficulty.cs as f64,
-            game.effective_ar(),
-            game.effective_od(),
-            game.map_difficulty.hp as f64,
-            r,
-        )
+        (game.mods.hard_rock, game.mods.easy, r)
     };
+    let (m_cs, m_ar, m_od, m_hp) =
+        apply_difficulty_mods_f64(base_cs, base_ar, base_od, base_hp, hard_rock, easy);
+    let (eff_cs, eff_ar, eff_od, eff_hp) = (
+        m_cs,
+        rate_adjusted_ar(m_ar, mod_rate),
+        rate_adjusted_od(m_od, mod_rate),
+        m_hp,
+    );
 
     // External callers (e.g. osu! API metadata in studio configs) often pass
     // raw unmodded beatmap stats (or 0.0 when unavailable). If an override is
-    // <= 0 or matches the unmodified base value while active mods actually
-    // alter that stat, use the mod-adjusted effective value instead.
+    // 0.0 on a non-zero base stat, or matches the unmodified base value while
+    // active mods actually alter that stat, use the mod-adjusted effective value.
     let resolve_stat = |ovr: Option<f64>, b: f64, eff: f64| -> f64 {
         match ovr {
-            Some(v) if v.is_finite() && v > 0.0 => {
+            Some(v) if v.is_finite() && (v != 0.0 || b == 0.0) => {
                 if (v - b).abs() < 0.05 && (eff - b).abs() > 0.05 {
                     eff
                 } else {
@@ -579,9 +613,9 @@ fn resolve_spec_chips(
         };
         chips.push(SpecChip {
             label,
-            display: format!("{cur:.1}"),
-            width_ref_a: format!("{b_val:.1}"),
-            width_ref_b: format!("{target:.1}"),
+            display: fmt_one_decimal(cur),
+            width_ref_a: fmt_one_decimal(b_val),
+            width_ref_b: fmt_one_decimal(target),
             trend,
             progress,
             pulse,
@@ -592,11 +626,16 @@ fn resolve_spec_chips(
     let (bpm_base_resolved, eff_bpm) = match spec.bpm.filter(|v| v.is_finite() && *v > 0.0) {
         Some(v) => {
             if (mod_rate - 1.0).abs() > 0.01 {
-                let b = base_bpm.unwrap_or(v);
-                if (v - b).abs() < 1.5 {
-                    (v, Some(v * mod_rate))
+                if let Some(b) = base_bpm.filter(|&b| b > 0.0) {
+                    let expected_mod = b * mod_rate;
+                    if (v - b).abs() <= (v - expected_mod).abs() {
+                        // Caller passed raw unmodded API BPM: scale by mod_rate.
+                        (v, Some(v * mod_rate))
+                    } else {
+                        (b, Some(v))
+                    }
                 } else {
-                    (b, Some(v))
+                    (v, Some(v * mod_rate))
                 }
             } else {
                 // Rate is 1.0 (NoMod / HR / HD / EZ / FL): BPM never changes.
@@ -2570,5 +2609,106 @@ SliderTickRate:1
         assert_eq!(hr_chips[4].display, "122");
         assert_eq!(hr_chips[5].trend, super::StatTrend::Same); // LEN unchanged at 1.0x
         assert_eq!(hr_chips[5].display, "03:10");
+    }
+
+    #[test]
+    fn all_mod_combinations_compute_exact_six_stats_and_trends() {
+        use super::StatTrend::{Higher as H, Lower as L, Same as S};
+
+        let make_game = |cs: f32, ar: f32, od: f32, hp: f32| -> crate::game::GameData {
+            let mut g = minimal_game();
+            g.map_base_difficulty.cs = cs;
+            g.map_base_difficulty.ar = ar;
+            g.map_base_difficulty.od = od;
+            g.map_base_difficulty.hp = hp;
+            g.map_difficulty = g.map_base_difficulty;
+            g.objects.push(g.objects[0].clone());
+            g.objects[1].start_time = 181_000.0;
+            g.objects[1].end_time = 181_000.0; // 180s playable, 120 BPM
+            g
+        };
+
+        let run = |g: &crate::game::GameData, mods: &[&str]| -> (Vec<super::StatTrend>, Vec<String>) {
+            let mut spec = ShowcaseIntro::default();
+            spec.mods = Some(mods.iter().map(|m| (*m).to_string()).collect());
+            let chips = super::resolve_spec_chips(&spec, g, 2.5, true, 1.0);
+            assert_eq!(chips.len(), 6);
+            (
+                chips.iter().map(|c| c.trend).collect(),
+                chips.iter().map(|c| c.display.clone()).collect(),
+            )
+        };
+
+        // 1. Standard map: CS 3.5, AR 8.0, OD 8.0, HP 6.0, 120 BPM, 03:00
+        let g = make_game(3.5, 8.0, 8.0, 6.0);
+        assert_eq!(run(&g, &[]).0, vec![S, S, S, S, S, S]);
+        assert_eq!(
+            run(&g, &["HD", "FL", "NF", "SD", "PF", "SO", "CL", "SV2", "TD", "TC", "BL", "AC", "AL", "SG", "MU", "NS"]).0,
+            vec![S, S, S, S, S, S]
+        );
+        // HR: CS 3.5 * 1.3 = 4.55 -> 4.6 (no f32 4.5499997 truncation!)
+        let (tr, val) = run(&g, &["HR"]);
+        assert_eq!(tr, vec![H, H, H, H, S, S]);
+        assert_eq!(val, vec!["4.6", "10.0", "10.0", "8.4", "120", "03:00"]);
+
+        let (tr, val) = run(&g, &["EZ"]);
+        assert_eq!(tr, vec![L, L, L, L, S, S]);
+        assert_eq!(val, vec!["1.8", "4.0", "4.0", "3.0", "120", "03:00"]);
+
+        for m in ["DT", "NC"] {
+            let (tr, val) = run(&g, &[m]);
+            assert_eq!(tr, vec![S, H, H, S, H, L]);
+            assert_eq!(val, vec!["3.5", "9.7", "9.8", "6.0", "180", "02:00"]);
+        }
+        for m in ["HT", "DC"] {
+            let (tr, val) = run(&g, &[m]);
+            assert_eq!(tr, vec![S, L, L, S, L, H]);
+            assert_eq!(val, vec!["3.5", "6.3", "6.2", "6.0", "90", "04:00"]);
+        }
+
+        // HR + DT / NC: order-independent
+        let (tr1, val1) = run(&g, &["HR", "DT"]);
+        let (tr2, val2) = run(&g, &["NC", "HR"]);
+        assert_eq!(tr1, vec![H, H, H, H, H, L]);
+        assert_eq!(val1, vec!["4.6", "11.0", "11.1", "8.4", "180", "02:00"]);
+        assert_eq!((tr1, val1), (tr2, val2));
+
+        // HR + HT / DC crossing behavior on AR & OD:
+        // base 8.0 -> HR 10 -> HT 9.0 / 8.9 (Higher!)
+        let (tr, val) = run(&g, &["HR", "HT"]);
+        assert_eq!(tr, vec![H, H, H, H, L, H]);
+        assert_eq!(val, vec!["4.6", "9.0", "8.9", "8.4", "90", "04:00"]);
+        // base AR 9.0 -> HR 10 -> HT 9.0 (Same!), base OD 9.5 -> HR 10 -> HT 8.9 (Lower!)
+        let g_hi = make_game(4.0, 9.0, 9.5, 10.0);
+        let (tr, val) = run(&g_hi, &["HR", "DC"]);
+        assert_eq!(tr, vec![H, S, L, S, L, H]); // HP 10 capped -> Same!
+        assert_eq!(val, vec!["5.2", "9.0", "8.9", "10.0", "90", "04:00"]);
+
+        // EZ + DT / NC crossing behavior on AR & OD:
+        // base 8.0 -> EZ 4.0 -> DT 7.1 (Lower!)
+        let (tr, val) = run(&g, &["EZ", "DT"]);
+        assert_eq!(tr, vec![L, L, L, L, H, L]);
+        assert_eq!(val, vec!["1.8", "7.1", "7.1", "3.0", "180", "02:00"]);
+        // base AR 4.0, OD 5.0 -> EZ 2.0/2.5 -> DT 6.1/6.1 (Higher!)
+        let g_lo = make_game(4.0, 4.0, 5.0, 4.0);
+        let (tr, val) = run(&g_lo, &["EZ", "NC"]);
+        assert_eq!(tr, vec![L, H, H, L, H, L]);
+        assert_eq!(val, vec!["2.0", "6.1", "6.1", "2.0", "180", "02:00"]);
+
+        // EZ + HT / DC: negative AR/OD allowed, no "-0.0"
+        let g_low2 = make_game(2.0, 2.0, 2.0, 2.0);
+        let (tr, val) = run(&g_low2, &["EZ", "HT"]);
+        assert_eq!(tr, vec![L, L, L, L, L, H]);
+        assert_eq!(val, vec!["1.0", "-3.0", "-3.1", "1.0", "90", "04:00"]);
+        assert_eq!(super::fmt_one_decimal(-0.02), "0.0");
+
+        // Variable-BPM map with raw API BPM differing by >1.5 from base_dominant_bpm under DT
+        let mut var_bpm = ShowcaseIntro::default();
+        var_bpm.mods = Some(vec!["DT".into()]);
+        var_bpm.bpm = Some(128.0); // base_dominant_bpm is 120.0 (diff = 8.0)
+        let chips = super::resolve_spec_chips(&var_bpm, &g, 2.5, true, 1.0);
+        let bpm_c = chips.iter().find(|c| c.label == "BPM").unwrap();
+        assert_eq!(bpm_c.trend, H);
+        assert_eq!(bpm_c.display, "192"); // 128 * 1.5
     }
 }

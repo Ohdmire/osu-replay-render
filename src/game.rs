@@ -919,14 +919,14 @@ impl GameData {
         self.base_bpm_at(t) * rate
     }
 
-    /// Dominant (longest-duration) unmodified base BPM across the beatmap.
+    /// Dominant (modal longest-total-duration) unmodified base BPM across the beatmap.
     pub fn base_dominant_bpm(&self) -> Option<f64> {
         if self.timing_points.is_empty() {
             return None;
         }
-        let last_end = self.objects.iter().map(|o| o.end_time).fold(0.0_f64, f64::max);
-        let mut best_bl = None;
-        let mut best_dur = -1.0_f64;
+        let first_start = self.objects.first().map(|o| o.start_time).unwrap_or(0.0);
+        let last_end = self.objects.iter().map(|o| o.end_time).fold(first_start, f64::max);
+        let mut buckets: Vec<(f64, f64)> = Vec::new(); // (beat_length, total_dur)
         for (i, tp) in self.timing_points.iter().enumerate() {
             if !tp.beat_length.is_finite() || tp.beat_length <= 0.0 {
                 continue;
@@ -936,13 +936,19 @@ impl GameData {
                 .get(i + 1)
                 .map(|n| n.time)
                 .unwrap_or_else(|| last_end.max(tp.time));
-            let dur = (next_t - tp.time).max(0.0);
-            if best_bl.is_none() || dur > best_dur {
-                best_dur = dur;
-                best_bl = Some(tp.beat_length);
+            let seg_start = tp.time.max(first_start);
+            let seg_end = next_t.min(last_end.max(seg_start));
+            let dur = (seg_end - seg_start).max(0.0);
+            if let Some(entry) = buckets.iter_mut().find(|(bl, _)| (*bl - tp.beat_length).abs() < 0.05) {
+                entry.1 += dur;
+            } else {
+                buckets.push((tp.beat_length, dur));
             }
         }
-        best_bl.map(|bl| 60_000.0 / bl)
+        buckets
+            .into_iter()
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(bl, _)| 60_000.0 / bl)
     }
 
     /// Dominant (longest-duration) effective BPM across the beatmap, scaled by gameplay rate.
