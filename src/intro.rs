@@ -2696,10 +2696,11 @@ SliderTickRate:1
         assert_eq!(val, vec!["2.0", "6.1", "6.1", "2.0", "180", "02:00"]);
 
         // EZ + HT / DC: negative AR/OD allowed, no "-0.0"
+        // AR 2 -> EZ 1 (1680ms) -> HT (2240ms) -> (1800 - 2240)/120 = -3.67 -> -3.7
         let g_low2 = make_game(2.0, 2.0, 2.0, 2.0);
         let (tr, val) = run(&g_low2, &["EZ", "HT"]);
         assert_eq!(tr, vec![L, L, L, L, L, H]);
-        assert_eq!(val, vec!["1.0", "-3.0", "-3.1", "1.0", "90", "04:00"]);
+        assert_eq!(val, vec!["1.0", "-3.7", "-3.1", "1.0", "90", "04:00"]);
         assert_eq!(super::fmt_one_decimal(-0.02), "0.0");
 
         // Variable-BPM map with raw API BPM differing by >1.5 from base_dominant_bpm under DT
