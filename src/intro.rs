@@ -788,8 +788,9 @@ fn draw_spec_chip(
 /// The beatmap background fills the whole frame at full brightness using
 /// aspect-preserving cover-fill (never stretched); all information floats on
 /// top as translucent glass:
-/// * top-left: title / artist floating cleanly over a compact top-left scrim;
-/// * top-right: Lazer / Stable watermark;
+/// * top-center: title / artist floating symmetrically along the central axis
+///   over a balanced top scrim;
+/// * top-right: subtle Lazer / Stable watermark;
 /// * wide aspect (`w/h >= 1.55`, e.g. 16:9): bottom single-row layout — player
 ///   hero card | taller centered PP hero card (star rating + difficulty + PP +
 ///   ACC/Combo) | rank + miss/slider-break card;
@@ -890,27 +891,9 @@ fn draw_cover_poster(
             Blend::Alpha,
         );
     };
-    let top_a = 0.48 + 0.22 * bright;
-    grad(list, 0.0, 125.0 * u, top_a, top_a * 0.50);
-    grad(list, 125.0 * u, 265.0 * u, top_a * 0.50, 0.0);
-    // Title corner: horizontal falloff behind the top-left title/artist block
-    // (fades out both rightward and downward so the art stays visible).
-    {
-        let xa = sw * 0.58;
-        let ya = 175.0 * u;
-        let yb = 310.0 * u;
-        let a = 0.40 + 0.20 * bright;
-        list.quad_gradient(
-            &[[0.0, 0.0], [xa, 0.0], [xa, ya], [0.0, ya]],
-            [ink.opacity(a), ink.opacity(0.0), ink.opacity(0.0), ink.opacity(a)],
-            Blend::Alpha,
-        );
-        list.quad_gradient(
-            &[[0.0, ya], [xa, ya], [xa * 0.6, yb], [0.0, yb]],
-            [ink.opacity(a), ink.opacity(0.0), ink.opacity(0.0), ink.opacity(0.0)],
-            Blend::Alpha,
-        );
-    }
+    let top_a = 0.58 + 0.24 * bright;
+    grad(list, 0.0, 120.0 * u, top_a, top_a * 0.52);
+    grad(list, 120.0 * u, 250.0 * u, top_a * 0.52, 0.0);
     let bot_a = 0.70 + 0.18 * bright_bot;
     if compact_aspect {
         grad(list, sh * 0.48, sh * 0.76, 0.0, bot_a * 0.48);
@@ -920,30 +903,61 @@ fn draw_cover_poster(
         grad(list, sh * 0.66, sh, bot_a * 0.55, bot_a);
     }
 
-    // ---- 3. Top-left: title & artist ----
+    // ---- 3. Top-center: title & artist + Top-right: subtle client watermark ----
     let a_top = anim(0.05, 0.50) * exit_a;
     let top_dy = slide(0.05, 0.55, -24.0 * s);
     if a_top > 0.002 {
-        list.global_alpha = prev_alpha * a_top;
-        let max_w = (sw * 0.68 - x0).max(300.0 * s);
-        let (title_s, title_sz) = fit_text_ellipsis(assets.bold, d.title, 78.0 * s, 42.0 * s, max_w);
-        let title_cy = margin + title_sz * 0.50 + top_dy;
-        draw_ink_left(list, assets, assets.bold, true, &title_s, x0 - 2.0 * s, title_cy, title_sz, Colour::WHITE, Some((Colour::from_hex(0x000000).opacity(0.80), [0.0, 3.5 * s])));
-        let (artist_s, artist_sz) = fit_text_ellipsis(assets.semibold, d.artist, 32.0 * s, 20.0 * s, max_w);
-        let artist_cy = title_cy + title_sz * 0.52 + 28.0 * s;
-        draw_ink_left(list, assets, assets.semibold, false, &artist_s, x0, artist_cy, artist_sz, Colour::from_hex(0xDCEBFF), shadow_txt);
-    }
+        let wm_sz = 48.0 * s;
+        let (wm_w, wm_a, wm_b) = ttf_measure(assets.bold, d.mode_text, wm_sz, 0.0);
+        let wm_h = (wm_b - wm_a).max(0.0);
 
-    // ---- 4. Top-right: client watermark ----
-    if a_top > 0.002 {
-        list.global_alpha = prev_alpha * a_top * 0.80;
+        // Centered Title & Artist along the vertical axis matching the PP hero card
+        list.global_alpha = prev_alpha * a_top;
+        let max_w = (sw - 2.0 * (margin + wm_w + 34.0 * s)).max(sw * 0.52);
+        let title_max = if compact_aspect { 72.0 * s } else { 78.0 * s };
+        let (title_s, title_sz) = fit_text_ellipsis(assets.bold, d.title, title_max, 38.0 * s, max_w);
+        let title_cy = margin + title_sz * 0.48 + top_dy;
+        draw_ink_centered(
+            list,
+            assets,
+            assets.bold,
+            true,
+            &title_s,
+            [sw * 0.5, title_cy],
+            title_sz,
+            Colour::WHITE,
+            Some((Colour::from_hex(0x000000).opacity(0.85), [0.0, 3.5 * s])),
+        );
+        let artist_max = if compact_aspect { 29.0 * s } else { 31.0 * s };
+        let (artist_s, artist_sz) = fit_text_ellipsis(assets.semibold, d.artist, artist_max, 18.0 * s, max_w);
+        let artist_cy = title_cy + title_sz * 0.52 + 26.0 * s;
+        draw_ink_centered(
+            list,
+            assets,
+            assets.semibold,
+            false,
+            &artist_s,
+            [sw * 0.5, artist_cy],
+            artist_sz,
+            Colour::from_hex(0xDCEBFF),
+            shadow_txt,
+        );
+
+        // Top-right subtle client watermark
+        list.global_alpha = prev_alpha * a_top * 0.72;
         let wm_col = if d.is_stable { Colour::from_hex(0xFFF2C6) } else { Colour::from_hex(0xFFE0F0) };
-        let wm_sz = 64.0 * s;
-        let wm_h = {
-            let (_, a, b) = ttf_measure(assets.bold, d.mode_text, wm_sz, 0.0);
-            (b - a).max(0.0)
-        };
-        draw_ink_right(list, assets, assets.bold, true, d.mode_text, x1, margin + wm_h * 0.5 + top_dy, wm_sz, wm_col.opacity(0.85), Some((Colour::from_hex(0x000000).opacity(0.55), [0.0, 3.0 * s])));
+        draw_ink_right(
+            list,
+            assets,
+            assets.bold,
+            true,
+            d.mode_text,
+            x1,
+            margin + wm_h * 0.5 + top_dy,
+            wm_sz,
+            wm_col.opacity(0.85),
+            Some((Colour::from_hex(0x000000).opacity(0.55), [0.0, 2.5 * s])),
+        );
     }
 
     // ---- 5. Card cluster geometry (wide 1-row vs 4:3 2-tier pyramid) ----
