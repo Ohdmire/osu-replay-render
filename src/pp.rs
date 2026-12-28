@@ -161,6 +161,20 @@ pub fn calculate_with_lazer_mods(
     lazer_mods: &crate::game::LazerMods,
     engine: &Engine,
 ) -> Option<PpData> {
+    calculate_with_lazer_mods_and_legacy_score(map_bytes, mods_bits, classic, lazer_mods, None, engine)
+}
+
+/// [`calculate_with_lazer_mods`] with optional classic ScoreV1 `legacy_total_score`
+/// (from the `.osr` header) used by the final PP calculation to estimate sliderbreaks
+/// instead of falling back to the combo-only miss formula.
+pub fn calculate_with_lazer_mods_and_legacy_score(
+    map_bytes: &[u8],
+    mods_bits: u32,
+    classic: bool,
+    lazer_mods: &crate::game::LazerMods,
+    legacy_total_score: Option<u32>,
+    engine: &Engine,
+) -> Option<PpData> {
     let map = rosu_pp::Beatmap::from_bytes(map_bytes).ok()?;
     map.check_suspicion().ok()?;
 
@@ -224,7 +238,7 @@ pub fn calculate_with_lazer_mods(
     };
     let max_pp = rosu_pp::osu::OsuPerformance::new(attrs.clone())
         .lazer(!classic)
-        .mods(rosu_mods)
+        .mods(rosu_mods.clone())
         .calculate()
         .ok()?;
     let breakdown_max = PpBreakdown::of(&max_pp);
@@ -309,8 +323,29 @@ pub fn calculate_with_lazer_mods(
         }
     }
 
-    let pp = events.last().map(|&(_, pp)| pp).unwrap_or(0.0);
-    let breakdown = last_attrs.as_ref().map(PpBreakdown::of).unwrap_or_default();
+    let mut pp = events.last().map(|&(_, pp)| pp).unwrap_or(0.0);
+    let mut breakdown = last_attrs.as_ref().map(PpBreakdown::of).unwrap_or_default();
+    if classic {
+        if let Some(score) = legacy_total_score {
+            let mut final_state = state.clone();
+            final_state.legacy_total_score = Some(score);
+            if let Ok(final_attrs) = rosu_pp::osu::OsuPerformance::new(attrs.clone())
+                .lazer(false)
+                .mods(rosu_mods)
+                .state(final_state)
+                .calculate()
+            {
+                pp = final_attrs.pp;
+                breakdown = PpBreakdown::of(&final_attrs);
+                if let Some(last) = events.last_mut() {
+                    last.1 = pp;
+                } else {
+                    let t = engine.timeline.last().map(|e| e.time).unwrap_or(0.0);
+                    events.push((t, pp));
+                }
+            }
+        }
+    }
 
     Some(PpData { pp, pp_max: max_pp, stars: attrs.stars, breakdown, breakdown_max, strain_aim_pts, strain_speed_pts, strain_reading_pts, events })
 }
@@ -429,5 +464,71 @@ SliderTickRate:1
             &engine,
         ).unwrap();
         assert!((dc.pp_max - ht.pp_max).abs() < 1e-6, "expected DC max PP ({}) == HT max PP ({})", dc.pp_max, ht.pp_max);
+    }
+
+    #[test]
+    fn classic_legacy_total_score_overrides_combo_miss_estimation() {
+        let osu = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,300,4,1,0,100,1,0
+
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+200,100,1200,1,0,0:0:0:0:
+300,100,1400,2,0,L|420:100,1,120
+420,200,2000,1,0,0:0:0:0:
+300,200,2200,1,0,0:0:0:0:
+200,200,2400,1,0,0:0:0:0:
+";
+        let map = beatmap::decode(osu).unwrap();
+        let mods = Mods::from_legacy(0, true).unwrap();
+        let diff = process::apply_difficulty_mods(map.difficulty, mods.hard_rock, mods.easy);
+        let processed = process::process(&map, diff, true, mods.hard_rock);
+        let mut frames = crate::autoplay::AutoGenerator::with_rate(&processed.objects, diff.ar as f64, mods.rate).generate();
+        // Drop input around object 3 (middle circle) so max_combo drops in half with 1 miss.
+        frames.retain(|f| !(1950.0..=2050.0).contains(&f.time));
+        let mut engine = Engine::new(processed, &mods);
+        engine.run(&frames);
+
+        let high_score = 999_999u32;
+        let with_legacy = calculate_with_lazer_mods_and_legacy_score(
+            osu.as_bytes(),
+            0,
+            true,
+            &crate::game::LazerMods::default(),
+            Some(high_score),
+            &engine,
+        )
+        .unwrap();
+
+        let rosu_map = rosu_pp::Beatmap::from_bytes(osu.as_bytes()).unwrap();
+        let mut expected_state = rosu_pp::osu::OsuScoreState::new();
+        for e in &engine.timeline {
+            if e.label != "smax" && !e.label.starts_with("stick") {
+                fold(&e.label, e.result, true, &mut expected_state);
+            }
+        }
+        expected_state.max_combo = engine.score.highest_combo.max(0) as u32;
+        expected_state.legacy_total_score = Some(high_score);
+        let expected = rosu_pp::osu::OsuPerformance::new(&rosu_map)
+            .lazer(false)
+            .state(expected_state)
+            .calculate()
+            .unwrap();
+        assert!((with_legacy.pp - expected.pp).abs() < 1e-6, "got {} expected {}", with_legacy.pp, expected.pp);
+        assert_eq!(with_legacy.events.last().map(|e| e.1), Some(with_legacy.pp));
     }
 }

@@ -1145,7 +1145,19 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
         }
     }
     if with_pp {
-        if let Some(pp) = crate::pp::calculate_with_lazer_mods(content.as_bytes(), effective_bits, classic, &data.lazer_mods, &engine) {
+        let legacy_total_score = if classic && rep.header.total_score > 0 {
+            Some(rep.header.total_score as u32)
+        } else {
+            None
+        };
+        if let Some(pp) = crate::pp::calculate_with_lazer_mods_and_legacy_score(
+            content.as_bytes(),
+            effective_bits,
+            classic,
+            &data.lazer_mods,
+            legacy_total_score,
+            &engine,
+        ) {
             data.pp = pp.pp;
             data.pp_max = pp.pp_max;
             data.pp_events = pp.events;

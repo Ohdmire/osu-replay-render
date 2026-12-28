@@ -1726,13 +1726,28 @@ fn main() {
         NsMode::On => game.lazer_mods.no_scope = true,
         NsMode::Off => game.lazer_mods.no_scope = false,
     }
+    let (mut c300, mut c100, mut c50, mut cmiss) = (0i32, 0i32, 0i32, 0i32);
+    for &(res, count) in &game.final_statistics {
+        match res {
+            osu_replay_judge::score::HitResult::Great => c300 += count,
+            osu_replay_judge::score::HitResult::Ok => c100 += count,
+            osu_replay_judge::score::HitResult::Meh => c50 += count,
+            osu_replay_judge::score::HitResult::Miss => cmiss += count,
+            _ => {}
+        }
+    }
     eprintln!(
-        "player: {} | objects: {} | snapshots: {} | final score: {} (max combo {}) | pp: {} / {} max | stars: {}",
+        "player: {} | objects: {} | snapshots: {} | final score: {} (max combo {}) | counts: 300={} 100={} 50={} miss={} | acc: {:.2}% | pp: {} / {} max | stars: {}",
         game.player,
         game.objects.len(),
         game.snapshots.len(),
         game.final_score,
         game.final_max_combo,
+        c300,
+        c100,
+        c50,
+        cmiss,
+        game.final_accuracy * 100.0,
         if game.pp.is_nan() { "-".to_string() } else { format!("{:.2}", game.pp) },
         if game.pp_max.is_nan() { "-".to_string() } else { format!("{:.2}", game.pp_max) },
         if game.stars.is_nan() { "-".to_string() } else { format!("{:.2}", game.stars) },
