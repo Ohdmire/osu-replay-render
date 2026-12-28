@@ -1946,7 +1946,7 @@ pub fn build(
         final_score: engine.score.total_score(),
         final_classic_score: engine.score.classic_display_score(),
         final_max_combo: engine.score.highest_combo,
-        final_accuracy: engine.score.accuracy(),
+        final_accuracy: engine.display_accuracy(),
         final_statistics: engine.score.statistics.clone(),
         final_maximum_statistics: engine.score.maximum_statistics.clone(),
         // `ScoreInfo.GetMaximumAchievableCombo`: the sum of the maximum
