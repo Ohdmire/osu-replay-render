@@ -1080,6 +1080,25 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     let breaks = processed.breaks.clone();
 
     let mut engine = Engine::new(processed, &mods);
+    if !classic {
+        // `OsuScoreMultiplierCalculatorV2.cs:34-52`: apply TC/BL inside the
+        // engine before simulation so both `total_score` and `classic_score`
+        // use a single `round_to_even` pass without post-hoc re-rounding:
+        // - Combination<HD, BL> = 1.24 (replaces HD's 1.04)
+        // - Combination<TC, BL> = 1.24 (does not stack with TC's 1.02)
+        // - Single<BL> = 1.24
+        // - Single<TC> = 1.02
+        let total_mult = if lazer_mods.blinds {
+            let mut without_hd = mods.clone();
+            without_hd.hidden = false;
+            without_hd.score_multiplier_v2() * 1.24
+        } else if lazer_mods.traceable {
+            mods.score_multiplier_v2() * 1.02
+        } else {
+            mods.score_multiplier_v2()
+        };
+        engine.set_score_multiplier(total_mult);
+    }
     engine.set_base_difficulty(map.difficulty.hp, map.difficulty.od, map.difficulty.cs);
     engine.set_legacy_replay_version(rep.header.version);
     engine.run(&rep.frames);
@@ -1126,29 +1145,9 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     data.letterbox_in_breaks = map.general.letterbox_in_breaks.unwrap_or(false);
     data.preview_time = map.general.preview_time;
     data.sample_data = std::mem::take(&mut map.sample_data);
+    align_sample_data(&mut data.sample_data, engine.objects());
     data.traceable = traceable;
     data.lazer_mods = lazer_mods;
-    // `OsuScoreMultiplierCalculatorV2.cs:34-52`:
-    // - Combination<HD, BL> = 1.24 (replaces HD's 1.04)
-    // - Combination<TC, BL> = 1.24 (does not stack with TC's 1.02)
-    // - Single<BL> = 1.24
-    // - Single<TC> = 1.02
-    let extra_mult: f64 = if data.lazer_mods.blinds {
-        if data.mods.hidden { 1.24 / 1.04 } else { 1.24 }
-    } else if data.lazer_mods.traceable {
-        1.02
-    } else {
-        1.0
-    };
-    if (extra_mult - 1.0).abs() > 1e-9 {
-        data.final_score = (data.final_score as f64 * extra_mult).round() as i64;
-        for ev in &mut data.events {
-            ev.score = (ev.score as f64 * extra_mult).round() as i64;
-        }
-        for ev in &mut data.score_events {
-            ev.score = (ev.score as f64 * extra_mult).round() as i64;
-        }
-    }
     if with_pp {
         let legacy_total_score = if classic && rep.header.total_score > 0 {
             Some(rep.header.total_score as u32)
@@ -1408,6 +1407,7 @@ pub fn load_autoplay_content(osu_text: &str, mods_bits: u32, hidden: bool, with_
     data.letterbox_in_breaks = map.general.letterbox_in_breaks.unwrap_or(false);
     data.preview_time = map.general.preview_time;
     data.sample_data = std::mem::take(&mut map.sample_data);
+    align_sample_data(&mut data.sample_data, engine.objects());
     // HD 视觉(纯装饰:不改判定/PP;mod 位与宿主开关取或)
     data.hidden = hidden || mods.hidden;
     if with_pp {
@@ -3783,4 +3783,58 @@ SliderTickRate:1
         assert!((muted_volume_at(&game, 1500.0) - 0.5).abs() < 1e-6);
         assert!((muted_volume_at(&game, 2500.0) - 1.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn oversized_slider_drop_keeps_sample_data_aligned_with_game_objects() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,100,1000,1,2,0:0:0:0:
+150,100,1500,2,8,L|250:100,1,200000,0|0,0:0|0:0,0:0:0:0:
+200,100,2000,1,4,0:0:0:0:
+300,100,2500,1,8,0:0:0:0:
+";
+        let game = load_autoplay_content(map, 0, false, false).unwrap();
+        assert_eq!(game.objects.len(), 3);
+        assert_eq!(game.sample_data.objects.len(), 3);
+        let sounds: Vec<u8> = game.sample_data.objects.iter().map(|s| s.sound_type).collect();
+        assert_eq!(sounds, vec![2, 4, 8]);
+        let events = crate::hitsound::collect_events(&game, &game.sample_data);
+        assert!(!events.is_empty());
+    }
+}
+
+/// Filters `sample_data.objects` using `ProcObject::source_index` when
+/// `process()` drops oversized sliders (`expected_distance > 131_072.0`),
+/// keeping `game.objects.iter().zip(&sample_data.objects)` strictly 1:1.
+fn align_sample_data(
+    sample_data: &mut osu_parse::samples::SampleData,
+    engine_objects: &[ProcObject],
+) {
+    if sample_data.objects.len() == engine_objects.len() {
+        return;
+    }
+    let keep: std::collections::HashSet<usize> =
+        engine_objects.iter().map(|o| o.source_index).collect();
+    let mut idx = 0usize;
+    sample_data.objects.retain(|_| {
+        let kept = keep.contains(&idx);
+        idx += 1;
+        kept
+    });
 }
