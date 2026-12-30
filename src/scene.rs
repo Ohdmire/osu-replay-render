@@ -3896,8 +3896,19 @@ impl SceneState {
         let complete = anim.complete_at.is_some_and(|ct| t >= ct);
 
         let rotations = ((frame.total_rotation / 360.0) as f64).floor() as i64;
-        let bonus = 50 * (rotations - obj.spins_required as i64 - 2)
-            .clamp(0, obj.maximum_bonus_spins);
+        let bonus = if game.classic {
+            // Stable awards uncapped +1000 per completed bonus half-spin pair
+            // (`HitResult::LargeBonus` emitted in `game.spinner_ticks`).
+            let bonus_ticks = game
+                .spinner_ticks
+                .iter()
+                .filter(|&&(oi, tt, large)| oi == obj.index && large && tt <= t)
+                .count() as i64;
+            1000 * bonus_ticks
+        } else {
+            50 * (rotations - obj.spins_required as i64 - 2)
+                .clamp(0, obj.maximum_bonus_spins)
+        };
         // First draw after creation / a seek: re-arm from the snapshot at
         // THIS time. A backward seek must put `whole_bonus_spins` (and the
         // displayed score) back to the values of the target time, otherwise
@@ -3989,7 +4000,9 @@ impl SceneState {
         // score. Once the counter reads MAX the number stops changing,
         // but every further whole revolution still restarts the scale,
         // the pink flash and the fade (`BindValueChanged` fires again).
-        let is_max = obj.maximum_bonus_spins > 0 && bonus >= 50 * obj.maximum_bonus_spins;
+        let is_max = !game.classic
+            && obj.maximum_bonus_spins > 0
+            && bonus >= 50 * obj.maximum_bonus_spins;
         let replay = is_max && rotations > anim.whole_bonus_spins;
         if bonus != anim.bonus_score || replay {
             anim.bonus_score = bonus;
