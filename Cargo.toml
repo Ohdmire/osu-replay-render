@@ -1,6 +1,6 @@
 [package]
 name = "osu_replay_render"
-version = "0.15.17"
+version = "0.15.18"
 edition = "2024"
 license = "MIT"
 
@@ -10,7 +10,7 @@ default = []
 upscale = ["osu-storyboard-render/upscale"]
 
 [dependencies]
-osu_replay_judge = "0.3.11"
+osu_replay_judge = "0.3.12"
 # Shared .osu/.osb/.osr parsing (same version osu_replay_judge uses).
 osu-parse = "0.2.8"
 rosu-pp = { git = "https://github.com/Apeuriox/rosu-pp.git", branch = "pp-rework-202607" }

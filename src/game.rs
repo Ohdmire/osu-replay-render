@@ -1077,6 +1077,8 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     let breaks = processed.breaks.clone();
 
     let mut engine = Engine::new(processed, &mods);
+    engine.set_base_difficulty(map.difficulty.hp, map.difficulty.od, map.difficulty.cs);
+    engine.set_legacy_replay_version(rep.header.version);
     engine.run(&rep.frames);
 
     let is_rx = mods.relax;
@@ -1375,6 +1377,7 @@ pub fn load_autoplay_content(osu_text: &str, mods_bits: u32, hidden: bool, with_
     let breaks = processed.breaks.clone();
 
     let mut engine = Engine::new(processed, &mods);
+    engine.set_base_difficulty(map.difficulty.hp, map.difficulty.od, map.difficulty.cs);
     engine.run(&frames);
 
     let mut data = build(mods.clone(), classic, map.combo_colours, map.custom_colours.clone(), MapMeta::from_metadata(&map.metadata), &engine)?;
