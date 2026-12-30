@@ -1546,14 +1546,17 @@ dependencies = [
 
 [[package]]
 name = "osu-parse"
-version = "0.3.0"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b6b6522f4de0f4c435710270993cc5a1912d452e5a833dda85b697a363e5a46"
 dependencies = [
  "lzma-rs",
 ]
 
 [[package]]
 name = "osu-storyboard-render"
-version = "0.2.0"
+version = "0.3.0"
+source = "git+https://github.com/Ohdmire/osu-storyboard-render.git#326e19c594a168ccb7da683943d7de566f6a930d"
 dependencies = [
  "anime4k-wgpu",
  "anyhow",

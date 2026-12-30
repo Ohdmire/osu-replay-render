@@ -12,7 +12,7 @@ upscale = ["osu-storyboard-render/upscale"]
 [dependencies]
 osu_replay_judge = "0.3.13"
 # Shared .osu/.osb/.osr parsing (same version osu_replay_judge uses).
-osu-parse = "0.3.0"
+osu-parse = "0.3.1"
 rosu-pp = { git = "https://github.com/Apeuriox/rosu-pp.git", branch = "pp-rework-202607" }
 # Beatmap storyboard layer (.osu Events + shared .osb) — same checkout as
 # the standalone renderer, library target only (no winit/zip on Android).
@@ -45,10 +45,3 @@ path = "src/main.rs"
 [dev-dependencies]
 # 独立预览窗口原型(Wayland/X11/Windows 原生 surface 直通,examples/player_window.rs)
 winit = "0.30"
-
-# 本地联调补丁（验证 osu-parse / osu-storyboard-render 的 Video 变换与无遮罩改动）
-[patch.crates-io]
-osu-parse = { path = "../osu-parse" }
-
-[patch."https://github.com/Ohdmire/osu-storyboard-render.git"]
-osu-storyboard-render = { path = "../osu-storyboard-render" }
