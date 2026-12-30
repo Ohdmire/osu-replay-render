@@ -321,6 +321,9 @@ fn resolve_cover_data<'a>(spec: &'a ShowcaseIntro, game: &'a GameData) -> CoverD
         Some(a) => a,
         None => game.final_accuracy * 100.0,
     };
+    let count_300 = spec.count_300.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Great));
+    let count_100 = spec.count_100.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Ok));
+    let count_50 = spec.count_50.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Meh));
     let misses = spec.misses.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Miss));
     let mod_chips: Vec<ModChip> = match &spec.mods {
         Some(list_s) => {
@@ -330,14 +333,24 @@ fn resolve_cover_data<'a>(spec: &'a ShowcaseIntro, game: &'a GameData) -> CoverD
         None => active_mods_full(&game.mods, &game.lazer_mods),
     };
     let silver = mod_chips.iter().any(|c| matches!(c.acronym, "HD" | "FL"));
-    let rank = spec
-        .rank
-        .unwrap_or_else(|| Rank::from_score((acc_pct / 100.0).clamp(0.0, 1.0), misses as i64, silver));
     let client_label = spec
         .client_mode
         .as_deref()
         .unwrap_or(if game.classic { "STABLE" } else { "LAZER" });
     let is_stable = client_label.eq_ignore_ascii_case("STABLE");
+    let rank = spec.rank.unwrap_or_else(|| {
+        if is_stable {
+            Rank::from_stable_score(
+                count_300 as i64,
+                count_100 as i64,
+                count_50 as i64,
+                misses as i64,
+                silver,
+            )
+        } else {
+            Rank::from_score((acc_pct / 100.0).clamp(0.0, 1.0), misses as i64, silver)
+        }
+    });
     let mode_text = if is_stable {
         "Stable"
     } else if client_label.eq_ignore_ascii_case("LAZER") {
@@ -356,9 +369,9 @@ fn resolve_cover_data<'a>(spec: &'a ShowcaseIntro, game: &'a GameData) -> CoverD
         acc_pct,
         max_combo: spec.max_combo.unwrap_or(game.final_max_combo),
         map_max_combo: spec.map_max_combo.unwrap_or(game.max_combo_achievable),
-        count_300: spec.count_300.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Great)),
-        count_100: spec.count_100.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Ok)),
-        count_50: spec.count_50.unwrap_or_else(|| stat_count(&game.final_statistics, HitResult::Meh)),
+        count_300,
+        count_100,
+        count_50,
         misses,
         slider_breaks: spec
             .slider_breaks
@@ -1475,14 +1488,24 @@ pub fn draw_intro(
         None => active_mods_full(&game.mods, &game.lazer_mods),
     };
     let silver = mod_chips.iter().any(|c| matches!(c.acronym, "HD" | "FL"));
-    let rank = spec
-        .rank
-        .unwrap_or_else(|| Rank::from_score((acc_pct / 100.0).clamp(0.0, 1.0), misses as i64, silver));
     let client_label = spec
         .client_mode
         .as_deref()
         .unwrap_or(if game.classic { "STABLE" } else { "LAZER" });
     let is_stable = client_label.eq_ignore_ascii_case("STABLE");
+    let rank = spec.rank.unwrap_or_else(|| {
+        if is_stable {
+            Rank::from_stable_score(
+                count_300 as i64,
+                count_100 as i64,
+                count_50 as i64,
+                misses as i64,
+                silver,
+            )
+        } else {
+            Rank::from_score((acc_pct / 100.0).clamp(0.0, 1.0), misses as i64, silver)
+        }
+    });
     let mode_text = if is_stable {
         "Stable"
     } else if client_label.eq_ignore_ascii_case("LAZER") {

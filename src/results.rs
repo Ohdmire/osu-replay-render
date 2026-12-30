@@ -177,6 +177,65 @@ impl Rank {
         }
         rank
     }
+
+    /// osu!stable (classic osu!standard) grade rules based on 300/50/miss
+    /// ratios over `great + ok + meh + misses`.
+    ///
+    /// - `SS`/`X`: 100% 300s (also returned when `total == 0`)
+    /// - `S`: >90% 300s, <=1% 50s, and 0 misses
+    /// - `A`: (>80% 300s and 0 misses) or >90% 300s
+    /// - `B`: (>70% 300s and 0 misses) or >80% 300s
+    /// - `C`: >60% 300s
+    /// - `D`: otherwise
+    ///
+    /// Uses `i128` cross-multiplication to avoid floating-point rounding drift
+    /// at exact ratio boundaries. Silver variants (`XH`/`SH`) apply when
+    /// Hidden or Flashlight is active.
+    pub fn from_stable_score(great: i64, ok: i64, meh: i64, misses: i64, silver: bool) -> Rank {
+        let g = great.max(0) as i128;
+        let o = ok.max(0) as i128;
+        let m = meh.max(0) as i128;
+        let miss = misses.max(0) as i128;
+        let total = g + o + m + miss;
+
+        let mut rank = if total == 0 || g == total {
+            Rank::X
+        } else if g * 10 > total * 9 && m * 100 <= total && miss == 0 {
+            Rank::S
+        } else if (g * 10 > total * 8 && miss == 0) || g * 10 > total * 9 {
+            Rank::A
+        } else if (g * 10 > total * 7 && miss == 0) || g * 10 > total * 8 {
+            Rank::B
+        } else if g * 10 > total * 6 {
+            Rank::C
+        } else {
+            Rank::D
+        };
+
+        if silver {
+            rank = match rank {
+                Rank::X => Rank::XH,
+                Rank::S => Rank::SH,
+                other => other,
+            };
+        }
+        rank
+    }
+
+    /// Compute the grade for a loaded replay using osu!stable rules when
+    /// `game.classic` is true, and osu!lazer accuracy-based rules otherwise.
+    pub fn for_game(game: &GameData) -> Rank {
+        let great = stat_count(&game.final_statistics, HitResult::Great) as i64;
+        let ok = stat_count(&game.final_statistics, HitResult::Ok) as i64;
+        let meh = stat_count(&game.final_statistics, HitResult::Meh) as i64;
+        let misses = stat_count(&game.final_statistics, HitResult::Miss) as i64;
+        let silver = game.mods.hidden || game.mods.flashlight;
+        if game.classic {
+            Rank::from_stable_score(great, ok, meh, misses, silver)
+        } else {
+            Rank::from_score(game.final_accuracy, misses, silver)
+        }
+    }
 }
 
 /// `OsuColour.ForHitResult` (the statistic header colours).
@@ -892,9 +951,8 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
     let cw = m.screen_w / s; // canvas width in virtual units (1365.33 at 16:9)
     let px = |v: [f32; 2]| -> [f32; 2] { [v[0] * s, v[1] * s] };
     // Score values.
-    let misses = stat_count(&game.final_statistics, HitResult::Miss) as i64;
     let silver = game.mods.hidden || game.mods.flashlight;
-    let rank = Rank::from_score(game.final_accuracy, misses, silver);
+    let rank = Rank::for_game(game);
     let failed_s = game.final_accuracy >= ACC_S && rank == Rank::A;
     let score = if view.classic_score { game.final_classic_score } else { game.final_score };
 
@@ -2816,8 +2874,7 @@ pub fn draw_stable(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut D
     let big_h = 20.0 * score_scale * K;
     let small_h = 17.0 * score_scale * K;
     let misses = stat_count(&game.final_statistics, HitResult::Miss) as i64;
-    let silver = game.mods.hidden || game.mods.flashlight;
-    let rank = Rank::from_score(game.final_accuracy, misses, silver);
+    let rank = Rank::for_game(game);
     let score = if view.classic_score { game.final_classic_score } else { game.final_score };
     let great = stat_count(&game.final_statistics, HitResult::Great);
     let ok = stat_count(&game.final_statistics, HitResult::Ok);
@@ -3282,5 +3339,46 @@ SliderTickRate:1
         assert_eq!(Rank::from_score(0.95, 1, silver), Rank::A);
         assert_eq!(Rank::from_score(1.0, 0, false), Rank::X);
         assert_eq!(Rank::from_score(0.95, 0, false), Rank::S);
+    }
+
+    #[test]
+    fn rank_from_stable_score_follows_classic_ratios_and_boundaries() {
+        use super::Rank;
+
+        // SS / SSH (including empty total == 0).
+        assert_eq!(Rank::from_stable_score(0, 0, 0, 0, false), Rank::X);
+        assert_eq!(Rank::from_stable_score(0, 0, 0, 0, true), Rank::XH);
+        assert_eq!(Rank::from_stable_score(100, 0, 0, 0, false), Rank::X);
+        assert_eq!(Rank::from_stable_score(100, 0, 0, 0, true), Rank::XH);
+
+        // Diverges from lazer: 92x300, 8x100 = 94.67% acc -> stable S, lazer A.
+        let acc_9467 = (92.0 * 300.0 + 8.0 * 100.0) / (100.0 * 300.0);
+        assert_eq!(Rank::from_score(acc_9467, 0, false), Rank::A);
+        assert_eq!(Rank::from_stable_score(92, 8, 0, 0, false), Rank::S);
+        assert_eq!(Rank::from_stable_score(92, 8, 0, 0, true), Rank::SH);
+
+        // Diverges from lazer: 95x300, 3x100, 2x50 = 96.33% acc, 0 miss -> stable A (>1% 50s), lazer S.
+        let acc_9633 = (95.0 * 300.0 + 3.0 * 100.0 + 2.0 * 50.0) / (100.0 * 300.0);
+        assert_eq!(Rank::from_score(acc_9633, 0, false), Rank::S);
+        assert_eq!(Rank::from_stable_score(95, 3, 2, 0, false), Rank::A);
+
+        // Exact boundary checks.
+        assert_eq!(Rank::from_stable_score(90, 10, 0, 0, false), Rank::A); // == 90% 300s is not S
+        assert_eq!(Rank::from_stable_score(91, 8, 1, 0, false), Rank::S); // == 1% 50s is still S
+        assert_eq!(Rank::from_stable_score(91, 7, 2, 0, false), Rank::A); // > 1% 50s drops to A
+        assert_eq!(Rank::from_stable_score(91, 8, 0, 1, false), Rank::A); // >90% 300s with miss -> A
+        assert_eq!(Rank::from_stable_score(81, 19, 0, 0, false), Rank::A); // >80% 300s, 0 miss -> A
+        assert_eq!(Rank::from_stable_score(80, 20, 0, 0, false), Rank::B); // == 80% 300s, 0 miss -> B
+        assert_eq!(Rank::from_stable_score(81, 18, 0, 1, false), Rank::B); // >80% 300s with miss -> B
+        assert_eq!(Rank::from_stable_score(71, 29, 0, 0, false), Rank::B); // >70% 300s, 0 miss -> B
+        assert_eq!(Rank::from_stable_score(70, 30, 0, 0, false), Rank::C); // == 70% 300s, 0 miss -> C
+        assert_eq!(Rank::from_stable_score(61, 39, 0, 0, false), Rank::C); // >60% 300s -> C
+        assert_eq!(Rank::from_stable_score(60, 40, 0, 0, false), Rank::D); // == 60% 300s -> D
+
+        // Silver does not alter A/B/C/D.
+        assert_eq!(Rank::from_stable_score(91, 8, 0, 1, true), Rank::A);
+        assert_eq!(Rank::from_stable_score(80, 20, 0, 0, true), Rank::B);
+        assert_eq!(Rank::from_stable_score(61, 39, 0, 0, true), Rank::C);
+        assert_eq!(Rank::from_stable_score(60, 40, 0, 0, true), Rank::D);
     }
 }

@@ -2700,18 +2700,26 @@ impl SceneState {
 
         // 4. `BreakInfo` (`CURRENT PROGRESS`, `Accuracy`, `Grade`).
         let mut accuracy = 1.0f64;
+        let mut counts = [0u32; 4];
         for ev in &game.score_events {
             if ev.time > t {
                 break;
             }
             accuracy = ev.accuracy;
+            counts = ev.counts;
         }
-        let misses = game
-            .events
-            .iter()
-            .filter(|e| e.time <= t && e.result == HitResult::Miss)
-            .count() as i64;
-        let rank = crate::results::Rank::from_score(accuracy, misses, game.hidden || game.flashlight);
+        let silver = game.hidden || game.flashlight;
+        let rank = if game.classic {
+            crate::results::Rank::from_stable_score(
+                counts[0] as i64,
+                counts[1] as i64,
+                counts[2] as i64,
+                counts[3] as i64,
+                silver,
+            )
+        } else {
+            crate::results::Rank::from_score(accuracy, counts[3] as i64, silver)
+        };
 
         let info_cx = cx + st.info_x * v;
         let mut cur_y = cy + BREAK_VERTICAL_MARGIN * v;
