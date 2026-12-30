@@ -45,3 +45,10 @@ path = "src/main.rs"
 [dev-dependencies]
 # 独立预览窗口原型(Wayland/X11/Windows 原生 surface 直通,examples/player_window.rs)
 winit = "0.30"
+
+# 本地联调补丁（验证 osu-parse / osu-storyboard-render 的 Video 变换与无遮罩改动）
+[patch.crates-io]
+osu-parse = { path = "../osu-parse" }
+
+[patch."https://github.com/Ohdmire/osu-storyboard-render.git"]
+osu-storyboard-render = { path = "../osu-storyboard-render" }

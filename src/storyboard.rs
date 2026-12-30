@@ -135,85 +135,148 @@ fn resolve_file(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
         })
 }
 
-/// ffprobe 视频流参数:`csv=p=0` 输出形如 `1280,720,2997/100,220.553654`
-/// (宽,高,平均帧率,时长秒;时长缺失时回退 format=duration)。
+/// ffprobe 视频流参数：使用 `-of default=noprint_wrappers=1` 输出 `key=value`，
+/// 避免 `-of csv=p=0` 忽略 `-show_entries` 列序导致的字段错位。
 /// `ffprobe` 为宿主注入的完整路径(danser 发行包/手动路径场景 PATH 里
 /// 没有),None 时退回 PATH。
 #[cfg(not(target_os = "android"))]
 fn probe_video(info: &mut VideoInfo, ffprobe: Option<&std::path::Path>) {
     let bin = ffprobe.unwrap_or_else(|| std::path::Path::new("ffprobe"));
-    let run = |entries: &str| -> Option<String> {
-        let mut cmd = std::process::Command::new(bin);
-        cmd.args(["-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "csv=p=0"])
-            .arg(&info.path);
-        // 后台宿主(壁纸)不起控制台窗口;其余平台/场景无副作用
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let out = cmd.output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,avg_frame_rate,r_frame_rate,duration,color_space,color_range:stream_side_data=rotation:format=duration",
+        "-of",
+        "default=noprint_wrappers=1",
+    ])
+    .arg(&info.path);
+    // 后台宿主(壁纸)不起控制台窗口;其余平台/场景无副作用
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(out) = cmd.output() else { return };
+    if !out.status.success() {
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_ffprobe_kv(&stdout, info);
+}
+
+#[cfg(not(target_os = "android"))]
+fn parse_ffprobe_kv(output: &str, info: &mut VideoInfo) {
+    let parse_rate = |r: &str| match r.split_once('/') {
+        Some((a, b)) => match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+            (Ok(num), Ok(den)) if den > 0.0 => num / den,
+            _ => 0.0,
+        },
+        None => r.trim().parse::<f64>().unwrap_or(0.0),
     };
-    let Some(csv) = run("stream=width,height,avg_frame_rate,duration,color_space,color_range") else { return };
-    let mut parts = csv.split(',');
-    if let (Some(w), Some(h)) = (parts.next().and_then(|v| v.parse().ok()), parts.next().and_then(|v| v.parse().ok())) {
+
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut avg_fps: Option<f64> = None;
+    let mut base_fps: Option<f64> = None;
+    let mut duration_s: Option<f64> = None;
+    let mut color_space: Option<&str> = None;
+    let mut color_range: Option<&str> = None;
+    let mut rotation: Option<f32> = None;
+
+    for raw in output.lines() {
+        let Some((key, val)) = raw.split_once('=') else { continue };
+        let key = key.trim();
+        let val = val.trim();
+        if val.is_empty() || val.eq_ignore_ascii_case("N/A") {
+            continue;
+        }
+        match key {
+            "width" => {
+                if width.is_none() {
+                    width = val.parse().ok();
+                }
+            }
+            "height" => {
+                if height.is_none() {
+                    height = val.parse().ok();
+                }
+            }
+            "avg_frame_rate" => {
+                if avg_fps.is_none() {
+                    avg_fps = Some(parse_rate(val));
+                }
+            }
+            "r_frame_rate" => {
+                if base_fps.is_none() {
+                    base_fps = Some(parse_rate(val));
+                }
+            }
+            "duration" => {
+                if duration_s.is_none() {
+                    duration_s = val.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+                }
+            }
+            "color_space" => {
+                if color_space.is_none() {
+                    color_space = Some(val);
+                }
+            }
+            "color_range" => {
+                if color_range.is_none() {
+                    color_range = Some(val);
+                }
+            }
+            "rotation" => {
+                if rotation.is_none() {
+                    rotation = val.parse::<f32>().ok().filter(|v| v.is_finite());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let (Some(w), Some(h)) = (width, height) {
         info.width = w;
         info.height = h;
     }
-    if let Some(rate) = parts.next() {
-        let parse_rate = |r: &str| match r.split_once('/') {
-            Some((a, b)) if b.parse::<f64>().map_or(false, |b| b > 0.0) => {
-                a.parse::<f64>().unwrap_or(0.0) / b.parse::<f64>().unwrap_or(1.0)
-            }
-            _ => r.parse().unwrap_or(0.0),
-        };
-        let mut fps = parse_rate(rate);
-        // avg_frame_rate 可能为假(无 nb_frames 的容器按 1000fps 报,如
-        // MEMORIA 的 fz.flv):按它推进时间戳(1ms/帧)会令视频"追不上"
-        // 渲染时钟,respawn 循环 -ss 跳到当前时刻 = 视觉上的快进播完。
-        // ≥240fps 或 0 时回退 r_frame_rate(基础流帧率),再不可信给 25。
-        if !(1.0..=240.0).contains(&fps) {
-            let base = run("stream=r_frame_rate").and_then(|v| v.lines().next().map(str::to_string));
-            fps = base.as_deref().map(parse_rate).filter(|v| (1.0..=240.0).contains(v)).unwrap_or(25.0);
-        }
-        info.fps = fps;
+    // avg_frame_rate 可能为假(无 nb_frames 的容器按 1000fps 报,如
+    // MEMORIA 的 fz.flv):≥240fps 或 0 时回退 r_frame_rate,再不可信给 25。
+    if avg_fps.is_some() || base_fps.is_some() {
+        info.fps = avg_fps
+            .filter(|v| (1.0..=240.0).contains(v))
+            .or_else(|| base_fps.filter(|v| (1.0..=240.0).contains(v)))
+            .unwrap_or(25.0);
     }
     // 显示矩阵旋转(手机拍摄视频):ffmpeg rawvideo 输出的帧已按元数据
     // 转置,而 stream width/height 是编码方向尺寸 —— ±90°/±270° 时必须
     // 交换宽高,否则帧按错误尺寸上传纹理,画面错乱变形。
-    if let Some(rot) = run("stream_side_data=rotation")
-        .and_then(|v| v.lines().next().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
-        .and_then(|v| v.parse::<f32>().ok())
-        .map(f32::round)
-    {
-        if (rot as i32).rem_euclid(180) == 90 {
+    if let Some(rot) = rotation {
+        if (rot.round() as i32).rem_euclid(180) == 90 {
             std::mem::swap(&mut info.width, &mut info.height);
         }
     }
-    let secs: Option<f64> = parts.next().and_then(|v| v.parse().ok());
     // 色彩元数据(NV12 GPU 转换用):未知/缺失按 bt601 limited,与
     // ffmpeg swscale 对无标记流的默认一致。
-    if let Some(cs) = parts.next() {
-        info.color_matrix = match cs.trim() {
+    if let Some(cs) = color_space {
+        info.color_matrix = match cs {
             "bt709" => ColorMatrix::Bt709,
             "bt2020nc" | "bt2020c" => ColorMatrix::Bt2020,
             _ => ColorMatrix::Bt601,
         };
     }
-    if let Some(cr) = parts.next() {
-        info.full_range = cr.trim() == "pc";
+    if let Some(cr) = color_range {
+        info.full_range = match cr {
+            "pc" => true,
+            "tv" => false,
+            _ => info.full_range,
+        };
     }
-    let secs = match secs {
-        Some(s) if s > 0.0 => Some(s),
-        // 容器无流级时长时查 format=duration。
-        _ => run("format=duration").and_then(|v| v.parse().ok()),
-    };
-    if let Some(s) = secs {
+    if let Some(s) = duration_s {
         info.duration_ms = s * 1000.0;
     }
 }
@@ -1384,6 +1447,9 @@ impl StoryboardLayer {
         for el in &mut self.compiled.elements {
             el.apply_triggers(events);
         }
+        for v in &mut self.compiled.compiled_videos {
+            v.apply_triggers(events);
+        }
     }
 
     pub fn elements_enabled(&self) -> bool {
@@ -1907,8 +1973,9 @@ impl StoryboardLayer {
     #[cfg(target_os = "android")]
     fn pump_video(&mut self, _t: f64) {}
 
-/// 视频层 draw(lazer `DrawableStoryboardVideo`:居中、Fill 铺满、
-/// 起始 500ms 淡入、结尾前 500ms 淡出;Video 层在 Background 之下)。
+/// 视频层 draw(lazer `DrawableStoryboardVideo`:居中、无遮罩、
+/// 无顶层 `S` 命令时 Fill 铺满，有顶层 `S` 命令时按原始像素尺寸缩放；
+/// 叠加 `V/M/MX/MY/R/C/P(H,V,A)/L/T` 变换与起始/结尾 500ms 淡入淡出)。
     fn video_draw(&self, t: f64) -> Option<Draw> {
         let v = self.video.as_ref()?;
         if self.sb.texture(VIDEO_KEY).is_none() {
@@ -1919,6 +1986,40 @@ impl StoryboardLayer {
             return None;
         }
         let (start, dur) = (v.info.start_ms, v.info.duration_ms);
+        if let Some(cv) = self.compiled.compiled_videos.first() {
+            let st = cv.state_at(t, dur)?;
+            if st.alpha <= 0.0001 {
+                return None;
+            }
+            let draw_scale_x = (if st.flip_h { -st.scale } else { st.scale }) * st.vec_scale_x;
+            let draw_scale_y = (if st.flip_v { -st.scale } else { st.scale }) * st.vec_scale_y;
+            if draw_scale_x == 0.0 || draw_scale_y == 0.0 || !st.x.is_finite() || !st.y.is_finite() {
+                return None;
+            }
+            let base_size = if cv.has_scale_command {
+                [w as f32, h as f32]
+            } else {
+                video_cover_size(w, h, self.width, self.height, self.view_widescreen())
+            };
+            let size = [base_size[0] * draw_scale_x, base_size[1] * draw_scale_y];
+            let pos = [320.0 + st.x, 240.0 + st.y];
+            let dimmed = osu_storyboard_render::osb::timeline::multiply_srgb_gray(st.colour, self.dim);
+            return Some(Draw {
+                texture: VIDEO_KEY.to_string(),
+                additive: st.additive,
+                dim: self.dim,
+                masked: false,
+                instance: GpuInstance {
+                    pos,
+                    size,
+                    anchor: [0.5, 0.5],
+                    rotation: st.rotation,
+                    color: [dimmed[0], dimmed[1], dimmed[2], st.alpha],
+                    flip: [0.0, 0.0],
+                    _pad: [0.0; 3],
+                },
+            });
+        }
         if t < start {
             return None;
         }
@@ -1936,17 +2037,19 @@ impl StoryboardLayer {
         // 覆盖式铺满视口(lazer DrawableStoryboardVideo:RelativeSizeAxes
         // .Both + FillMode.Fill = 等比放大到铺满、超出裁切,居中)。
         let size = video_cover_size(w, h, self.width, self.height, self.view_widescreen());
+        let dimmed = osu_storyboard_render::osb::timeline::multiply_srgb_gray([1.0, 1.0, 1.0], self.dim);
         Some(Draw {
             texture: VIDEO_KEY.to_string(),
             additive: false,
             // 视频随故事板一起吃暗度(lazer 视频层在 dimContent 内)
             dim: self.dim,
+            masked: false,
             instance: GpuInstance {
                 pos: [320.0, 240.0],
                 size,
                 anchor: [0.5, 0.5],
                 rotation: 0.0,
-                color: [1.0 * self.dim, 1.0 * self.dim, 1.0 * self.dim, alpha as f32],
+                color: [dimmed[0], dimmed[1], dimmed[2], alpha as f32],
                 flip: [0.0, 0.0],
                 _pad: [0.0; 3],
             },
@@ -2268,6 +2371,85 @@ mod opp_video_chain_tests {
         let parsed2 = parse_beatmap(&osu2, None).expect("带精灵的故事板可解析");
         assert!(!parsed2.video_only, "有精灵 → 按谱面标记 4:3");
         assert!(!parsed2.compiled.widescreen, "有精灵 → 保持谱面标记 4:3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_ffprobe_kv_reads_bt709_full_range_fps_duration_and_rotation() {
+        let mut info = VideoInfo {
+            path: PathBuf::from("v.mp4"),
+            start_ms: 0.0,
+            duration_ms: 0.0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            color_matrix: ColorMatrix::default(),
+            full_range: false,
+        };
+        let out = "\
+width=1920
+height=1080
+color_range=pc
+color_space=bt709
+r_frame_rate=24/1
+avg_frame_rate=30/1
+duration=N/A
+rotation=-90
+duration=12.5
+";
+        parse_ffprobe_kv(out, &mut info);
+        assert_eq!((info.width, info.height), (1080, 1920), "rotation=-90 应交换宽高");
+        assert!((info.fps - 30.0).abs() < 1e-6);
+        assert_eq!(info.color_matrix, ColorMatrix::Bt709);
+        assert!(info.full_range);
+        assert!((info.duration_ms - 12_500.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn probe_video_detects_bt709_full_range_end_to_end() {
+        if std::process::Command::new("ffprobe")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skip: ffprobe 不可用");
+            return;
+        }
+        let dir = std::env::temp_dir().join("opp-sb-video-bt709-test");
+        std::fs::create_dir_all(&dir).expect("dirs");
+        let video = dir.join("bt709_pc.mp4");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-nostdin",
+                "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
+                "-vf", "scale=out_color_matrix=bt709:out_range=pc",
+                "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709",
+                "-color_range", "pc",
+                "-y",
+            ])
+            .arg(&video)
+            .status()
+            .expect("ffmpeg bt709");
+        assert!(made.success(), "生成 bt709 pc 测试视频失败");
+        let mut info = VideoInfo {
+            path: video,
+            start_ms: 0.0,
+            duration_ms: 0.0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            color_matrix: ColorMatrix::default(),
+            full_range: false,
+        };
+        probe_video(&mut info, None);
+        assert_eq!((info.width, info.height), (160, 120));
+        assert!((info.fps - 10.0).abs() < 1e-3);
+        assert_eq!(info.color_matrix, ColorMatrix::Bt709);
+        assert!(info.full_range);
+        assert!(info.duration_ms > 900.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
