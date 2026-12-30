@@ -55,12 +55,16 @@ const CACHE_BUDGET: usize = 384 << 20;
 #[cfg(target_os = "android")]
 const CACHE_BUDGET: usize = 192 << 20;
 
-/// 视频纹理在精灵渲染器里的键。
-const VIDEO_KEY: &str = "\0sb-video";
+/// 每路视频在精灵渲染器里的独立纹理键。
+fn video_texture_key(index: usize) -> String {
+    format!("\0sb-video:{index}")
+}
 
-/// 谱面视频元素(lazer `PrimaryVideo`:Video 层第一个)。
+/// 谱面视频元素（对齐 lazer `StoryboardVideo`：支持多条视频同时/分段播放）。
 #[derive(Clone, Debug)]
 pub struct VideoInfo {
+    /// 对应 `CompiledStoryboard::compiled_videos` 的下标。
+    pub compiled_index: usize,
     pub path: PathBuf,
     /// `Video,offset,"file"` 的 offset(map 毫秒)。
     pub start_ms: f64,
@@ -103,7 +107,7 @@ pub struct ParsedStoryboard {
     assets: SbAssets,
     foreground: bool,
     replaces_background: bool,
-    video: Option<VideoInfo>,
+    videos: Vec<VideoInfo>,
     /// SB 声音采样(lazer StoryboardSampleInfo:时刻 + 路径 + 音量),
     /// 宿主按播放头跨过触发(tutorial 的语音讲解即此)。
     pub samples: Vec<osu_parse::storyboard::model::Sample>,
@@ -304,11 +308,13 @@ pub fn parse_beatmap_bins(
     let root = loaded.root.clone();
     let story = loaded.story;
 
-    // 视频元素(lazer PrimaryVideo:第一个 Video)。桌面侧顺手 ffprobe
-    // 尺寸/帧率/时长(Android 由 Kotlin MediaExtractor 上报)。
-    let video = story.videos.first().and_then(|v| {
+    // 解析全部视频元素（对齐 lazer `Video` 层多元素），桌面侧顺手 ffprobe
+    // 尺寸/帧率/时长（Android 由 Kotlin MediaExtractor 上报）。
+    let mut videos = Vec::new();
+    for (compiled_index, v) in story.videos.iter().enumerate() {
         match resolve_file(&root, &v.path) {
-            Some(path) => Some(VideoInfo {
+            Some(path) => videos.push(VideoInfo {
+                compiled_index,
                 path,
                 start_ms: v.start_time,
                 duration_ms: 0.0,
@@ -320,11 +326,10 @@ pub fn parse_beatmap_bins(
             }),
             None => {
                 eprintln!("storyboard: 视频文件未找到: {} (map root: {:?})", v.path, root);
-                None
             }
         }
-    });
-    finish_storyboard(story, video, beatmap_background, ffprobe, SbAssets::disk(&root))
+    }
+    finish_storyboard(story, videos, beatmap_background, ffprobe, SbAssets::disk(&root))
 }
 
 /// 零拷贝宿主(osu!lazer 内容寻址库):谱面文本与素材路径由宿主回调
@@ -343,9 +348,11 @@ pub fn parse_beatmap_sourced(
     assets: SbAssets,
 ) -> Option<ParsedStoryboard> {
     let story = osu_storyboard_render::loader::load_from_texts(osu_text, osb_text, true)?;
-    let video = story.videos.first().and_then(|v| {
+    let mut videos = Vec::new();
+    for (compiled_index, v) in story.videos.iter().enumerate() {
         match resolve_file_name(resolve_path, &v.path) {
-            Some(path) => Some(VideoInfo {
+            Some(path) => videos.push(VideoInfo {
+                compiled_index,
                 path,
                 start_ms: v.start_time,
                 duration_ms: 0.0,
@@ -357,11 +364,10 @@ pub fn parse_beatmap_sourced(
             }),
             None => {
                 eprintln!("storyboard: 视频文件未解析到: {}", v.path);
-                None
             }
         }
-    });
-    finish_storyboard(story, video, beatmap_background, ffprobe, assets)
+    }
+    finish_storyboard(story, videos, beatmap_background, ffprobe, assets)
 }
 
 /// 视频文件名经宿主回调解析(原样;失败回退去掉目录部分再试)。
@@ -376,23 +382,40 @@ fn resolve_file_name(resolve: &dyn Fn(&str) -> Option<PathBuf>, name: &str) -> O
 /// 时间轴编译与素材缓存预算。
 fn finish_storyboard(
     mut story: osu_parse::storyboard::model::Storyboard,
-    mut video: Option<VideoInfo>,
+    mut videos: Vec<VideoInfo>,
     beatmap_background: Option<&str>,
     ffprobe: Option<&std::path::Path>,
     mut assets: SbAssets,
 ) -> Option<ParsedStoryboard> {
-    if let Some(v) = &mut video {
-        #[cfg(not(target_os = "android"))]
-        probe_video(v, ffprobe);
-        #[cfg(not(target_os = "android"))]
-        if v.width == 0 || v.height == 0 {
-            // probe 失败将导致 pump_video 永不解码(width 门槛),必须
-            // 留下诊断线索(常见原因:ffprobe 不在 PATH/注入目录)。
-            eprintln!(
-                "storyboard: ffprobe 视频参数探测失败({:?}),视频层禁用;ffprobe bin = {:?}",
-                v.path,
-                ffprobe.unwrap_or_else(|| std::path::Path::new("ffprobe"))
+    #[cfg(not(target_os = "android"))]
+    {
+        // 多条 Video 行可能复用同一视频文件，按路径缓存 ffprobe 结果避免重复启动进程。
+        let mut probe_cache: std::collections::HashMap<PathBuf, (u32, u32, f64, f64, ColorMatrix, bool)> =
+            std::collections::HashMap::new();
+        for v in &mut videos {
+            if let Some(&(w, h, fps, dur, matrix, full)) = probe_cache.get(&v.path) {
+                v.width = w;
+                v.height = h;
+                v.fps = fps;
+                v.duration_ms = dur;
+                v.color_matrix = matrix;
+                v.full_range = full;
+                continue;
+            }
+            probe_video(v, ffprobe);
+            probe_cache.insert(
+                v.path.clone(),
+                (v.width, v.height, v.fps, v.duration_ms, v.color_matrix, v.full_range),
             );
+            if v.width == 0 || v.height == 0 {
+                // probe 失败将导致 pump_video 永不解码(width 门槛),必须
+                // 留下诊断线索(常见原因:ffprobe 不在 PATH/注入目录)。
+                eprintln!(
+                    "storyboard: ffprobe 视频参数探测失败({:?}),该视频禁用;ffprobe bin = {:?}",
+                    v.path,
+                    ffprobe.unwrap_or_else(|| std::path::Path::new("ffprobe"))
+                );
+            }
         }
     }
 
@@ -441,7 +464,7 @@ fn finish_storyboard(
             assets,
             foreground,
             replaces_background,
-            video,
+            videos,
             video_only,
             use_skin_sprites,
         })
@@ -472,9 +495,9 @@ impl ParsedStoryboard {
         self.replaces_background
     }
 
-    /// The map's storyboard video, if any (path/offset resolved).
-    pub fn video(&self) -> Option<&VideoInfo> {
-        self.video.as_ref()
+    /// All resolved storyboard videos in declaration order.
+    pub fn videos(&self) -> &[VideoInfo] {
+        &self.videos
     }
 
     /// Builds the GPU layer on the host's device/queue. `width`/`height`
@@ -495,20 +518,29 @@ impl ParsedStoryboard {
             .map(|mb| if mb == 0 { usize::MAX } else { mb.saturating_mul(1024 * 1024) })
             .unwrap_or(GPU_BUDGET);
         sb.set_gpu_budget(gpu_budget);
-        let video = self.video.map(|info| VideoState {
-            info,
-            source: None,
-            finished: false,
-            frame_pts: f64::NEG_INFINITY,
-            spawn_attempts: 0,
-            #[cfg(not(target_os = "android"))]
-            last_frame: None,
-            #[cfg(not(target_os = "android"))]
-            last_frame_nv12: false,
-            #[cfg(not(target_os = "android"))]
-            retry_from_ms: None,
-            hwaccel_failed: false,
-        });
+        let videos = self
+            .videos
+            .into_iter()
+            .enumerate()
+            .map(|(idx, info)| VideoState {
+                info,
+                texture_key: video_texture_key(idx),
+                source: None,
+                finished: false,
+                frame_pts: f64::NEG_INFINITY,
+                spawn_attempts: 0,
+                #[cfg(not(target_os = "android"))]
+                last_frame: None,
+                #[cfg(not(target_os = "android"))]
+                last_frame_nv12: false,
+                #[cfg(not(target_os = "android"))]
+                retry_from_ms: None,
+                #[cfg(not(target_os = "android"))]
+                hwaccel_failed: false,
+                #[cfg(not(target_os = "android"))]
+                nv12_conv: None,
+            })
+            .collect();
         let replaces_bg = self.replaces_background;
         StoryboardLayer {
             compiled: self.compiled,
@@ -518,7 +550,7 @@ impl ParsedStoryboard {
             foreground: self.foreground,
             width,
             height,
-            video,
+            videos,
             ffmpeg_bin: None,
             video_only: self.video_only,
             replaces_bg,
@@ -528,8 +560,6 @@ impl ParsedStoryboard {
             video_hwaccel: VideoHwaccel::Auto,
             video_upscale_on: false,
             video_sync: false,
-            #[cfg(not(target_os = "android"))]
-            nv12_conv: None,
             #[cfg(not(target_os = "android"))]
             device: device.clone(),
             #[cfg(not(target_os = "android"))]
@@ -869,6 +899,8 @@ impl Drop for VideoPipe {
 /// 视频运行时:源(管道或 Android 邮箱投递的帧)+ 状态。
 struct VideoState {
     info: VideoInfo,
+    /// 在 `SbRenderer` 中独立的纹理键（避免多路视频互相覆盖）。
+    texture_key: String,
     /// 桌面:ffmpeg 管道(Android 编译期排除)。None = 尚未启动。
     #[cfg(not(target_os = "android"))]
     source: Option<VideoPipe>,
@@ -896,6 +928,9 @@ struct VideoState {
     /// 解码,不再重试硬解。reset_video 不清——同机同驱动,失败结论不变。
     #[cfg(not(target_os = "android"))]
     hwaccel_failed: bool,
+    /// 每路视频独立的 NV12→RGBA GPU 转换器（独立 Y/UV/输出纹理与色彩矩阵 uniform）。
+    #[cfg(not(target_os = "android"))]
+    nv12_conv: Option<Nv12Converter>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -904,10 +939,18 @@ impl VideoState {
     /// (本拍取到的帧数, 是否耗尽 EOF)。时间戳按恒定帧率推进
     /// (rawvideo 无 pts),首帧到达时记 `first_frame_at`。
     fn drain(&mut self, t: f64, max: u32) -> (u32, bool) {
+        self.drain_with_prestart(t, max, false)
+    }
+
+    fn drain_with_prestart(&mut self, t: f64, max: u32, allow_first_prestart: bool) -> (u32, bool) {
         let mut eof = false;
         let mut popped = 0u32;
         let Some(pipe) = self.source.as_mut() else { return (0, false) };
-        while pipe.next_pts_ms <= t && popped < max {
+        while popped < max {
+            let need_prestart = allow_first_prestart && self.frame_pts == f64::NEG_INFINITY && popped == 0;
+            if pipe.next_pts_ms > t && !need_prestart {
+                break;
+            }
             match pipe.frames.try_recv() {
                 Ok(Some(frame)) => {
                     pipe.first_frame_at.get_or_insert_with(std::time::Instant::now);
@@ -935,11 +978,20 @@ impl VideoState {
     }
 
     /// 离线导出同步推进解码：阻塞等待帧到达直到 `pipe.next_pts_ms > t` 或管道结束/超时。
+    #[cfg(test)]
     fn drain_blocking(&mut self, t: f64) -> (u32, bool) {
+        self.drain_blocking_with_prestart(t, false)
+    }
+
+    fn drain_blocking_with_prestart(&mut self, t: f64, allow_first_prestart: bool) -> (u32, bool) {
         let mut eof = false;
         let mut popped = 0u32;
         let Some(pipe) = self.source.as_mut() else { return (0, false) };
-        while pipe.next_pts_ms <= t {
+        loop {
+            let need_prestart = allow_first_prestart && self.frame_pts == f64::NEG_INFINITY && popped == 0;
+            if pipe.next_pts_ms > t && !need_prestart {
+                break;
+            }
             match pipe.frames.recv_timeout(StoryboardLayer::VIDEO_STARTUP_TIMEOUT) {
                 Ok(Some(frame)) => {
                     pipe.first_frame_at.get_or_insert_with(std::time::Instant::now);
@@ -1309,7 +1361,7 @@ pub struct StoryboardLayer {
     foreground: bool,
     width: u32,
     height: u32,
-    video: Option<VideoState>,
+    videos: Vec<VideoState>,
     /// 视频解码 ffmpeg 路径(None = PATH);由宿主在首次渲染前注入。
     ffmpeg_bin: Option<PathBuf>,
     /// lazer 特例:只有视频元素的故事板按 16:9 视口布局(见
@@ -1330,9 +1382,6 @@ pub struct StoryboardLayer {
     video_upscale_on: bool,
     /// 离线导出同步解码模式：阻塞等待帧追上当前渲染时刻 `t`。
     video_sync: bool,
-    /// NV12→RGBA GPU 转换器(桌面管道;Android 不用)。
-    #[cfg(not(target_os = "android"))]
-    nv12_conv: Option<Nv12Converter>,
     /// 转换器用的 device/queue 克隆(into_layer 注入)。
     #[cfg(not(target_os = "android"))]
     device: wgpu::Device,
@@ -1358,9 +1407,9 @@ impl StoryboardLayer {
         self.replaces_bg
     }
 
-    /// 谱面视频信息(路径/起始/时长)。
-    pub fn video(&self) -> Option<&VideoInfo> {
-        self.video.as_ref().map(|v| &v.info)
+    /// 谱面视频信息列表（按声明顺序）。
+    pub fn videos(&self) -> impl ExactSizeIterator<Item = &VideoInfo> {
+        self.videos.iter().map(|v| &v.info)
     }
 
     /// 元素层开关(`--storyboard`):off 时本层只承载视频。
@@ -1497,27 +1546,39 @@ impl StoryboardLayer {
         // 要等下一帧才会被采样 —— 把最近入纹理的帧重推过新链,
         // 切滤镜在暂停状态下也即时可见。管道已重置(seek/循环)时无
         // 留档帧,等新帧自然到来。
-        if let Some(v) = &self.video {
-            let (w, h) = (v.info.width, v.info.height);
-            if v.source.is_some() && w > 0 && h > 0 {
-                #[cfg(not(target_os = "android"))]
-                if let Some(frame) = v.last_frame.clone() {
-                    if v.last_frame_nv12 {
-                        // NV12 留档帧:超分链吃 RGBA,格式不符——重置管道,
-                        // 下一拍按新格式 respawn(暂停时等新帧)。
-                        if self.video_upscale_on {
-                            self.reset_video();
-                        } else {
-                            self.push_nv12_frame(w, h, &frame);
-                        }
+        for idx in 0..self.videos.len() {
+            let (w, h, key, active) = {
+                let v = &self.videos[idx];
+                (v.info.width, v.info.height, v.texture_key.clone(), v.source.is_some())
+            };
+            if !active || w == 0 || h == 0 {
+                continue;
+            }
+            #[cfg(not(target_os = "android"))]
+            if let Some(frame) = self.videos[idx].last_frame.clone() {
+                if self.videos[idx].last_frame_nv12 {
+                    // NV12 留档帧:超分链吃 RGBA,格式不符——重置该路管道,
+                    // 下一拍按新格式 respawn(暂停时等新帧)。
+                    if self.video_upscale_on {
+                        let v = &mut self.videos[idx];
+                        v.source = None;
+                        v.finished = false;
+                        v.frame_pts = f64::NEG_INFINITY;
+                        v.spawn_attempts = 0;
+                        v.last_frame = None;
+                        v.retry_from_ms = None;
+                        v.nv12_conv = None;
+                        self.sb.remove_texture(&key);
                     } else {
-                        self.sb.write_frame(VIDEO_KEY, w, h, &frame);
+                        self.push_nv12_frame_for(idx, w, h, &frame);
                     }
+                } else {
+                    self.sb.write_frame(&key, w, h, &frame);
                 }
-                #[cfg(target_os = "android")]
-                if let Some((fw, fh, rgba)) = v.source.as_ref() {
-                    self.sb.write_frame(VIDEO_KEY, *fw, *fh, rgba);
-                }
+            }
+            #[cfg(target_os = "android")]
+            if let Some((fw, fh, rgba)) = self.videos[idx].source.as_ref() {
+                self.sb.write_frame(&key, *fw, *fh, rgba);
             }
         }
     }
@@ -1550,7 +1611,7 @@ impl StoryboardLayer {
     /// 视频会冻在旧帧上。重试计数一并清零 —— 上一轮用完的重试额度不能
     /// 带进新一轮(否则循环重播直接被判"已耗尽",视频消失)。
     pub fn reset_video(&mut self) {
-        if let Some(v) = &mut self.video {
+        for v in &mut self.videos {
             v.source = None;
             v.finished = false;
             v.frame_pts = f64::NEG_INFINITY;
@@ -1559,25 +1620,29 @@ impl StoryboardLayer {
             {
                 v.last_frame = None;
                 v.retry_from_ms = None;
+                v.nv12_conv = None;
+            }
+            self.sb.remove_texture(&v.texture_key);
+        }
+    }
+
+    /// Android 侧投递指定视频槽的一帧解码视频(GL 读回)。缓冲应已为顶左行序
+    /// (与桌面 ffmpeg 路径一致),方向由读回端保证,绘制不翻。
+    pub fn write_video_frame(&mut self, index: usize, w: u32, h: u32, rgba: &[u8]) {
+        if let Some(v) = self.videos.get_mut(index) {
+            self.sb.write_frame(&v.texture_key, w, h, rgba);
+            v.info.width = v.info.width.max(w);
+            v.info.height = v.info.height.max(h);
+            #[cfg(target_os = "android")]
+            {
+                v.source = Some((w, h, rgba.to_vec()));
             }
         }
     }
 
-    /// Android 侧投递一帧解码视频(GL 读回)。缓冲应已为顶左行序
-    /// (与桌面 ffmpeg 路径一致),方向由读回端保证,绘制不翻。
-    pub fn write_video_frame(&mut self, w: u32, h: u32, rgba: &[u8]) {
-        if let Some(v) = &mut self.video {
-            self.sb.write_frame(VIDEO_KEY, w, h, rgba);
-            v.info.width = v.info.width.max(w);
-            v.info.height = v.info.height.max(h);
-        }
-    }
-
-
-
-    /// 标记视频时长(Kotlin MediaExtractor 探明后上报;驱动结尾淡出)。
-    pub fn set_video_duration(&mut self, ms: f64) {
-        if let Some(v) = &mut self.video {
+    /// 标记指定视频槽的时长(Kotlin MediaExtractor 探明后上报;驱动结尾淡出)。
+    pub fn set_video_duration(&mut self, index: usize, ms: f64) {
+        if let Some(v) = self.videos.get_mut(index) {
             v.info.duration_ms = ms;
         }
     }
@@ -1589,20 +1654,20 @@ impl StoryboardLayer {
     /// Fail/Pass: a replay renderer has no fail state — the Pass layer
     /// shows (a passing run), like the standalone renderer's default.
     pub fn render(&mut self, t: f64, out: &mut crate::render::Renderer, atlas: &Atlas) {
-        self.render_ext(t, out, atlas, None);
+        self.render_ext(t, out, atlas, &[]);
     }
 
-    /// [`render`] + Android 外部投递的视频帧(先落纹理再取 draw)。
+    /// [`render`] + Android 外部投递的视频帧列表 `(video_index, width, height, rgba)`。
     pub fn render_ext(
         &mut self,
         t: f64,
         out: &mut crate::render::Renderer,
         atlas: &Atlas,
-        ext_frame: Option<&(u32, u32, Vec<u8>)>,
+        ext_frames: &[(usize, u32, u32, &[u8])],
     ) {
         let dim = self.dim;
-        if let Some((w, h, rgba)) = ext_frame {
-            self.write_video_frame(*w, *h, rgba);
+        for &(idx, w, h, rgba) in ext_frames {
+            self.write_video_frame(idx, w, h, rgba);
         }
         if self.video_enabled {
             self.pump_video(t);
@@ -1624,9 +1689,7 @@ impl StoryboardLayer {
             Vec::new()
         };
         if self.video_enabled {
-            if let Some(d) = self.video_draw(t) {
-                below_draws.insert(0, d);
-            }
+            merge_video_layer_draws(&mut below_draws, self.video_draws(t));
         }
         // 直接渲进图集槽位(REPLACE 四边形区域清屏 + viewport 映射),
         // 省掉独立 below/above 纹理与每帧 copy_into_atlas
@@ -1688,192 +1751,212 @@ impl StoryboardLayer {
     /// 按启动失败处理(保留 seek 目标重试;重试额度用尽则放弃视频)。
     const VIDEO_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-    /// NV12 帧入纹理:双平面上传 + GPU 转 RGBA,输出纹理注册进
-    /// 视频槽位(尺寸不变时零重绑,compute 原地更新)。
+    /// 判断某路视频在 `start_ms` 之前是否因显式 `F` 变换而提前可见。
     #[cfg(not(target_os = "android"))]
-    fn push_nv12_frame(&mut self, w: u32, h: u32, frame: &[u8]) {
-        let (matrix, full) = match &self.video {
-            Some(v) => (v.info.color_matrix, v.info.full_range),
-            None => (ColorMatrix::default(), false),
-        };
-        if self.nv12_conv.is_none() {
-            self.nv12_conv = Some(Nv12Converter::new(&self.device));
+    fn is_video_visible_before_start(&self, idx: usize, t: f64) -> bool {
+        let v = &self.videos[idx];
+        if t >= v.info.start_ms {
+            return false;
         }
-        let conv = self.nv12_conv.as_mut().unwrap();
-        if let Some(tex) = conv.convert(&self.device, &self.queue, w, h, frame, matrix, full) {
-            self.sb.set_frame_texture(VIDEO_KEY, tex, w, h);
+        self.compiled
+            .compiled_videos
+            .get(v.info.compiled_index)
+            .and_then(|cv| cv.state_at(t, v.info.duration_ms))
+            .is_some_and(|st| st.alpha > 0.0001)
+    }
+
+    /// NV12 帧入指定视频槽纹理:独立双平面上传 + GPU 转 RGBA,输出纹理注册进
+    /// 该路专属视频槽位(尺寸不变时零重绑,compute 原地更新)。
+    #[cfg(not(target_os = "android"))]
+    fn push_nv12_frame_for(&mut self, idx: usize, w: u32, h: u32, frame: &[u8]) {
+        let device = &self.device;
+        let queue = &self.queue;
+        let v = &mut self.videos[idx];
+        let (matrix, full) = (v.info.color_matrix, v.info.full_range);
+        if v.nv12_conv.is_none() {
+            v.nv12_conv = Some(Nv12Converter::new(device));
+        }
+        let conv = v.nv12_conv.as_mut().unwrap();
+        if let Some(tex) = conv.convert(device, queue, w, h, frame, matrix, full) {
+            self.sb.set_frame_texture(&v.texture_key, tex, w, h);
         }
     }
 
-    /// 推进桌面视频解码器到时刻 t(非阻塞读帧直到追上或达单拍上限;
-    /// 渲染时间单调递增,与管道节奏天然同步)。
+    /// 推进桌面全部视频解码器到时刻 t(非阻塞读帧直到追上或达单拍上限;
+    /// 播放完毕的视频立即释放管道、转换器与纹理槽)。
     #[cfg(not(target_os = "android"))]
     fn pump_video(&mut self, t: f64) {
-        let (w, h) = match &self.video {
-            Some(v) if !v.finished && v.info.width > 0 => (v.info.width, v.info.height),
-            _ => return,
-        };
-        if self.video_sync {
-            let v = self.video.as_mut().unwrap();
-            if v.info.duration_ms > 0.0 && t > (v.info.start_ms + v.info.duration_ms) {
-                v.finished = true;
-                return;
+        for idx in 0..self.videos.len() {
+            let (w, h, start_ms, dur_ms, finished) = {
+                let v = &self.videos[idx];
+                (v.info.width, v.info.height, v.info.start_ms, v.info.duration_ms, v.finished)
+            };
+            if w == 0 || h == 0 {
+                continue;
             }
-            if t < v.info.start_ms {
-                return;
+            if dur_ms > 0.0 && t >= start_ms + dur_ms {
+                let v = &mut self.videos[idx];
+                if v.source.is_some() || v.last_frame.is_some() || v.nv12_conv.is_some() || !v.finished {
+                    v.source = None;
+                    v.finished = true;
+                    v.last_frame = None;
+                    v.nv12_conv = None;
+                    self.sb.remove_texture(&v.texture_key);
+                }
+                continue;
             }
+            if finished {
+                continue;
+            }
+            let visible_before_start = self.is_video_visible_before_start(idx, t);
+            if self.video_sync {
+                if t < start_ms && !visible_before_start {
+                    continue;
+                }
+                let mut pushed = false;
+                for _ in 0..2 {
+                    let v = &mut self.videos[idx];
+                    if v.source.is_none() {
+                        if v.spawn_attempts >= 2 {
+                            v.finished = true;
+                            break;
+                        }
+                        v.spawn_attempts += 1;
+                        let from = v.retry_from_ms.take().unwrap_or(t);
+                        let info = v.info.clone();
+                        let ffmpeg = self.ffmpeg_bin.clone();
+                        let hw = v.effective_hwaccel(self.video_hwaccel);
+                        v.source = VideoPipe::spawn(&info, from, ffmpeg.as_deref(), hw, !self.video_upscale_on);
+                        if v.source.is_none() {
+                            if v.note_hwaccel_failure(hw.resolve().is_some()) {
+                                v.retry_from_ms = Some(from);
+                                continue;
+                            } else {
+                                v.finished = true;
+                                break;
+                            }
+                        }
+                    }
+                    let pipe_had_hw = v.source.as_ref().is_some_and(|p| p.hwaccel);
+                    let (popped, eof) = v.drain_blocking_with_prestart(t, visible_before_start);
+                    if eof && v.retry_before_first_frame() {
+                        v.note_hwaccel_failure(pipe_had_hw);
+                        continue;
+                    } else if eof {
+                        v.finished = true;
+                        v.source = None;
+                    }
+                    if popped > 0 {
+                        pushed = true;
+                    }
+                    break;
+                }
+                if pushed {
+                    if let Some(frame) = self.videos[idx].last_frame.take() {
+                        let nv12 = self.videos[idx].last_frame_nv12;
+                        let key = self.videos[idx].texture_key.clone();
+                        if nv12 {
+                            self.push_nv12_frame_for(idx, w, h, &frame);
+                        } else {
+                            self.sb.write_frame(&key, w, h, &frame);
+                        }
+                        self.videos[idx].last_frame = Some(frame);
+                    }
+                }
+                continue;
+            }
+            let ffmpeg = self.ffmpeg_bin.clone();
+            let want_hw = self.video_hwaccel;
+            let nv12_mode = !self.video_upscale_on;
             let mut pushed = false;
-            for _ in 0..2 {
+            {
+                let v = &mut self.videos[idx];
                 if v.source.is_none() {
+                    // 懒启动:接近视频开始或提前可见时再 spawn,-ss 直接跳到当前渲染位置。
+                    if t + 1000.0 < v.info.start_ms && !visible_before_start {
+                        continue;
+                    }
                     if v.spawn_attempts >= 2 {
                         v.finished = true;
-                        return;
+                        continue;
                     }
                     v.spawn_attempts += 1;
                     let from = v.retry_from_ms.take().unwrap_or(t);
                     let info = v.info.clone();
-                    let ffmpeg = self.ffmpeg_bin.clone();
-                    let hw = v.effective_hwaccel(self.video_hwaccel);
-                    v.source = VideoPipe::spawn(&info, from, ffmpeg.as_deref(), hw, !self.video_upscale_on);
+                    let hw = v.effective_hwaccel(want_hw);
+                    v.source = VideoPipe::spawn(&info, from, ffmpeg.as_deref(), hw, nv12_mode);
                     if v.source.is_none() {
                         if v.note_hwaccel_failure(hw.resolve().is_some()) {
                             v.retry_from_ms = Some(from);
-                            continue;
                         } else {
                             v.finished = true;
-                            return;
                         }
                     }
+                    continue;
                 }
+                if let Some(pipe) = v.source.as_ref() {
+                    if pipe.startup_timed_out() {
+                        eprintln!(
+                            "storyboard: 视频管道 {:?} 未出首帧,按启动失败原位重试",
+                            v.info.path
+                        );
+                        let from = pipe.next_pts_ms;
+                        let had_hw = pipe.hwaccel;
+                        v.source = None;
+                        v.retry_from_ms = Some(from);
+                        v.note_hwaccel_failure(had_hw);
+                        continue;
+                    }
+                    if pipe.needs_respawn(t) {
+                        log::info!(
+                            "[video-probe] respawn #{idx}: t={} next_pts={} behind={:.0}ms",
+                            t,
+                            pipe.next_pts_ms,
+                            t - pipe.next_pts_ms
+                        );
+                        v.source = None;
+                        v.spawn_attempts = 0;
+                        continue;
+                    }
+                }
+                const PUMP_MAX_FRAMES: u32 = 4;
                 let pipe_had_hw = v.source.as_ref().is_some_and(|p| p.hwaccel);
-                let (popped, eof) = v.drain_blocking(t);
+                let (popped, eof) = v.drain_with_prestart(t, PUMP_MAX_FRAMES, visible_before_start);
                 if eof && v.retry_before_first_frame() {
                     v.note_hwaccel_failure(pipe_had_hw);
-                    continue;
                 } else if eof {
+                    // 已出过帧的正常耗尽:立刻释放子进程，保留最后一帧显示到结束
                     v.finished = true;
+                    v.source = None;
                 }
                 if popped > 0 {
                     pushed = true;
                 }
-                break;
             }
             if pushed {
-                if let Some(frame) = v.last_frame.take() {
-                    let nv12 = v.last_frame_nv12;
+                if let Some(frame) = self.videos[idx].last_frame.take() {
+                    let nv12 = self.videos[idx].last_frame_nv12;
+                    let key = self.videos[idx].texture_key.clone();
                     if nv12 {
-                        self.push_nv12_frame(w, h, &frame);
+                        self.push_nv12_frame_for(idx, w, h, &frame);
                     } else {
-                        self.sb.write_frame(VIDEO_KEY, w, h, &frame);
+                        self.sb.write_frame(&key, w, h, &frame);
                     }
-                    if let Some(v) = &mut self.video {
-                        v.last_frame = Some(frame);
-                    }
-                }
-            }
-            return;
-        }
-        let v = self.video.as_mut().unwrap();
-        if v.source.is_none() {
-            // 懒启动:接近视频开始再 spawn,-ss 直接跳到当前渲染位置。
-            // 失败重试(retry_from_ms)必须落回原 seek 目标:按"当前渲染
-            // 时刻"重试会把从未显示过的开头裁掉。
-            if t + 1000.0 < v.info.start_ms {
-                return;
-            }
-            if v.spawn_attempts >= 2 {
-                v.finished = true;
-                return;
-            }
-            v.spawn_attempts += 1;
-            let from = v.retry_from_ms.take().unwrap_or(t);
-            let info = v.info.clone();
-            let ffmpeg = self.ffmpeg_bin.clone();
-            let hw = v.effective_hwaccel(self.video_hwaccel);
-            v.source = VideoPipe::spawn(&info, from, ffmpeg.as_deref(), hw, !self.video_upscale_on);
-            if v.source.is_none() {
-                // spawn 失败且带了硬解:先回退 CPU 原位重试一次,
-                // CPU 也起不来才判耗尽(ffmpeg 本体缺失一类)。
-                if v.note_hwaccel_failure(hw.resolve().is_some()) {
-                    v.retry_from_ms = Some(from);
-                } else {
-                    v.finished = true;
-                }
-            }
-            return;
-        }
-        // 管道判定(取帧前):启动超时 → 保留 seek 目标重试(不裁开头);
-        // 落后重起仅在"已出首帧"(解码真正在跑)后由 needs_respawn 判定
-        // —— 首帧在路上的冷启动等待不是落后,按当前时刻 -ss 重起会把
-        // 从未显示过的开头整体裁掉(首播裁头的根因)。
-        if let Some(pipe) = v.source.as_ref() {
-            if pipe.startup_timed_out() {
-                eprintln!(
-                    "storyboard: 视频管道 {:?} 未出首帧,按启动失败原位重试",
-                    v.info.path
-                );
-                let from = pipe.next_pts_ms;
-                let had_hw = pipe.hwaccel;
-                v.source = None;
-                v.retry_from_ms = Some(from);
-                v.note_hwaccel_failure(had_hw);
-                return;
-            }
-            if pipe.needs_respawn(t) {
-                log::info!(
-                    "[video-probe] respawn: t={} next_pts={} behind={:.0}ms",
-                    t,
-                    pipe.next_pts_ms,
-                    t - pipe.next_pts_ms
-                );
-                v.source = None;
-                v.spawn_attempts = 0;
-                return;
-            }
-        }
-        // 非阻塞取帧(读帧线程在后台等 ffmpeg 冷启动):首帧未到时本拍
-        // 空转即返回,事件循环照常推进;首帧到达后按单拍上限补帧,
-        // 追帧期画面快速推进,内容完整。
-        const PUMP_MAX_FRAMES: u32 = 4;
-        let pipe_had_hw = v.source.as_ref().is_some_and(|p| p.hwaccel);
-        let (popped, eof) = v.drain(t, PUMP_MAX_FRAMES);
-        if eof && v.retry_before_first_frame() {
-            // 首帧前 EOF:硬解参数不被支持时 ffmpeg 直接退出走这条,
-            // 标记后重试即 CPU 解码,不裁开头。
-            v.note_hwaccel_failure(pipe_had_hw);
-        } else if eof {
-            // 已出过帧的正常耗尽:保留最后一帧显示到结束
-            v.finished = true;
-        }
-        if popped > 0 {
-            // take 出来再推,避免与 self 的可变借用冲突;推完放回留档。
-            if let Some(frame) = v.last_frame.take() {
-                let nv12 = v.last_frame_nv12;
-                if nv12 {
-                    self.push_nv12_frame(w, h, &frame);
-                } else {
-                    self.sb.write_frame(VIDEO_KEY, w, h, &frame);
-                }
-                if let Some(v) = &mut self.video {
-                    v.last_frame = Some(frame);
+                    self.videos[idx].last_frame = Some(frame);
                 }
             }
         }
     }
 
-    /// 起播前预热视频管道:按起播时刻 spawn + 有界等首帧(至多
-    /// `deadline`)。ffmpeg 冷启动(大体积静态 exe 首次执行的 Defender
-    /// 扫描 + 冷页载入)出首帧可达数秒;放到加载期等待,起播时第一帧
-    /// 已就绪、画面与音乐同帧开始。超时即返回(管道保留,播放期泵以
-    /// 非阻塞方式继续等,永不因等待裁开头);首帧前 EOF 则登记原目标
-    /// 重试,交还泵的失败重试链。须在 `set_video_bins` 之后调用。
+    /// 起播前预热所有临近/提前可见的视频管道:按起播时刻 spawn + 有界等首帧(至多
+    /// `deadline`)。须在 `set_video_bins` 之后调用。
     #[cfg(not(target_os = "android"))]
     pub fn prewarm_video(&mut self, from_map_ms: f64, deadline: std::time::Instant) {
         let _ = self.prewarm_video_cancellable(from_map_ms, deadline, || false);
     }
 
     /// [`Self::prewarm_video`] 的可取消版本：等待首帧期间每轮轮询检查
-    /// `cancelled()`，命中则立即丢弃并终止 `ffmpeg` 子进程，返回 `true`。
+    /// `cancelled()`，命中则立即丢弃并终止所有已启动的 `ffmpeg` 子进程，返回 `true`。
     #[cfg(not(target_os = "android"))]
     pub fn prewarm_video_cancellable<F: FnMut() -> bool>(
         &mut self,
@@ -1887,83 +1970,104 @@ impl StoryboardLayer {
         if cancelled() {
             return true;
         }
-        let (info, ffmpeg, hw) = {
-            let Some(v) = self.video.as_ref() else { return false };
-            if v.source.is_some() || v.finished || v.info.width == 0 {
-                return false;
+        let mut eligible = Vec::new();
+        for idx in 0..self.videos.len() {
+            let v = &self.videos[idx];
+            if v.source.is_some() || v.finished || v.info.width == 0 || v.info.height == 0 {
+                continue;
             }
-            if from_map_ms + 1000.0 < v.info.start_ms {
-                return false; // 与懒启动同一门槛:视频开始还早,不值得预热
+            if v.info.duration_ms > 0.0 && from_map_ms >= v.info.start_ms + v.info.duration_ms {
+                continue;
             }
-            (
-                v.info.clone(),
-                self.ffmpeg_bin.clone(),
-                v.effective_hwaccel(self.video_hwaccel),
-            )
-        };
-        let v = self.video.as_mut().unwrap();
-        v.spawn_attempts += 1;
-        match VideoPipe::spawn(&info, from_map_ms, ffmpeg.as_deref(), hw, !self.video_upscale_on) {
-            Some(pipe) => v.source = Some(pipe),
-            None => {
-                // 带硬解 spawn 失败:标记回退,交泵以 CPU 原位重试;
-                // CPU 也失败才判耗尽。
-                if v.note_hwaccel_failure(hw.resolve().is_some()) {
-                    v.retry_from_ms = Some(from_map_ms);
-                } else {
-                    v.finished = true;
-                }
-                return false;
+            if from_map_ms + 1000.0 >= v.info.start_ms || self.is_video_visible_before_start(idx, from_map_ms) {
+                eligible.push(idx);
             }
         }
-        loop {
+        if eligible.is_empty() {
+            return false;
+        }
+        let ffmpeg = self.ffmpeg_bin.clone();
+        let want_hw = self.video_hwaccel;
+        let nv12_mode = !self.video_upscale_on;
+        let mut pending: Vec<usize> = Vec::new();
+        for idx in eligible {
             if cancelled() {
-                v.source = None;
+                for p in pending {
+                    self.videos[p].source = None;
+                }
                 return true;
             }
-            let (_, eof) = v.drain(f64::INFINITY, 1);
-            if eof {
-                let pipe_had_hw = v.source.as_ref().is_some_and(|p| p.hwaccel);
-                if v.retry_before_first_frame() {
-                    v.note_hwaccel_failure(pipe_had_hw);
-                    eprintln!(
-                        "storyboard: 预热管道首帧前结束({:?}),交还泵重试",
-                        v.info.path
-                    );
-                } else {
-                    // 已出过帧的正常耗尽(超短视频):帧照常入纹理
-                    v.finished = true;
-                    if let Some(frame) = v.last_frame.as_ref() {
-                        let (w, h) = (v.info.width, v.info.height);
-                        let frame = frame.clone();
-                        if v.last_frame_nv12 {
-                            self.push_nv12_frame(w, h, &frame);
-                        } else {
-                            self.sb.write_frame(VIDEO_KEY, w, h, &frame);
-                        }
+            let (info, hw) = {
+                let v = &mut self.videos[idx];
+                v.spawn_attempts += 1;
+                (v.info.clone(), v.effective_hwaccel(want_hw))
+            };
+            match VideoPipe::spawn(&info, from_map_ms, ffmpeg.as_deref(), hw, nv12_mode) {
+                Some(pipe) => {
+                    self.videos[idx].source = Some(pipe);
+                    pending.push(idx);
+                }
+                None => {
+                    let v = &mut self.videos[idx];
+                    if v.note_hwaccel_failure(hw.resolve().is_some()) {
+                        v.retry_from_ms = Some(from_map_ms);
+                    } else {
+                        v.finished = true;
                     }
                 }
-                return false;
             }
-            if v.frame_pts != f64::NEG_INFINITY {
-                break; // 首帧已到,写入纹理,起播即可见
+        }
+        let spawned = pending.clone();
+        while !pending.is_empty() {
+            if cancelled() {
+                for idx in spawned {
+                    self.videos[idx].source = None;
+                }
+                return true;
             }
-            if std::time::Instant::now() >= deadline {
-                break; // 冷启动过慢:管道保留,播放期继续等(不裁开头)
+            let mut still_pending = Vec::with_capacity(pending.len());
+            for idx in pending {
+                let v = &mut self.videos[idx];
+                let (_, eof) = v.drain(f64::INFINITY, 1);
+                if eof {
+                    let pipe_had_hw = v.source.as_ref().is_some_and(|p| p.hwaccel);
+                    if v.retry_before_first_frame() {
+                        v.note_hwaccel_failure(pipe_had_hw);
+                        eprintln!(
+                            "storyboard: 预热管道首帧前结束({:?}),交还泵重试",
+                            v.info.path
+                        );
+                    } else {
+                        v.finished = true;
+                        v.source = None;
+                    }
+                } else if v.frame_pts == f64::NEG_INFINITY {
+                    still_pending.push(idx);
+                }
+            }
+            pending = still_pending;
+            if pending.is_empty() || std::time::Instant::now() >= deadline {
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
             if cancelled() {
-                v.source = None;
+                for idx in spawned {
+                    self.videos[idx].source = None;
+                }
                 return true;
             }
         }
-        if let Some(frame) = v.last_frame.as_ref() {
-            let (w, h) = (v.info.width, v.info.height);
-            let frame = frame.clone();
-            if v.last_frame_nv12 {
-                self.push_nv12_frame(w, h, &frame);
-            } else {
-                self.sb.write_frame(VIDEO_KEY, w, h, &frame);
+        for idx in spawned {
+            let (w, h, key, frame_opt, nv12) = {
+                let v = &self.videos[idx];
+                (v.info.width, v.info.height, v.texture_key.clone(), v.last_frame.clone(), v.last_frame_nv12)
+            };
+            if let Some(frame) = frame_opt {
+                if nv12 {
+                    self.push_nv12_frame_for(idx, w, h, &frame);
+                } else {
+                    self.sb.write_frame(&key, w, h, &frame);
+                }
             }
         }
         false
@@ -1973,42 +2077,48 @@ impl StoryboardLayer {
     #[cfg(target_os = "android")]
     fn pump_video(&mut self, _t: f64) {}
 
-/// 视频层 draw(lazer `DrawableStoryboardVideo`:居中、无遮罩、
-/// 无顶层 `S` 命令时 Fill 铺满，有顶层 `S` 命令时按原始像素尺寸缩放；
-/// 叠加 `V/M/MX/MY/R/C/P(H,V,A)/L/T` 变换与起始/结尾 500ms 淡入淡出)。
-    fn video_draw(&self, t: f64) -> Option<Draw> {
-        let v = self.video.as_ref()?;
-        if self.sb.texture(VIDEO_KEY).is_none() {
-            return None; // 还没有任何帧
-        }
-        let (w, h) = (v.info.width, v.info.height);
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let (start, dur) = (v.info.start_ms, v.info.duration_ms);
-        if let Some(cv) = self.compiled.compiled_videos.first() {
-            let st = cv.state_at(t, dur)?;
+    /// 生成全部可见视频层的 draw（对齐 lazer `DrawableStoryboardVideo`：居中、无遮罩、
+    /// 无顶层 `S` 命令时 Fill 铺满，有顶层 `S` 命令时按原始像素尺寸缩放；
+    /// 叠加 `V/M/MX/MY/R/C/P(H,V,A)/L/T` 变换与起始/结尾 500ms 淡入淡出）。
+    fn video_draws(&self, t: f64) -> Vec<Draw> {
+        let mut draws = Vec::new();
+        let widescreen = self.view_widescreen();
+        for v in &self.videos {
+            if self.sb.texture(&v.texture_key).is_none() {
+                continue; // 还没有任何帧
+            }
+            let (w, h) = (v.info.width, v.info.height);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let Some(cv) = self.compiled.compiled_videos.get(v.info.compiled_index) else {
+                continue;
+            };
+            let Some(st) = cv.state_at(t, v.info.duration_ms) else {
+                continue;
+            };
             if st.alpha <= 0.0001 {
-                return None;
+                continue;
             }
             let draw_scale_x = (if st.flip_h { -st.scale } else { st.scale }) * st.vec_scale_x;
             let draw_scale_y = (if st.flip_v { -st.scale } else { st.scale }) * st.vec_scale_y;
             if draw_scale_x == 0.0 || draw_scale_y == 0.0 || !st.x.is_finite() || !st.y.is_finite() {
-                return None;
+                continue;
             }
             let base_size = if cv.has_scale_command {
                 [w as f32, h as f32]
             } else {
-                video_cover_size(w, h, self.width, self.height, self.view_widescreen())
+                video_cover_size(w, h, self.width, self.height, widescreen)
             };
             let size = [base_size[0] * draw_scale_x, base_size[1] * draw_scale_y];
             let pos = [320.0 + st.x, 240.0 + st.y];
             let dimmed = osu_storyboard_render::osb::timeline::multiply_srgb_gray(st.colour, self.dim);
-            return Some(Draw {
-                texture: VIDEO_KEY.to_string(),
+            draws.push(Draw {
+                texture: v.texture_key.clone(),
                 additive: st.additive,
                 dim: self.dim,
                 masked: false,
+                order: cv.order,
                 instance: GpuInstance {
                     pos,
                     size,
@@ -2020,41 +2130,20 @@ impl StoryboardLayer {
                 },
             });
         }
-        if t < start {
-            return None;
-        }
-        let mut alpha = ((t - start) / 500.0).min(1.0);
-        if dur > 0.0 {
-            let end = start + dur;
-            if t > end {
-                return None;
-            }
-            alpha = alpha.min(((end - t) / 500.0).max(0.0));
-        }
-        if alpha <= 0.001 {
-            return None;
-        }
-        // 覆盖式铺满视口(lazer DrawableStoryboardVideo:RelativeSizeAxes
-        // .Both + FillMode.Fill = 等比放大到铺满、超出裁切,居中)。
-        let size = video_cover_size(w, h, self.width, self.height, self.view_widescreen());
-        let dimmed = osu_storyboard_render::osb::timeline::multiply_srgb_gray([1.0, 1.0, 1.0], self.dim);
-        Some(Draw {
-            texture: VIDEO_KEY.to_string(),
-            additive: false,
-            // 视频随故事板一起吃暗度(lazer 视频层在 dimContent 内)
-            dim: self.dim,
-            masked: false,
-            instance: GpuInstance {
-                pos: [320.0, 240.0],
-                size,
-                anchor: [0.5, 0.5],
-                rotation: 0.0,
-                color: [dimmed[0], dimmed[1], dimmed[2], alpha as f32],
-                flip: [0.0, 0.0],
-                _pad: [0.0; 3],
-            },
-        })
+        draws
     }
+}
+
+/// 将 `Video` 元素的 draw 与 `below_draws` 前端同属 `Video` 层（`!masked`）的
+/// 精灵/动画按声明顺序 `order` 稳定归并，还原 lazer `StoryboardVideoLayer` 的精确 Z 序。
+fn merge_video_layer_draws(below_draws: &mut Vec<Draw>, video_draws: Vec<Draw>) {
+    if video_draws.is_empty() {
+        return;
+    }
+    let video_prefix = below_draws.iter().take_while(|d| !d.masked).count();
+    let inserted = video_draws.len();
+    below_draws.splice(video_prefix..video_prefix, video_draws);
+    below_draws[..video_prefix + inserted].sort_by_key(|d| d.order);
 }
 
 /// 视频层显示尺寸(lazer `DrawableStoryboardVideo`:`RelativeSizeAxes.Both`
@@ -2107,7 +2196,8 @@ mod opp_video_chain_tests {
 
         // PATH 探测 + 注入探测(用 which 结果模拟宿主解析的绝对路径)。
         let parsed = parse_beatmap(&osu, None).expect("storyboard 解析");
-        let info = parsed.video().expect("video 元素解析");
+        let info = parsed.videos().first().expect("video 元素解析");
+        assert_eq!(info.compiled_index, 0);
         assert_eq!((info.width, info.height), (160, 120), "ffprobe 探测尺寸");
         assert!(info.duration_ms > 900.0, "ffprobe 探测时长");
 
@@ -2118,6 +2208,7 @@ mod opp_video_chain_tests {
         // 读帧线程 + 非阻塞 drain:等首帧(阻塞式 recv 兜底测试超时)。
         let mut state = VideoState {
             info: info2.clone(),
+            texture_key: video_texture_key(0),
             source: Some(VideoPipe::spawn(&info2, 0.0, None, VideoHwaccel::Off, true).expect("解码管道启动")),
             finished: false,
             frame_pts: f64::NEG_INFINITY,
@@ -2126,6 +2217,7 @@ mod opp_video_chain_tests {
             last_frame_nv12: false,
             retry_from_ms: None,
             hwaccel_failed: false,
+            nv12_conv: None,
         };
         let (popped, _) = poll_first_frame(&mut state, std::time::Duration::from_secs(10));
         assert!(popped > 0, "读出第一帧 RGBA");
@@ -2134,6 +2226,7 @@ mod opp_video_chain_tests {
         // -ss 起播路径(懒启动从中途 spawn)同样要能出帧。
         let mut seeked = VideoState {
             info: info2.clone(),
+            texture_key: video_texture_key(0),
             source: Some(VideoPipe::spawn(&info2, 500.0, None, VideoHwaccel::Off, true).expect("seek 管道启动")),
             finished: false,
             frame_pts: f64::NEG_INFINITY,
@@ -2142,6 +2235,7 @@ mod opp_video_chain_tests {
             last_frame_nv12: false,
             retry_from_ms: None,
             hwaccel_failed: false,
+            nv12_conv: None,
         };
         let (popped, _) = poll_first_frame(&mut seeked, std::time::Duration::from_secs(10));
         assert!(popped > 0, "seek 后读出帧 RGBA");
@@ -2166,6 +2260,7 @@ mod opp_video_chain_tests {
                 .unwrap_or(false);
             if ok {
                 let mut rot = VideoInfo {
+                    compiled_index: 0,
                     path: rotated,
                     start_ms: 0.0,
                     duration_ms: 0.0,
@@ -2200,6 +2295,7 @@ mod opp_video_chain_tests {
     fn fake_state(pipe: VideoPipe) -> VideoState {
         VideoState {
             info: VideoInfo {
+                compiled_index: 0,
                 path: PathBuf::from("fake.mp4"),
                 start_ms: 0.0,
                 duration_ms: 0.0,
@@ -2209,6 +2305,7 @@ mod opp_video_chain_tests {
                 color_matrix: ColorMatrix::default(),
                 full_range: false,
             },
+            texture_key: video_texture_key(0),
             source: Some(pipe),
             finished: false,
             frame_pts: f64::NEG_INFINITY,
@@ -2217,6 +2314,7 @@ mod opp_video_chain_tests {
             last_frame_nv12: false,
             retry_from_ms: None,
             hwaccel_failed: false,
+            nv12_conv: None,
         }
     }
 
@@ -2377,6 +2475,7 @@ mod opp_video_chain_tests {
     #[test]
     fn parse_ffprobe_kv_reads_bt709_full_range_fps_duration_and_rotation() {
         let mut info = VideoInfo {
+            compiled_index: 0,
             path: PathBuf::from("v.mp4"),
             start_ms: 0.0,
             duration_ms: 0.0,
@@ -2435,6 +2534,7 @@ duration=12.5
             .expect("ffmpeg bt709");
         assert!(made.success(), "生成 bt709 pc 测试视频失败");
         let mut info = VideoInfo {
+            compiled_index: 0,
             path: video,
             start_ms: 0.0,
             duration_ms: 0.0,
@@ -2515,5 +2615,102 @@ duration=12.5
         let recycled2 = recycle_rx2.try_recv().expect("old frame buffer recycled in blocking drain");
         assert_eq!(recycled2, vec![3u8; 8]);
         assert_eq!(state2.last_frame.as_deref(), Some(&[4u8; 8][..]));
+    }
+
+    #[test]
+    fn multi_video_parsing_probing_and_missing_first_video() {
+        if std::process::Command::new("ffprobe")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skip: ffprobe 不可用");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("opp-sb-multi-video-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dirs");
+        let make_vid = |name: &str, size: &str| {
+            let p = dir.join(name);
+            let ok = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v", "error", "-nostdin",
+                    "-f", "lavfi", "-i", &format!("testsrc=duration=0.5:size={size}:rate=10"),
+                    "-pix_fmt", "yuv420p", "-y",
+                ])
+                .arg(&p)
+                .status()
+                .expect("ffmpeg lavfi");
+            assert!(ok.success(), "生成测试视频 {name} 失败");
+            p
+        };
+        let _v0 = make_vid("v0.mp4", "160x120");
+        let _v1 = make_vid("v1.mp4", "128x96");
+
+        // 两条不同视频 + 重复引用同一视频文件（probe_cache 命中）
+        let osu = dir.join("multi.osu");
+        std::fs::write(
+            &osu,
+            "osu file format v14\n[Events]\n\
+             Video,0,\"v0.mp4\"\n\
+             Video,500,\"v1.mp4\"\n\
+             Video,1000,\"v0.mp4\"\n",
+        )
+        .unwrap();
+        let parsed = parse_beatmap(&osu, None).expect("multi video parsed");
+        assert_eq!(parsed.videos().len(), 3);
+        assert_eq!(parsed.videos()[0].compiled_index, 0);
+        assert_eq!(parsed.videos()[1].compiled_index, 1);
+        assert_eq!(parsed.videos()[2].compiled_index, 2);
+        assert_eq!((parsed.videos()[0].width, parsed.videos()[0].height), (160, 120));
+        assert_eq!((parsed.videos()[1].width, parsed.videos()[1].height), (128, 96));
+        assert_eq!((parsed.videos()[2].width, parsed.videos()[2].height), (160, 120));
+
+        // 首个视频文件缺失时，第 2 条视频仍能正确解析并保留 compiled_index == 1（与自身变换绑定）
+        let osu_missing = dir.join("missing_first.osu");
+        std::fs::write(
+            &osu_missing,
+            "osu file format v14\n[Events]\n\
+             Video,0,\"missing.mp4\"\n\
+             Video,1000,\"v1.mp4\"\n \
+             S,0,1000,2000,0.5,0.5\n",
+        )
+        .unwrap();
+        let parsed_missing = parse_beatmap(&osu_missing, None).expect("missing first parsed");
+        assert_eq!(parsed_missing.videos().len(), 1);
+        assert_eq!(parsed_missing.videos()[0].compiled_index, 1);
+        assert_eq!((parsed_missing.videos()[0].width, parsed_missing.videos()[0].height), (128, 96));
+        assert!(parsed_missing.compiled.compiled_videos[1].has_scale_command);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_video_layer_draws_interleaves_with_video_sprites_by_order() {
+        let mk = |tex: &str, masked: bool, order: usize| Draw {
+            texture: tex.to_string(),
+            additive: false,
+            dim: 1.0,
+            masked,
+            order,
+            instance: GpuInstance {
+                pos: [0.0, 0.0],
+                size: [1.0, 1.0],
+                anchor: [0.5, 0.5],
+                rotation: 0.0,
+                color: [1.0, 1.0, 1.0, 1.0],
+                flip: [0.0, 0.0],
+                _pad: [0.0; 3],
+            },
+        };
+        let mut below = vec![mk("s0", false, 1), mk("bg", true, 3)];
+        let videos = vec![mk("v0", false, 0), mk("v1", false, 2)];
+        merge_video_layer_draws(&mut below, videos);
+        let names: Vec<&str> = below.iter().map(|d| d.texture.as_str()).collect();
+        let masked: Vec<bool> = below.iter().map(|d| d.masked).collect();
+        assert_eq!(names, vec!["v0", "s0", "v1", "bg"]);
+        assert_eq!(masked, vec![false, false, false, true]);
     }
 }

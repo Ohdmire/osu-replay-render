@@ -1799,9 +1799,9 @@ fn main() {
             game.map_background.as_deref(),
         );
         if let Some(p) = &parsed {
-            if let Some(v) = p.video() {
+            for (i, v) in p.videos().iter().enumerate() {
                 eprintln!(
-                    "storyboard video: {} ({}x{}@{:.3}, starts {}ms{})",
+                    "storyboard video #{i}: {} ({}x{}@{:.3}, starts {}ms{})",
                     v.path.display(),
                     v.width,
                     v.height,
