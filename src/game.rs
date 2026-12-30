@@ -82,8 +82,11 @@ pub struct ObjView {
     /// Whether this object starts a new combo (`IHasCombo.NewCombo`).
     pub new_combo: bool,
     pub colour: Colour,
-    /// `IHasComboInformation.ComboIndexWithOffsets` - the index skin combo
-    /// colour lookups use (`SkinComboColourLookup.ColourIndex`).
+    /// `IHasComboInformation.ComboIndex` - the index user skin and Argon
+    /// combo colour lookups use (no beatmap `combo_offset`).
+    pub combo_index: u32,
+    /// `IHasComboInformation.ComboIndexWithOffsets` - the index beatmap
+    /// `[Colours]` lookups use (`LegacyBeatmapSkin.GetComboColour`).
     pub combo_colour_index: u32,
     pub number: u32,
     /// Slider: full piecewise-linear path in playfield coords (relative to
@@ -1509,14 +1512,14 @@ pub fn build(
                 )
             } else {
                 // Argon skin custom colours (ArgonSkin.getComboColour):
-                // indexed by ComboIndex % len. For .osu beatmaps the combo
-                // offsets are always zero, so this equals ComboIndex.
+                // indexed by ComboIndex % len (without beatmap combo offsets).
                 Colour::from_hex(
-                    ARGON_COMBO_COLOURS[(obj.combo_index_with_offsets as usize) % ARGON_COMBO_COLOURS.len()],
+                    ARGON_COMBO_COLOURS[(obj.combo_index as usize) % ARGON_COMBO_COLOURS.len()],
                 )
             },
             number: obj.index_in_current_combo + 1,
-            combo_colour_index: obj.combo_index_with_offsets as u32,
+            combo_index: obj.combo_index,
+            combo_colour_index: obj.combo_index_with_offsets,
             slider_points,
             slider_cum,
             slider_len,
@@ -2612,15 +2615,16 @@ pub fn apply_skin_combo_colours(game: &mut GameData, skin: &crate::skin::Resolve
             _ => None,
         })
         .filter(|c| !c.is_empty());
-    let palette = match skin_colours {
-        Some(c) if force || !game.has_beatmap_colours => c,
-        _ => game.combo_colours.clone(),
+    let (palette, use_offsets) = match skin_colours {
+        Some(c) if force || !game.has_beatmap_colours => (c, false),
+        _ => (game.combo_colours.clone(), game.has_beatmap_colours),
     };
     if palette.is_empty() {
         return;
     }
     for obj in &mut game.objects {
-        obj.colour = palette[(obj.combo_colour_index as usize) % palette.len()];
+        let idx = if use_offsets { obj.combo_colour_index } else { obj.combo_index };
+        obj.colour = palette[(idx as usize) % palette.len()];
     }
 }
 
@@ -2721,10 +2725,10 @@ SliderTickRate:1
         apply_skin_combo_colours(&mut game, &skin, false);
         assert_eq!(game.objects[0].colour, beatmap_colour);
 
-        // force=true:Argon 六色覆盖谱面色。
+        // force=true:Argon 六色覆盖谱面色,且使用不含偏移的 combo_index。
         apply_skin_combo_colours(&mut game, &skin, true);
         let expected = Colour::from_hex(
-            ARGON_COMBO_COLOURS[(game.objects[0].combo_colour_index as usize) % ARGON_COMBO_COLOURS.len()],
+            ARGON_COMBO_COLOURS[(game.objects[0].combo_index as usize) % ARGON_COMBO_COLOURS.len()],
         );
         assert_eq!(game.objects[0].colour, expected);
         assert_ne!(game.objects[0].colour, beatmap_colour);
@@ -2732,6 +2736,42 @@ SliderTickRate:1
         // Toggle back to force=false: beatmap combo & custom colours restore.
         apply_skin_combo_colours(&mut game, &skin, false);
         assert_eq!(game.objects[0].colour, beatmap_colour);
+    }
+
+    #[test]
+    fn combo_offset_applies_only_to_beatmap_colours_not_skin_or_argon() {
+        let make_map = |with_colours: bool| {
+            let colours = if with_colours {
+                "[Colours]\nCombo1 : 255,0,0\nCombo2 : 0,255,0\nCombo3 : 0,0,255\nCombo4 : 255,255,0\n\n"
+            } else {
+                ""
+            };
+            format!(
+                "osu file format v14\n\n[General]\nMode: 0\n\n{colours}[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:8\n\n[TimingPoints]\n0,500,4,1,0,100,1,0\n\n[HitObjects]\n100,100,1000,5,0,0:0:0:0:\n200,100,2000,21,0,0:0:0:0:\n"
+            )
+        };
+        let skin = load_skin(None).unwrap();
+
+        // Object 1 has NC + offset=1 (type 21 = 1 | 4 | 16):
+        // combo_index = 2 (no offset), combo_colour_index = 3 (with offset).
+        let mut with_bm = load_autoplay_content(&make_map(true), 0, false, false).unwrap();
+        assert_eq!(with_bm.objects[1].combo_index, 2);
+        assert_eq!(with_bm.objects[1].combo_colour_index, 3);
+        assert_eq!(with_bm.objects[1].colour, Colour::rgba_bytes(255, 255, 0, 255)); // Combo4 (index 3 % 4)
+
+        // Forced skin colours ignore offset and use combo_index = 2.
+        apply_skin_combo_colours(&mut with_bm, &skin, true);
+        assert_eq!(with_bm.objects[1].colour, Colour::from_hex(ARGON_COMBO_COLOURS[2]));
+
+        // Toggling back restores beatmap colour using combo_colour_index = 3.
+        apply_skin_combo_colours(&mut with_bm, &skin, false);
+        assert_eq!(with_bm.objects[1].colour, Colour::rgba_bytes(255, 255, 0, 255));
+
+        // Beatmap without [Colours] uses Argon with combo_index = 2 (no offset).
+        let mut without_bm = load_autoplay_content(&make_map(false), 0, false, false).unwrap();
+        assert_eq!(without_bm.objects[1].colour, Colour::from_hex(ARGON_COMBO_COLOURS[2]));
+        apply_skin_combo_colours(&mut without_bm, &skin, false);
+        assert_eq!(without_bm.objects[1].colour, Colour::from_hex(ARGON_COMBO_COLOURS[2]));
     }
 
     #[test]
@@ -2830,6 +2870,7 @@ mod path_tests {
             fade_in: 400.0,
             new_combo: true,
             colour: Colour::WHITE,
+            combo_index: 0,
             combo_colour_index: 0,
             number: 1,
             slider_points: points,
