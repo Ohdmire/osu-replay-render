@@ -1256,10 +1256,27 @@ impl HudState {
             // `ArgonScoreCounter` (`ArgonScoreCounter.cs:20-73`): NO leading zero digits;
             // minimum 6 slots (standardised) or 8 slots (classic) filled by
             // `argon-counter-wireframes` at 0.25 opacity behind active digits.
+            // Scale down proportionally if 9+ classic digits would overflow the left edge.
             let digits = if self.classic_score { 8 } else { 6 };
             let score_text = format!("{}", self.score.display.round().max(0.0) as i64);
             let wire = "#".repeat(score_text.len().max(digits));
-            cd.draw_right_with_wireframe(list, &score_text, &wire, right, cy, 1.0, Colour::WHITE, Blend::Alpha);
+            let wire_w = cd.run_width(&wire, 1.0);
+            let max_w = (250.0 - 12.0) * m.virt;
+            let score_scale = if wire_w > max_w && wire_w > 0.0 {
+                max_w / wire_w
+            } else {
+                1.0
+            };
+            cd.draw_right_with_wireframe(
+                list,
+                &score_text,
+                &wire,
+                right,
+                cy,
+                score_scale,
+                Colour::WHITE,
+                Blend::Alpha,
+            );
         }
 
         // --- Accuracy counter --------------------------------------------------
@@ -4812,6 +4829,48 @@ SliderTickRate:1
             })
             .count();
         assert_eq!(score_wires, 6, "ArgonScoreCounter should draw 6 wireframe slots");
+
+        // 3b. Classic mode uses 8 wireframe slots for <=8 digits, expands to 9+
+        //     slots for longer ScoreV1 totals, and scales down to stay inside x >= 0.
+        let count_score_wires = |list: &DrawList| -> (usize, f32) {
+            let mut n = 0usize;
+            let mut min_x = f32::INFINITY;
+            for q in list.vertices.chunks_exact(4) {
+                if (q[0].aux[0] - crate::draw::MODE_TEXTURED).abs() < 1e-3
+                    && q[0].pos[0] < 320.0 * v
+                    && q[0].pos[1] < 120.0 * v
+                    && (q[0].color[3] - 0.25).abs() < 0.02
+                {
+                    n += 1;
+                    min_x = min_x.min(q[0].pos[0]);
+                }
+            }
+            (n, min_x)
+        };
+        let mut classic_hud = HudState::new();
+        classic_hud.set_classic_score(true);
+        let mut l_classic_0 = DrawList::new();
+        classic_hud.draw(&game, &assets, &mut l_classic_0, &mapper, 900.0);
+        let (c_wires_0, _) = count_score_wires(&l_classic_0);
+        assert_eq!(c_wires_0, 8, "classic ArgonScoreCounter should draw 8 wireframe slots");
+
+        game.score_events = vec![ScoreEvent {
+            time: 1000.0,
+            score: 1_000_000,
+            classic_score: 1_234_567_890,
+            combo: 100,
+            accuracy: 1.0,
+            counts: [100, 0, 0, 0],
+            slider_breaks: 0,
+        }];
+        let mut l_classic_big = DrawList::new();
+        // Settle the 250ms rolling animation before sampling.
+        classic_hud.draw(&game, &assets, &mut l_classic_big, &mapper, 1000.0);
+        l_classic_big.clear();
+        classic_hud.draw(&game, &assets, &mut l_classic_big, &mapper, 1500.0);
+        let (c_wires_big, min_x_big) = count_score_wires(&l_classic_big);
+        assert_eq!(c_wires_big, 10, "10-digit classic score should expand to 10 wireframe slots");
+        assert!(min_x_big >= 0.0, "10-digit classic score must not clip left edge, got min_x={min_x_big}");
 
         // 4. FontOverrides::from_dir validation (missing dir returns Err).
         assert!(crate::FontOverrides::from_dir(std::path::Path::new("/nonexistent_torus_dir_xyz")).is_err());

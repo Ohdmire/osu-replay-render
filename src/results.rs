@@ -1115,7 +1115,15 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
     let title_h = line_h_alt(assets.semibold, &title, 20.0);
     let artist_h = line_h(assets.semibold, &artist, 14.0);
     let score_text = fmt_thousands(score);
-    let score_h = line_h(assets.semibold, &score_text, 60.0) + 5.0;
+    let score_raw_w = ttf_measure(assets.light, &score_text, 60.0, -5.0).0;
+    let score_scale = if score_raw_w > inner_w && score_raw_w > 0.0 {
+        inner_w / score_raw_w
+    } else {
+        1.0
+    };
+    let score_size = 60.0 * score_scale;
+    let score_spacing = -5.0 * score_scale;
+    let score_h = line_h(assets.light, &score_text, score_size) + 5.0;
     let diff = trunc(assets.semibold, &game.map_meta.version, 16.0, 0.0, inner_w);
     let diff_h = line_h(assets.semibold, &diff, 16.0);
     let creator_line = if game.map_meta.creator.is_empty() {
@@ -1317,7 +1325,9 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
 
     y += CIRCLE_SIZE;
 
-    // Total score (lazer `TotalScoreCounter`: TorusAlternate 60 LIGHT fixedWidth).
+    // Total score (lazer `TotalScoreCounter`: TorusAlternate 60 LIGHT fixedWidth,
+    // scaled down proportionally when long classic scores exceed `inner_w`,
+    // matching `ArgonTotalScorePanel.cs:186`).
     let score_font = assets.light;
     draw_ttf_text_alt(
         list,
@@ -1326,9 +1336,9 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
         false,
         &score_text,
         px([c[0], y + (score_h - 5.0) * 0.5]),
-        60.0 * s,
+        score_size * s,
         Colour::WHITE,
-        -5.0,
+        score_spacing,
         Blend::Alpha,
     );
     y += score_h;
