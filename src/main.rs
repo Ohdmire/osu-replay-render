@@ -161,7 +161,7 @@ struct Options {
     fps: f64,
     start: Option<f64>,
     end: Option<f64>,
-    classic_score: bool,
+    classic_score: Option<bool>,
     /// User skin directory (`--skin <dir>`): legacy skin rendering;
     /// `None` uses the built-in Argon Pro skin (plain Argon is
     /// deliberately omitted; `"argon"` and `"argon-pro"` both resolve here).
@@ -571,8 +571,11 @@ fn apply_config(opts: &mut Options, c: ConfigJson) -> Result<(), String> {
     if c.start.is_some() { opts.start = c.start; }
     if c.end.is_some() { opts.end = c.end; }
     if let Some(v) = c.score {
-        if v == "classic" {
-            opts.classic_score = true;
+        match v.as_str() {
+            "classic" => opts.classic_score = Some(true),
+            "standardised" | "standardized" | "lazer" => opts.classic_score = Some(false),
+            "auto" => opts.classic_score = None,
+            _ => {}
         }
     }
     if let Some(v) = c.skin {
@@ -831,7 +834,7 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
         fps: 60.0,
         start: None,
         end: None,
-        classic_score: false,
+        classic_score: None,
         skin_dir: None,
         encoder: "auto".to_string(),
         quality: 18,
@@ -987,8 +990,11 @@ fn parse_args() -> Result<(Options, String, Option<String>), String> {
             }
             "--score" => {
                 i += 1;
-                if args.get(i).map(|s| s.as_str()) == Some("classic") {
-                    opts.classic_score = true;
+                match args.get(i).map(|s| s.as_str()) {
+                    Some("classic") => opts.classic_score = Some(true),
+                    Some("standardised") | Some("standardized") | Some("lazer") => opts.classic_score = Some(false),
+                    Some("auto") => opts.classic_score = None,
+                    _ => {}
                 }
             }
             "--skin" => {
@@ -2064,9 +2070,7 @@ fn main() {
     state.fl_size_multiplier = opts.fl_size;
     state.fl_combo_based_size = opts.fl_combo_size;
     state.kiai_flash = opts.kiai_flash;
-    if opts.classic_score {
-        state.hud.use_classic_score();
-    }
+    state.hud.set_classic_score(opts.classic_score.unwrap_or(game.classic));
 
     // Frame selection: sample the replay cleanly on a uniform drift-free
     // output-FPS grid (decoupled from 16.67ms `game.snapshots`, avoiding the
@@ -2560,7 +2564,7 @@ fn main() {
                 let bright = crate::scene::effective_brightness(sb_dim, state.break_lighten, &game, ft);
                 sb.set_dim(bright);
                 sb.set_passing(game::health_at(&game, ft) >= 0.5);
-                sb.render(ft as f32, &mut renderer, &atlas);
+                sb.render(ft, &mut renderer, &atlas);
             }
         }
         if opts.render_only {

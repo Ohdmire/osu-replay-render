@@ -63,9 +63,9 @@ const VIDEO_KEY: &str = "\0sb-video";
 pub struct VideoInfo {
     pub path: PathBuf,
     /// `Video,offset,"file"` 的 offset(map 毫秒)。
-    pub start_ms: f32,
+    pub start_ms: f64,
     /// 视频时长(毫秒);0 = 未知(无结尾淡出)。
-    pub duration_ms: f32,
+    pub duration_ms: f64,
     pub width: u32,
     pub height: u32,
     pub fps: f64,
@@ -214,7 +214,7 @@ fn probe_video(info: &mut VideoInfo, ffprobe: Option<&std::path::Path>) {
         _ => run("format=duration").and_then(|v| v.parse().ok()),
     };
     if let Some(s) = secs {
-        info.duration_ms = (s * 1000.0) as f32;
+        info.duration_ms = s * 1000.0;
     }
 }
 
@@ -584,10 +584,10 @@ fn nv12_frame_len(w: u32, h: u32) -> usize {
 
 /// 计算实际传递给 ffmpeg `-ss` 的 seek 秒数与对应的首帧 map PTS(ms)。
 /// 仅当 `seek_s > 0.01` 时才附带 `-ss`，未跳过时 `next_pts_ms` 保持在 `start_ms`。
-fn initial_video_seek_and_pts(start_ms: f32, from_map_ms: f64) -> (f64, f64) {
-    let raw_seek_s = ((from_map_ms - start_ms as f64).max(0.0) / 1000.0).max(0.0);
+fn initial_video_seek_and_pts(start_ms: f64, from_map_ms: f64) -> (f64, f64) {
+    let raw_seek_s = ((from_map_ms - start_ms).max(0.0) / 1000.0).max(0.0);
     let actual_seek_s = if raw_seek_s > 0.01 { raw_seek_s } else { 0.0 };
-    let next_pts_ms = start_ms as f64 + actual_seek_s * 1000.0;
+    let next_pts_ms = start_ms + actual_seek_s * 1000.0;
     (actual_seek_s, next_pts_ms)
 }
 
@@ -1354,7 +1354,7 @@ pub fn gameplay_trigger_events(game: &crate::game::GameData) -> Vec<TriggerEvent
         let now = p1;
         if now != prev_pass {
             events.push(TriggerEvent {
-                time: t as f32,
+                time: t,
                 kind: if now { TriggerKind::Passing } else { TriggerKind::Failing },
             });
             prev_pass = now;
@@ -1362,12 +1362,12 @@ pub fn gameplay_trigger_events(game: &crate::game::GameData) -> Vec<TriggerEvent
     }
     for ev in &game.events {
         if hit_result_ext::is_hit(ev.result) && hit_result_ext::is_scorable(ev.result) {
-            events.push(TriggerEvent { time: ev.time as f32, kind: TriggerKind::HitObjectHit });
+            events.push(TriggerEvent { time: ev.time, kind: TriggerKind::HitObjectHit });
         }
     }
     for group in crate::hitsound::trigger_sample_groups(game) {
         events.push(TriggerEvent {
-            time: group.time_ms as f32,
+            time: group.time_ms,
             kind: TriggerKind::Samples(group.samples),
         });
     }
@@ -1510,7 +1510,7 @@ impl StoryboardLayer {
 
 
     /// 标记视频时长(Kotlin MediaExtractor 探明后上报;驱动结尾淡出)。
-    pub fn set_video_duration(&mut self, ms: f32) {
+    pub fn set_video_duration(&mut self, ms: f64) {
         if let Some(v) = &mut self.video {
             v.info.duration_ms = ms;
         }
@@ -1522,14 +1522,14 @@ impl StoryboardLayer {
     ///
     /// Fail/Pass: a replay renderer has no fail state — the Pass layer
     /// shows (a passing run), like the standalone renderer's default.
-    pub fn render(&mut self, t: f32, out: &mut crate::render::Renderer, atlas: &Atlas) {
+    pub fn render(&mut self, t: f64, out: &mut crate::render::Renderer, atlas: &Atlas) {
         self.render_ext(t, out, atlas, None);
     }
 
     /// [`render`] + Android 外部投递的视频帧(先落纹理再取 draw)。
     pub fn render_ext(
         &mut self,
-        t: f32,
+        t: f64,
         out: &mut crate::render::Renderer,
         atlas: &Atlas,
         ext_frame: Option<&(u32, u32, Vec<u8>)>,
@@ -1642,18 +1642,18 @@ impl StoryboardLayer {
     /// 推进桌面视频解码器到时刻 t(非阻塞读帧直到追上或达单拍上限;
     /// 渲染时间单调递增,与管道节奏天然同步)。
     #[cfg(not(target_os = "android"))]
-    fn pump_video(&mut self, t: f32) {
+    fn pump_video(&mut self, t: f64) {
         let (w, h) = match &self.video {
             Some(v) if !v.finished && v.info.width > 0 => (v.info.width, v.info.height),
             _ => return,
         };
         if self.video_sync {
             let v = self.video.as_mut().unwrap();
-            if v.info.duration_ms > 0.0 && (t as f64) > (v.info.start_ms as f64 + v.info.duration_ms as f64) {
+            if v.info.duration_ms > 0.0 && t > (v.info.start_ms + v.info.duration_ms) {
                 v.finished = true;
                 return;
             }
-            if (t as f64) < (v.info.start_ms as f64) {
+            if t < v.info.start_ms {
                 return;
             }
             let mut pushed = false;
@@ -1664,7 +1664,7 @@ impl StoryboardLayer {
                         return;
                     }
                     v.spawn_attempts += 1;
-                    let from = v.retry_from_ms.take().unwrap_or(t as f64);
+                    let from = v.retry_from_ms.take().unwrap_or(t);
                     let info = v.info.clone();
                     let ffmpeg = self.ffmpeg_bin.clone();
                     let hw = v.effective_hwaccel(self.video_hwaccel);
@@ -1680,7 +1680,7 @@ impl StoryboardLayer {
                     }
                 }
                 let pipe_had_hw = v.source.as_ref().is_some_and(|p| p.hwaccel);
-                let (popped, eof) = v.drain_blocking(t as f64);
+                let (popped, eof) = v.drain_blocking(t);
                 if eof && v.retry_before_first_frame() {
                     v.note_hwaccel_failure(pipe_had_hw);
                     continue;
@@ -1712,7 +1712,7 @@ impl StoryboardLayer {
             // 懒启动:接近视频开始再 spawn,-ss 直接跳到当前渲染位置。
             // 失败重试(retry_from_ms)必须落回原 seek 目标:按"当前渲染
             // 时刻"重试会把从未显示过的开头裁掉。
-            if t as f64 + 1000.0 < v.info.start_ms as f64 {
+            if t + 1000.0 < v.info.start_ms {
                 return;
             }
             if v.spawn_attempts >= 2 {
@@ -1720,7 +1720,7 @@ impl StoryboardLayer {
                 return;
             }
             v.spawn_attempts += 1;
-            let from = v.retry_from_ms.take().unwrap_or(t as f64);
+            let from = v.retry_from_ms.take().unwrap_or(t);
             let info = v.info.clone();
             let ffmpeg = self.ffmpeg_bin.clone();
             let hw = v.effective_hwaccel(self.video_hwaccel);
@@ -1753,12 +1753,12 @@ impl StoryboardLayer {
                 v.note_hwaccel_failure(had_hw);
                 return;
             }
-            if pipe.needs_respawn(t as f64) {
+            if pipe.needs_respawn(t) {
                 log::info!(
                     "[video-probe] respawn: t={} next_pts={} behind={:.0}ms",
                     t,
                     pipe.next_pts_ms,
-                    t as f64 - pipe.next_pts_ms
+                    t - pipe.next_pts_ms
                 );
                 v.source = None;
                 v.spawn_attempts = 0;
@@ -1770,7 +1770,7 @@ impl StoryboardLayer {
         // 追帧期画面快速推进,内容完整。
         const PUMP_MAX_FRAMES: u32 = 4;
         let pipe_had_hw = v.source.as_ref().is_some_and(|p| p.hwaccel);
-        let (popped, eof) = v.drain(t as f64, PUMP_MAX_FRAMES);
+        let (popped, eof) = v.drain(t, PUMP_MAX_FRAMES);
         if eof && v.retry_before_first_frame() {
             // 首帧前 EOF:硬解参数不被支持时 ffmpeg 直接退出走这条,
             // 标记后重试即 CPU 解码,不裁开头。
@@ -1826,7 +1826,7 @@ impl StoryboardLayer {
             if v.source.is_some() || v.finished || v.info.width == 0 {
                 return false;
             }
-            if from_map_ms + 1000.0 < v.info.start_ms as f64 {
+            if from_map_ms + 1000.0 < v.info.start_ms {
                 return false; // 与懒启动同一门槛:视频开始还早,不值得预热
             }
             (
@@ -1905,11 +1905,11 @@ impl StoryboardLayer {
 
     /// Android:邮箱帧由 render_ext 落纹理,这里只更新时间戳。
     #[cfg(target_os = "android")]
-    fn pump_video(&mut self, _t: f32) {}
+    fn pump_video(&mut self, _t: f64) {}
 
 /// 视频层 draw(lazer `DrawableStoryboardVideo`:居中、Fill 铺满、
 /// 起始 500ms 淡入、结尾前 500ms 淡出;Video 层在 Background 之下)。
-    fn video_draw(&self, t: f32) -> Option<Draw> {
+    fn video_draw(&self, t: f64) -> Option<Draw> {
         let v = self.video.as_ref()?;
         if self.sb.texture(VIDEO_KEY).is_none() {
             return None; // 还没有任何帧
@@ -1946,7 +1946,7 @@ impl StoryboardLayer {
                 size,
                 anchor: [0.5, 0.5],
                 rotation: 0.0,
-                color: [1.0 * self.dim, 1.0 * self.dim, 1.0 * self.dim, alpha],
+                color: [1.0 * self.dim, 1.0 * self.dim, 1.0 * self.dim, alpha as f32],
                 flip: [0.0, 0.0],
                 _pad: [0.0; 3],
             },
@@ -2256,7 +2256,7 @@ mod opp_video_chain_tests {
         .expect("write osu");
         let parsed = parse_beatmap(&osu, None).expect("只有视频的故事板可解析");
         assert!(parsed.video_only, "只有视频 → 强制宽屏视口");
-        assert!(!parsed.compiled.widescreen, "谱面本身仍是非宽屏标记");
+        assert!(parsed.compiled.widescreen, "osu-parse 0.3.0 已直接对齐 lazer onlyHasVideoElements → 宽屏");
 
         // 对照:同一张图多一个精灵(视频文件缺失不影响判定)→ 保持 4:3。
         let osu2 = dir.join("nonwide-sprites.osu");
@@ -2267,6 +2267,7 @@ mod opp_video_chain_tests {
         .expect("write osu2");
         let parsed2 = parse_beatmap(&osu2, None).expect("带精灵的故事板可解析");
         assert!(!parsed2.video_only, "有精灵 → 按谱面标记 4:3");
+        assert!(!parsed2.compiled.widescreen, "有精灵 → 保持谱面标记 4:3");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
