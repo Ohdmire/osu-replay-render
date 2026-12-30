@@ -1557,19 +1557,20 @@ pub fn build(
     }
 
     // Full score state timeline.
-    // Match `osu_replay_judge::engine::Engine::stable_slider_breaks`: a
-    // combo-breaking `LargeTickMiss` (head/tick/repeat) on a slider whose body
-    // did NOT end in full `Miss` counts once per slider (`slider_break_times`
-    // records both classic & lazer sliders for progress overlay markers;
-    // `running_sb` stays classic-only for `SbCounterMode::Auto`).
+    // Match `osu_replay_judge::engine::Engine::stable_slider_breaks`: on a
+    // non-missed slider (`result != Miss`), each contiguous run of
+    // `LargeTickMiss` events counts once (`slider_break_times` records both
+    // classic & lazer break runs for progress overlay markers; `running_sb`
+    // stays classic-only for `SbCounterMode::Auto`). Re-catching any nested
+    // hit closes the run so a later `LargeTickMiss` on the same slider counts
+    // as a separate SB.
     let slider_missed_body: std::collections::HashSet<usize> = engine
         .timeline
         .iter()
         .filter(|e| e.label == "slider" && e.result == HitResult::Miss)
         .map(|e| e.object_index)
         .collect();
-    let mut sb_counted: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut sb_marker_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut sb_in_run: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut full_miss_times: Vec<f64> = Vec::new();
     let mut slider_break_times: Vec<f64> = Vec::new();
     let mut running_sb = 0u32;
@@ -1587,12 +1588,17 @@ pub fn build(
                     full_miss_times.push(e.time);
                 }
                 HitResult::LargeTickMiss if !slider_missed_body.contains(&e.object_index) => {
-                    if sb_marker_seen.insert(e.object_index) {
+                    if sb_in_run.insert(e.object_index) {
                         slider_break_times.push(e.time);
+                        if classic {
+                            running_sb += 1;
+                        }
                     }
-                    if classic && sb_counted.insert(e.object_index) {
-                        running_sb += 1;
-                    }
+                }
+                HitResult::LargeTickHit | HitResult::SmallTickHit | HitResult::SliderTailHit
+                    if !slider_missed_body.contains(&e.object_index) =>
+                {
+                    sb_in_run.remove(&e.object_index);
                 }
                 _ => {}
             }
@@ -3532,6 +3538,60 @@ SliderTickRate:1
         assert_eq!(slider_breaks_at(&game, 6000.0), 1);
 
         // Clean up temp dir.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classic_replay_counts_per_break_run_on_multi_tick_slider() {
+        let dir = std::env::temp_dir().join(format!(
+            "osu_replay_render_sb_runs_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let map_path = dir.join("map.osu");
+        let osr_consecutive = dir.join("consec.osr");
+        let osr_two_runs = dir.join("two.osr");
+
+        // beat_length=500, SV=1.4 -> 0.28 px/ms; length 420 -> 1500ms (1000..2500)
+        // ticks at 1500 (240,100) and 2000 (380,100); tail at 2500 (520,100).
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,100,1000,2,0,L|520:100,1,420
+";
+        std::fs::write(&map_path, map).unwrap();
+
+        // Consecutive misses (head + tick0), then catch tick1 (t=1950..2050) & tail (t=2450..2550) -> 1 SB run.
+        let blob_consec = "500|380|100|0,1450|380|100|1,100|380|100|1,400|520|100|1,100|520|100|1,";
+        std::fs::write(&osr_consecutive, build_synthetic_osr(0, blob_consec)).unwrap();
+        let g_consec = load_with_pp(map_path.to_str().unwrap(), osr_consecutive.to_str().unwrap(), false).unwrap();
+        assert_eq!(g_consec.slider_breaks_at(3000.0), 1);
+        assert_eq!(g_consec.slider_break_times.len(), 1);
+
+        // Miss head (delayed at >1120), catch tick0 at 1450..1550, release & miss tick1 at 2000, catch tail at 2450..2550 -> 2 SB runs.
+        let blob_two = "500|240|100|0,950|240|100|1,100|240|100|1,50|240|100|0,850|520|100|1,100|520|100|1,";
+        std::fs::write(&osr_two_runs, build_synthetic_osr(0, blob_two)).unwrap();
+        let g_two = load_with_pp(map_path.to_str().unwrap(), osr_two_runs.to_str().unwrap(), false).unwrap();
+        assert_eq!(g_two.slider_breaks_at(1000.0), 0);
+        assert_eq!(g_two.slider_breaks_at(1600.0), 1);
+        assert_eq!(g_two.slider_breaks_at(3000.0), 2);
+        assert_eq!(g_two.slider_break_times.len(), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

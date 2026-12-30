@@ -1570,16 +1570,16 @@ dependencies = [
 
 [[package]]
 name = "osu_replay_judge"
-version = "0.3.15"
+version = "0.3.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaa227dc11ec6f80d81b842ecd6cdce9fb64d7758732624a2bea39f3abdcdd4a"
+checksum = "f6687446ad9ea1bd953b7dec6bc04a51bf3c32f8c2df2a7c2965cdf9752c045f"
 dependencies = [
  "osu-parse",
 ]
 
 [[package]]
 name = "osu_replay_render"
-version = "0.16.4"
+version = "0.16.5"
 dependencies = [
  "ab_glyph",
  "jpeg-decoder",
