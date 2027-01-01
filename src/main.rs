@@ -1859,11 +1859,14 @@ fn main() {
         opts.width.min(1920).max(1) & !1,
         opts.height.min(1080).max(1) & !1,
     );
-    let storyboard_slots = sb_parsed.as_ref().map(|p| osu_replay_render::StoryboardSlots {
-        width: sb_slot.0,
-        height: sb_slot.1,
-        foreground: p.has_foreground(),
-    });
+    let storyboard_slots = sb_parsed
+        .as_ref()
+        .filter(|p| p.has_visuals())
+        .map(|p| osu_replay_render::StoryboardSlots {
+            width: sb_slot.0,
+            height: sb_slot.1,
+            foreground: p.has_foreground(),
+        });
 
     // Skin resolution (`--skin <dir>`: user legacy skin with argon
     // fallbacks). Default combo colours: the beatmap's `[Colours]` win
@@ -2008,7 +2011,7 @@ fn main() {
             }
         }
     }
-    let mut sb_layer = sb_parsed.map(|p| {
+    let mut sb_layer = sb_parsed.filter(|p| p.has_visuals()).map(|p| {
         let events = osu_replay_render::storyboard::gameplay_trigger_events(&game);
         let mut layer = p.into_layer(renderer.device(), renderer.queue(), sb_slot.0, sb_slot.1);
         layer.arm_triggers(&events);

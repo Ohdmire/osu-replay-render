@@ -1546,17 +1546,17 @@ dependencies = [
 
 [[package]]
 name = "osu-parse"
-version = "0.3.4"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "876bc57029cd7c991dfb557036abb339d241e71351472a8cfd0650eefab2f849"
+checksum = "018c5168f080ebc2e0ce2e74e3fa895dbbcd2ffed235add4210821380248ee66"
 dependencies = [
  "lzma-rs",
 ]
 
 [[package]]
 name = "osu-storyboard-render"
-version = "0.4.0"
-source = "git+https://github.com/Ohdmire/osu-storyboard-render.git#deb52ef1baced8719fea821a6401bf912b18f346"
+version = "0.4.1"
+source = "git+https://github.com/Ohdmire/osu-storyboard-render.git#cda4fd67b1bdf36c8bc91c8a8e57a3ac1bac98d7"
 dependencies = [
  "anime4k-wgpu",
  "anyhow",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "osu_replay_render"
-version = "0.16.8"
+version = "0.16.9"
 dependencies = [
  "ab_glyph",
  "jpeg-decoder",

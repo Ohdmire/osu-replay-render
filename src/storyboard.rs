@@ -122,11 +122,28 @@ pub struct ParsedStoryboard {
 
 /// 在目录里大小写不敏感地找文件名(视频/素材常与声明大小写不符)。
 fn resolve_file(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
-    let direct = dir.join(name);
+    let norm = osu_parse::clean_filename(name);
+    let direct = dir.join(&norm);
     if direct.is_file() {
         return Some(direct);
     }
-    let lower = name.to_lowercase();
+    let lower = norm.to_lowercase();
+    if lower.contains('/') {
+        let mut cur = dir.to_path_buf();
+        for seg in lower.split('/').filter(|s| !s.is_empty()) {
+            let next = std::fs::read_dir(&cur)
+                .ok()?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_lowercase() == seg)
+                })?;
+            cur = next;
+        }
+        return cur.is_file().then_some(cur);
+    }
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
@@ -372,10 +389,10 @@ pub fn parse_beatmap_sourced(
 
 /// 视频文件名经宿主回调解析(原样;失败回退去掉目录部分再试)。
 fn resolve_file_name(resolve: &dyn Fn(&str) -> Option<PathBuf>, name: &str) -> Option<PathBuf> {
-    resolve(name).or_else(|| {
-        let norm = name.trim().trim_matches('"').replace('\\', "/");
-        norm.rsplit('/').next().and_then(|base| resolve(base))
-    })
+    let norm = osu_parse::clean_filename(name);
+    resolve(&norm)
+        .or_else(|| resolve(name))
+        .or_else(|| norm.rsplit('/').next().and_then(|base| resolve(base)))
 }
 
 /// 两个解析入口的共享装配:视频探测、接管型背景剔除、背景抑制判定、
@@ -471,6 +488,12 @@ fn finish_storyboard(
 }
 
 impl ParsedStoryboard {
+    /// Whether the storyboard has any drawable sprites or videos (as opposed to
+    /// sample-only storyboards that only carry audio events).
+    pub fn has_visuals(&self) -> bool {
+        !self.compiled.elements.is_empty() || !self.videos.is_empty()
+    }
+
     /// Whether the storyboard uses Foreground/Overlay layers (drives the
     /// `Region::StoryboardForeground` atlas slot and the scene's above-
     /// playfield draw).
@@ -2712,5 +2735,33 @@ duration=12.5
         let masked: Vec<bool> = below.iter().map(|d| d.masked).collect();
         assert_eq!(names, vec!["v0", "s0", "v1", "bg"]);
         assert_eq!(masked, vec![false, false, false, true]);
+    }
+
+    #[test]
+    fn replaces_background_and_resolve_file_name_collapse_double_backslashes() {
+        let osu_norm = "osu file format v14\n[Events]\nSprite,Background,Centre,\"sb/bg.jpg\",320,240\n F,0,0,1000,1\n";
+        let p1 = parse_beatmap_sourced(osu_norm, None, Some("sb\\\\bg.jpg"), &|_| None, None, Assets::memory(Default::default()))
+            .expect("parsed");
+        assert!(p1.replaces_background());
+
+        let osu_raw = "osu file format v14\n[Events]\nSprite,Background,Centre,\"sb\\\\bg.jpg\",320,240\n F,0,0,1000,1\n";
+        let p2 = parse_beatmap_sourced(osu_raw, None, Some("sb/bg.jpg"), &|_| None, None, Assets::memory(Default::default()))
+            .expect("parsed");
+        assert!(p2.replaces_background());
+
+        let resolved = resolve_file_name(
+            &|name| (name == "sb/video.mp4").then(|| PathBuf::from("/virtual/sb/video.mp4")),
+            "sb\\\\video.mp4",
+        );
+        assert_eq!(resolved, Some(PathBuf::from("/virtual/sb/video.mp4")));
+    }
+
+    #[test]
+    fn sample_only_storyboard_has_no_visuals() {
+        let osu = "osu file format v14\n[Events]\n0,0,\"bg.jpg\",0,0\nSample,1000,0,\"voice.wav\",100\n";
+        let parsed = parse_beatmap_sourced(osu, None, Some("bg.jpg"), &|_| None, None, Assets::memory(Default::default()))
+            .expect("sample-only storyboard should parse");
+        assert_eq!(parsed.samples.len(), 1);
+        assert!(!parsed.has_visuals());
     }
 }

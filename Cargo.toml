@@ -1,6 +1,6 @@
 [package]
 name = "osu_replay_render"
-version = "0.16.8"
+version = "0.16.9"
 edition = "2024"
 license = "MIT"
 
@@ -12,7 +12,7 @@ upscale = ["osu-storyboard-render/upscale"]
 [dependencies]
 osu_replay_judge = "0.3.19"
 # Shared .osu/.osb/.osr parsing (same version osu_replay_judge uses).
-osu-parse = "0.3.4"
+osu-parse = "0.3.6"
 rosu-pp = { git = "https://github.com/Apeuriox/rosu-pp.git", branch = "pp-rework-202607" }
 # Beatmap storyboard layer (.osu Events + shared .osb) — same checkout as
 # the standalone renderer, library target only (no winit/zip on Android).

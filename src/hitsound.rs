@@ -911,7 +911,7 @@ impl DirectorySampleStore {
 
 impl BeatmapSampleStore for DirectorySampleStore {
     fn sample_path(&self, stem: &str) -> Option<std::path::PathBuf> {
-        let stem = stem.replace('\\', "/").trim_start_matches('/').to_lowercase();
+        let stem = osu_parse::clean_filename(stem).trim_start_matches('/').to_lowercase();
         let bare = stem.rsplit('/').next().unwrap_or(&stem).to_string();
         // Try full relative path first (supports subdirectory `hitSample` filenames),
         // then fall back to bare filename (flat layout).
