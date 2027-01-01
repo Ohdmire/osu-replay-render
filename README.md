@@ -156,4 +156,8 @@ if renderer.pending_len() > 0 {
 - 架构：解析式 SDF 无 MSAA 渲染（滑条本体 `R16Float` 预通道）+ 3 槽位 GPU NV12 异步回读编码。
 - 验证：`cargo test --release`、`scripts/check-nv12.sh`、`scripts/check-stable-results.sh`。
 
-MIT
+## 许可与版权
+
+- 源代码：[MIT](LICENSE)
+- `assets/` 中的纹理、图标与音效来自 [ppy/osu-resources](https://github.com/ppy/osu-resources)（CC BY-NC 4.0）
+- `assets/fonts/Exo2-*.ttf` 为 **Exo 2** 字体（[SIL OFL 1.1](assets/fonts/OFL-Exo2.txt)）；Torus / Venera 未随仓库提供，可通过 `--torus-dir` / `--venera-font` 加载
