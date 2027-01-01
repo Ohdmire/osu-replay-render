@@ -764,6 +764,11 @@ pub struct GameData {
     /// `OnPressed`/`OnReleased` at replay timestamps, matching lazer's
     /// `FrameStabilityContainer` sub-step dispatch).
     pub cursor_actions: Vec<CursorActionEvent>,
+    /// Gameplay button presses blocked by `AL` (`OsuModAlternate`) / `SG`
+    /// (`OsuModSingleTap`), in time order. Drives cursor red flash
+    /// (`FlashColour(Red, 1000ms, OutQuint)`) and suppresses blocked cursor
+    /// ripples/expand while leaving `key_transitions` / `key_events` raw.
+    pub blocked_presses: Vec<(f64, osu_replay_judge::engine::Action)>,
     /// Exact raw replay cursor trajectory `(time, x, y)` sorted by time
     /// (playfield coordinates, `OsuFramedReplayInputHandler` source).
     /// Avoids 16.67ms (25ms under DT) snapshot downsampling on fast jumps,
@@ -1099,6 +1104,13 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
         };
         engine.set_score_multiplier(total_mult);
     }
+    if !classic && !mods.relax && !mods.autoplay {
+        if lazer_mods.alternate && !lazer_mods.single_tap {
+            engine.set_input_block_mode(osu_replay_judge::engine::InputBlockMode::Alternate);
+        } else if lazer_mods.single_tap && !lazer_mods.alternate {
+            engine.set_input_block_mode(osu_replay_judge::engine::InputBlockMode::SingleTap);
+        }
+    }
     engine.set_base_difficulty(map.difficulty.hp, map.difficulty.od, map.difficulty.cs);
     engine.set_legacy_replay_version(rep.header.version);
     engine.run(&rep.frames);
@@ -1112,7 +1124,7 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
     let (raw_key_transitions, _) = build_key_transitions(&rep.frames);
     if !is_rx {
         data.key_transitions = raw_key_transitions;
-        data.cursor_actions = build_cursor_actions(&rep.frames);
+        data.cursor_actions = build_cursor_actions_with_blocked(&rep.frames, &data.blocked_presses);
     } else {
         data.key_transitions[2] = raw_key_transitions.into_iter().nth(2).unwrap_or_default();
     }
@@ -1947,6 +1959,7 @@ pub fn build(
         key_events: Vec::new(),
         key_transitions,
         cursor_actions: build_cursor_actions_from_snapshots(&engine.snapshots),
+        blocked_presses: engine.blocked_presses.clone(),
         cursor_frames: engine
             .snapshots
             .iter()
@@ -2291,8 +2304,39 @@ fn build_key_transitions_from_snapshots(
 /// frames (`FramedReplayInputHandler` time order, `ReplayState` diff,
 /// `RulesetInputManager` release-before-press, `OsuCursorContainer` `downCount`).
 pub fn build_cursor_actions(frames: &[replay::ReplayFrame]) -> Vec<CursorActionEvent> {
+    build_cursor_actions_with_blocked(frames, &[])
+}
+
+/// Like [`build_cursor_actions`], but excludes `InputBlockingMod` (`AL`/`SG`)
+/// blocked presses so `OsuCursorContainer.OnPressed` does not expand on them
+/// (while keeping `Contract` suppressed when `downCount` was already 0).
+pub fn build_cursor_actions_with_blocked(
+    frames: &[replay::ReplayFrame],
+    blocked: &[(f64, osu_replay_judge::engine::Action)],
+) -> Vec<CursorActionEvent> {
     let mut order: Vec<usize> = (0..frames.len()).collect();
     order.sort_by(|&a, &b| frames[a].time.total_cmp(&frames[b].time));
+
+    let mut consumed = if blocked.is_empty() {
+        Vec::new()
+    } else {
+        vec![false; blocked.len()]
+    };
+    let mut bi = 0usize;
+    let mut take_blocked = |time: f64, action: osu_replay_judge::engine::Action| -> bool {
+        while bi < blocked.len() && (blocked[bi].0 < time || consumed[bi]) {
+            bi += 1;
+        }
+        let mut j = bi;
+        while j < blocked.len() && blocked[j].0 == time {
+            if !consumed[j] && blocked[j].1 == action {
+                consumed[j] = true;
+                return true;
+            }
+            j += 1;
+        }
+        false
+    };
 
     let mut out = Vec::new();
     let mut prev_left = false;
@@ -2308,20 +2352,24 @@ pub fn build_cursor_actions(frames: &[replay::ReplayFrame]) -> Vec<CursorActionE
         prev_left = f.left;
         prev_right = f.right;
 
+        let acc_left = prs_left && !take_blocked(f.time, osu_replay_judge::engine::Action::Left);
+        let acc_right = prs_right && !take_blocked(f.time, osu_replay_judge::engine::Action::Right);
+
         let rel_n = (rel_left as i32) + (rel_right as i32);
-        let prs_n = (prs_left as i32) + (prs_right as i32);
+        let acc_prs_n = (acc_left as i32) + (acc_right as i32);
+        let prev_down = down_count;
 
         if rel_n > 0 {
             down_count = (down_count - rel_n).max(0);
-            if down_count == 0 && prs_n == 0 {
+            if prev_down > 0 && down_count == 0 && acc_prs_n == 0 {
                 out.push(CursorActionEvent {
                     time: f.time,
                     kind: CursorActionKind::Contract,
                 });
             }
         }
-        if prs_n > 0 {
-            down_count += prs_n;
+        if acc_prs_n > 0 {
+            down_count += acc_prs_n;
             out.push(CursorActionEvent {
                 time: f.time,
                 kind: CursorActionKind::Expand,
@@ -3816,6 +3864,166 @@ SliderTickRate:1
         assert_eq!(sounds, vec![2, 4, 8]);
         let events = crate::hitsound::collect_events(&game, &game.sample_data);
         assert!(!events.is_empty());
+    }
+
+    #[test]
+    fn cursor_actions_filter_blocked_presses() {
+        use osu_replay_judge::engine::Action;
+        let f = |time, left, right| replay::ReplayFrame {
+            time,
+            position: (100.0, 100.0),
+            left,
+            right,
+            smoke: false,
+        };
+        let frames = vec![
+            // Left press blocked while down_count == 0 -> no Expand, and release emits no Contract.
+            f(1000.0, true, false),
+            f(1050.0, false, false),
+            // Right press accepted -> Expand.
+            f(1100.0, false, true),
+            // Left press blocked while Right is held -> no extra Expand.
+            f(1120.0, true, true),
+            // Release Right -> down_count drops 1 -> 0 -> Contract.
+            f(1150.0, true, false),
+            // Release blocked Left when down_count is already 0 -> no extra Contract.
+            f(1180.0, false, false),
+        ];
+        let blocked = vec![(1000.0, Action::Left), (1120.0, Action::Left)];
+        let actions: Vec<(f64, CursorActionKind)> =
+            build_cursor_actions_with_blocked(&frames, &blocked)
+                .into_iter()
+                .map(|e| (e.time, e.kind))
+                .collect();
+        assert_eq!(
+            actions,
+            vec![
+                (1100.0, CursorActionKind::Expand),
+                (1150.0, CursorActionKind::Contract),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_with_pp_applies_al_and_sg_input_blocking() {
+        use osu_replay_judge::engine::Action;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            if s.is_empty() {
+                buf.push(0);
+            } else {
+                buf.push(0x0b);
+                let mut n = s.len();
+                loop {
+                    let mut b = (n & 0x7f) as u8;
+                    n >>= 7;
+                    if n != 0 {
+                        b |= 0x80;
+                    }
+                    buf.push(b);
+                    if n == 0 {
+                        break;
+                    }
+                }
+                buf.extend_from_slice(s.as_bytes());
+            }
+        };
+        let build_osr = |frames_csv: &str, score_info_json: &str| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.push(0);
+            b.extend_from_slice(&30_000_001i32.to_le_bytes());
+            push_str(&mut b, "md5");
+            push_str(&mut b, "player");
+            push_str(&mut b, "rmd5");
+            b.extend_from_slice(&[0u8; 23]);
+            push_str(&mut b, "");
+            b.extend_from_slice(&0u64.to_le_bytes());
+            let mut comp_frames = Vec::new();
+            lzma_rs::lzma_compress(
+                &mut std::io::Cursor::new(frames_csv.as_bytes()),
+                &mut comp_frames,
+            )
+            .unwrap();
+            b.extend_from_slice(&(comp_frames.len() as i32).to_le_bytes());
+            b.extend_from_slice(&comp_frames);
+            b.extend_from_slice(&0u64.to_le_bytes());
+            let mut comp_info = Vec::new();
+            lzma_rs::lzma_compress(
+                &mut std::io::Cursor::new(score_info_json.as_bytes()),
+                &mut comp_info,
+            )
+            .unwrap();
+            b.extend_from_slice(&(comp_info.len() as i32).to_le_bytes());
+            b.extend_from_slice(&comp_info);
+            b
+        };
+
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,500,1,0,0:0:0:0:
+200,100,1000,1,0,0:0:0:0:
+";
+        let dir = std::env::temp_dir().join(format!(
+            "osu_replay_render_alsg_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map_path = dir.join("map.osu");
+        std::fs::write(&map_path, osu).unwrap();
+
+        // AL: L at 500, release at 501, L at 1000 (blocked), release at 1001.
+        let al_osr = dir.join("al.osr");
+        std::fs::write(
+            &al_osr,
+            build_osr(
+                "500|100|100|4,1|100|100|0,499|200|100|4,1|200|100|0,-12345|0|0|0,",
+                r#"{"mods":[{"acronym":"AL"}]}"#,
+            ),
+        )
+        .unwrap();
+        let al_game =
+            load_with_pp(map_path.to_str().unwrap(), al_osr.to_str().unwrap(), false).unwrap();
+        assert_eq!(al_game.final_max_combo, 1);
+        assert_eq!(al_game.blocked_presses, vec![(1000.0, Action::Left)]);
+        assert!(al_game.key_transitions[0].iter().any(|e| e.pressed && e.time == 1000.0));
+        assert!(!al_game
+            .cursor_actions
+            .iter()
+            .any(|e| e.kind == CursorActionKind::Expand && e.time == 1000.0));
+
+        // SG: L at 500, release at 501, R at 1000 (blocked), release at 1001.
+        let sg_osr = dir.join("sg.osr");
+        std::fs::write(
+            &sg_osr,
+            build_osr(
+                "500|100|100|4,1|100|100|0,499|200|100|8,1|200|100|0,-12345|0|0|0,",
+                r#"{"mods":[{"acronym":"SG"}]}"#,
+            ),
+        )
+        .unwrap();
+        let sg_game =
+            load_with_pp(map_path.to_str().unwrap(), sg_osr.to_str().unwrap(), false).unwrap();
+        assert_eq!(sg_game.final_max_combo, 1);
+        assert_eq!(sg_game.blocked_presses, vec![(1000.0, Action::Right)]);
+        assert!(sg_game.key_transitions[1].iter().any(|e| e.pressed && e.time == 1000.0));
+        assert!(!sg_game
+            .cursor_actions
+            .iter()
+            .any(|e| e.kind == CursorActionKind::Expand && e.time == 1000.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

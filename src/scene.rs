@@ -1173,6 +1173,70 @@ pub(crate) fn cursor_expand_at(
     }
 }
 
+const CURSOR_FLASH_DURATION: f64 = 1000.0;
+
+/// `InputBlockingMod`: `ruleset.Cursor.FlashColour(Colour4.Red, 1000, Easing.OutQuint)`
+/// on `OsuCursorContainer` (beatmap clock). A newer blocked press restarts the
+/// flash from pure red back to white.
+pub(crate) fn cursor_flash_tint_at(
+    blocked_presses: &[(f64, osu_replay_judge::engine::Action)],
+    t: f64,
+) -> Colour {
+    let idx = blocked_presses.partition_point(|&(bt, _)| bt <= t);
+    if idx == 0 {
+        return Colour::WHITE;
+    }
+    let dt = t - blocked_presses[idx - 1].0;
+    if !(0.0..CURSOR_FLASH_DURATION).contains(&dt) {
+        return Colour::WHITE;
+    }
+    let frac = Easing::OutQuint.apply(dt / CURSOR_FLASH_DURATION) as f32;
+    if frac <= 0.0 {
+        return Colour::rgb(1.0, 0.0, 0.0);
+    }
+    Colour::lerp_linear(Colour::rgb(1.0, 0.0, 0.0), Colour::WHITE, frac)
+}
+
+fn is_ripple_blocked(
+    transitions: &[crate::game::KeyTransition],
+    ev_idx: usize,
+    blocked: &[(f64, osu_replay_judge::engine::Action)],
+    action: osu_replay_judge::engine::Action,
+) -> bool {
+    if blocked.is_empty() {
+        return false;
+    }
+    let t = transitions[ev_idx].time;
+    let start = blocked.partition_point(|&(bt, _)| bt < t);
+    let blocked_n = blocked[start..]
+        .iter()
+        .take_while(|&&(bt, _)| bt == t)
+        .filter(|&&(_, ba)| ba == action)
+        .count();
+    if blocked_n == 0 {
+        return false;
+    }
+    // Handle rare dt==0 double-press on the same key (e.g. 1->0->1): the
+    // blocked presses are the later ones at timestamp `t`.
+    let mut total_at_t = 0usize;
+    let mut rank = 0usize;
+    let mut j = ev_idx;
+    while j > 0 && transitions[j - 1].time == t {
+        j -= 1;
+    }
+    while j < transitions.len() && transitions[j].time == t {
+        if transitions[j].pressed {
+            if j < ev_idx {
+                rank += 1;
+            }
+            total_at_t += 1;
+        }
+        j += 1;
+    }
+    let accepted_n = total_at_t.saturating_sub(blocked_n);
+    rank >= accepted_n
+}
+
 fn timing_beat_at(
     timing_points: &[osu_parse::beatmap::TimingPoint],
     t: f64,
@@ -2380,13 +2444,14 @@ impl SceneState {
         if self.show_cursor && self.ns_alpha > 0.001 {
             let saved = list.global_alpha;
             list.global_alpha *= self.ns_alpha;
+            let cursor_tint = cursor_flash_tint_at(&game.blocked_presses, t);
             if self.show_cursor_trail {
-                self.draw_trail(list, assets, t, rate);
+                self.draw_trail(list, assets, t, rate, cursor_tint);
             }
             if self.show_cursor_ripples {
-                self.draw_ripples(game, list, assets, t);
+                self.draw_ripples(game, list, assets, t, cursor_tint);
             }
-            draw_cursor(self.legacy.as_ref(), assets, list, cursor_screen, self.cursor_expand as f32, self.cursor_size, self.mapper.virt, t, rate);
+            draw_cursor(self.legacy.as_ref(), assets, list, cursor_screen, self.cursor_expand as f32, self.cursor_size, self.mapper.virt, t, rate, cursor_tint);
             list.global_alpha = saved;
         }
         }
@@ -2516,7 +2581,7 @@ impl SceneState {
         self.trail.retain(|p| (t - p.time).abs() < fade);
     }
 
-    fn draw_trail(&mut self, list: &mut DrawList, assets: &Assets, t: f64, rate: f64) {
+    fn draw_trail(&mut self, list: &mut DrawList, assets: &Assets, t: f64, rate: f64, tint: Colour) {
         let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
         // Legacy trail (`LegacyCursorTrail`): sprite trail; disjoint skins
         // (no cursormiddle) drop one part every 1000/60 real ms with a 150ms
@@ -2559,7 +2624,7 @@ impl SceneState {
                     at,
                     [w, h],
                     p.rotation,
-                    Colour::WHITE.opacity(alpha),
+                    tint.opacity(alpha),
                     if lg.disjoint_trail { Blend::Alpha } else { Blend::Additive },
                 );
             }
@@ -2574,23 +2639,33 @@ impl SceneState {
                 // `CursorTrail.cs`: each part stores its birth `NewPartScale`
                 // (`p.scale`) rather than resizing with the live cursor scale.
                 let radius = ARGON_TRAIL_UNITS * 0.5 * self.mapper.pf * p.scale * self.cursor_size;
-                list.glow(p.pos, radius, Colour::WHITE.opacity(alpha));
+                list.glow(p.pos, radius, tint.opacity(alpha));
             }
         }
     }
 
-    /// `CursorRipple` + `DefaultCursorRipple`: 700ms scale 0.1�? Out and
-    /// fade 1�?. A skin `cursor-ripple` sprite replaces the 128-unit ring
+    /// `CursorRipple` + `DefaultCursorRipple`: 700ms scale 0.1→1 Out and
+    /// fade 1→0. A skin `cursor-ripple` sprite replaces the 128-unit ring
     /// (`OsuLegacySkinTransformer`); the stable 50% scale / 20% opacity
     /// hack stays commented out upstream, so it is not applied here.
-    fn draw_ripples(&self, game: &GameData, list: &mut DrawList, assets: &Assets, t: f64) {
+    fn draw_ripples(&self, game: &GameData, list: &mut DrawList, assets: &Assets, t: f64, tint: Colour) {
         // `CursorRippleVisualiser.OnPressed`: fires on every `OsuAction` press
-        // (`LeftButton`, `RightButton`, `Smoke`) at the exact replay timestamp.
-        for transitions in &game.key_transitions {
+        // (`LeftButton`, `RightButton`, `Smoke`) at the exact replay timestamp,
+        // except `LeftButton`/`RightButton` presses blocked by `InputBlockingMod`.
+        for (k, transitions) in game.key_transitions.iter().enumerate() {
+            let action = match k {
+                0 => Some(osu_replay_judge::engine::Action::Left),
+                1 => Some(osu_replay_judge::engine::Action::Right),
+                _ => None,
+            };
             let end = transitions.partition_point(|e| e.time <= t);
             let start = transitions[..end].partition_point(|e| e.time <= t - 700.0);
-            for ev in &transitions[start..end] {
+            for ev_idx in start..end {
+                let ev = &transitions[ev_idx];
                 if !ev.pressed {
+                    continue;
+                }
+                if action.is_some_and(|a| is_ripple_blocked(transitions, ev_idx, &game.blocked_presses, a)) {
                     continue;
                 }
                 let age = t - ev.time;
@@ -2612,14 +2687,14 @@ impl SceneState {
                         pos,
                         [w, h],
                         0.0,
-                        Colour::WHITE.opacity(fade),
+                        tint.opacity(fade),
                         Blend::Additive,
                     );
                 } else {
                     // RingPiece(3) inside a 128 box, alpha 0.1, additive.
                     let radius = 64.0 * self.cursor_size * grow * self.mapper.pf;
                     let thickness = 3.0 * self.cursor_size * grow * self.mapper.pf;
-                    let col = Colour::WHITE.opacity(0.1 * fade);
+                    let col = tint.opacity(0.1 * fade);
                     list.ring(pos, radius, thickness, col, col, Blend::Additive);
                 }
             }
@@ -6015,6 +6090,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cursor_flash_tint_curve_and_retrigger() {
+        use osu_replay_judge::engine::Action;
+        let blocked = vec![(1000.0, Action::Left), (1300.0, Action::Left)];
+        let red = Colour::rgb(1.0, 0.0, 0.0);
+
+        assert_eq!(cursor_flash_tint_at(&blocked, 999.0), Colour::WHITE);
+        assert_eq!(cursor_flash_tint_at(&blocked, 1000.0), red);
+
+        let expected_mid =
+            Colour::lerp_linear(red, Colour::WHITE, Easing::OutQuint.apply(0.5) as f32);
+        let at_200 = cursor_flash_tint_at(&blocked, 1200.0);
+        let expected_200 =
+            Colour::lerp_linear(red, Colour::WHITE, Easing::OutQuint.apply(0.2) as f32);
+        assert!((at_200.g - expected_200.g).abs() < 1e-5);
+        assert!((at_200.b - expected_200.b).abs() < 1e-5);
+
+        // Retrigger at 1300 resets back to pure red.
+        assert_eq!(cursor_flash_tint_at(&blocked, 1300.0), red);
+        let at_1800 = cursor_flash_tint_at(&blocked, 1800.0);
+        assert!((at_1800.g - expected_mid.g).abs() < 1e-5);
+        assert!((at_1800.b - expected_mid.b).abs() < 1e-5);
+
+        assert_eq!(cursor_flash_tint_at(&blocked, 2300.0), Colour::WHITE);
+        assert_eq!(cursor_flash_tint_at(&blocked, 2500.0), Colour::WHITE);
+    }
+
+    #[test]
+    fn ripples_skip_blocked_presses_and_keep_smoke() {
+        use crate::game::KeyTransition;
+        use osu_replay_judge::engine::Action;
+
+        let transitions = vec![
+            // dt==0 double press on Left: first accepted, second blocked.
+            KeyTransition { time: 1000.0, pressed: true, position: [100.0, 100.0] },
+            KeyTransition { time: 1000.0, pressed: false, position: [100.0, 100.0] },
+            KeyTransition { time: 1000.0, pressed: true, position: [100.0, 100.0] },
+            // Later single blocked press.
+            KeyTransition { time: 1500.0, pressed: true, position: [200.0, 100.0] },
+        ];
+        let blocked = vec![(1000.0, Action::Left), (1500.0, Action::Left)];
+
+        assert!(!is_ripple_blocked(&transitions, 0, &blocked, Action::Left));
+        assert!(is_ripple_blocked(&transitions, 2, &blocked, Action::Left));
+        assert!(is_ripple_blocked(&transitions, 3, &blocked, Action::Left));
+        // Smoke uses `action = None` in `draw_ripples`, so it is never filtered.
+        assert!(!is_ripple_blocked(&transitions, 3, &blocked, Action::Right));
+    }
+
     /// Argon trail parts must keep their birth `p.scale` instead of resizing
     /// with live `cursor_expand`, and `draw_ripples` must render on the exact
     /// press frame `t == ev.time` (not skipped for 1 frame by stale `last_t`).
@@ -6064,7 +6188,7 @@ SliderTickRate: 1
         });
         scene.cursor_expand = 1.0;
         let mut list = DrawList::new();
-        scene.draw_trail(&mut list, &assets, 1000.0, 1.0);
+        scene.draw_trail(&mut list, &assets, 1000.0, 1.0, Colour::WHITE);
         assert_eq!(list.vertices.len(), 4, "expected 1 Argon trail glow quad");
         let half_w = (list.vertices[1].pos[0] - list.vertices[0].pos[0]) * 0.5;
         let expected_r = ARGON_TRAIL_UNITS * 0.5 * scene.mapper.pf * 1.2 * scene.cursor_size;
@@ -6077,7 +6201,7 @@ SliderTickRate: 1
         // `scene.last_t` is still NEG_INFINITY) must emit the ripple ring
         // immediately on that frame.
         let mut rlist = DrawList::new();
-        scene.draw_ripples(&game, &mut rlist, &assets, 1000.0);
+        scene.draw_ripples(&game, &mut rlist, &assets, 1000.0, Colour::WHITE);
         assert_eq!(rlist.vertices.len(), 4, "ripple must render on exact press frame t == 1000.0");
     }
 
@@ -6646,11 +6770,11 @@ SliderTickRate:1
             rotation: 0.0,
         });
         let mut list_nm = DrawList::new();
-        scene.draw_trail(&mut list_nm, &assets, 1320.0, 1.0);
+        scene.draw_trail(&mut list_nm, &assets, 1320.0, 1.0, Colour::WHITE);
         assert!(list_nm.vertices.is_empty(), "NM trail part must expire after 300ms");
 
         let mut list_dt = DrawList::new();
-        scene.draw_trail(&mut list_dt, &assets, 1320.0, 1.5);
+        scene.draw_trail(&mut list_dt, &assets, 1320.0, 1.5, Colour::WHITE);
         assert_eq!(list_dt.vertices.len(), 4, "DT trail part at +320ms map (=213ms real) must remain visible");
     }
 
@@ -7306,7 +7430,7 @@ SliderTickRate:1
         let mut list = DrawList::new();
         let pos = [500.0f32, 300.0f32];
         let virt = 1.0f32;
-        draw_cursor(Some(&lg), &assets, &mut list, pos, 1.0, 1.0, virt, 2500.0, 1.5);
+        draw_cursor(Some(&lg), &assets, &mut list, pos, 1.0, 1.0, virt, 2500.0, 1.5, Colour::WHITE);
         assert_eq!(list.vertices.len(), 4);
         // Top-left of sprite stays pinned at `pos` when rotated +90 deg!
         let cx = (list.vertices[0].pos[0] + list.vertices[2].pos[0]) * 0.5;
@@ -9839,6 +9963,7 @@ fn draw_cursor(
     virt: f32,
     t: f64,
     rate: f64,
+    tint: Colour,
 ) {
     // `LegacyCursor`: the `cursor` sprite (the only expanding layer) with
     // `cursormiddle` on top; press pops to 1.3x (100ms Out in beatmap time),
@@ -9873,7 +9998,7 @@ fn draw_cursor(
                 let hy = h * 0.5;
                 [pos[0] + hx * c - hy * s, pos[1] + hx * s + hy * c]
             };
-            list.image(assets.atlas, tex.region, at, [w, h], rotation, Colour::WHITE, Blend::Alpha);
+            list.image(assets.atlas, tex.region, at, [w, h], rotation, tint, Blend::Alpha);
         };
         draw(list, cursor, scale, rotation);
         if let Some(middle) = lg.cursormiddle {
@@ -9894,18 +10019,21 @@ fn draw_cursor(
     let r = r_base * scale;
     let pink_border = 6.0 * pf * scale * user_size;
 
-    let top = Colour::from_hex(0xFC618F);
-    let bottom = Colour::from_hex(0xBB1A41);
-    let fill = top.darken(0.6).opacity(0.4);
+    let apply = |c: Colour| if tint == Colour::WHITE { c } else { c.mul_linear(tint) };
+    let top = apply(Colour::from_hex(0xFC618F));
+    let bottom = apply(Colour::from_hex(0xBB1A41));
+    let fill = apply(Colour::from_hex(0xFC618F).darken(0.6).opacity(0.4));
+    let rim = apply(Colour::WHITE.opacity(0.8));
     let inner_r = (r - pink_border).max(0.0);
     if inner_r > 0.1 {
         list.disc(pos, inner_r, fill, fill, Blend::Alpha);
     }
     list.ring(pos, r, pink_border, top, bottom, Blend::Alpha);
-    list.ring(pos, r, 2.0 * pf * scale * user_size, Colour::WHITE.opacity(0.8), Colour::WHITE.opacity(0.8), Blend::Alpha);
+    list.ring(pos, r, 2.0 * pf * scale * user_size, rim, rim, Blend::Alpha);
 
     let dot_r = r_base * 0.2;
     let glow_ext = 20.0 * 0.2 * pf * user_size;
-    list.glow_fill(pos, dot_r, glow_ext, Colour::rgba_bytes(171, 255, 255, 100));
-    list.disc(pos, dot_r, Colour::WHITE, Colour::WHITE, Blend::Alpha);
+    list.glow_fill(pos, dot_r, glow_ext, apply(Colour::rgba_bytes(171, 255, 255, 100)));
+    let dot = apply(Colour::WHITE);
+    list.disc(pos, dot_r, dot, dot, Blend::Alpha);
 }
