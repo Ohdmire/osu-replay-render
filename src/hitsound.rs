@@ -25,7 +25,7 @@
 //!   default 0.6), `VolumeEffect` (default 0.6) and `VolumeUniversal`
 //!   (default 0.6). `Gameplay/combobreak` skips the gameplay mixer only.
 //!   Stereo balance follows the playfield X (`PositionalHitsoundsLevel`
-//!   0.8 → `round2(1.6 * (x/512 - 0.5))`, clamped to ±1 the way BASS clamps
+//!   0.2 → `round2(0.4 * (x/512 - 0.5))`, clamped to ±1 the way BASS clamps
 //!   `BASS_ATTRIB_PAN` — see `balance`). Samples always play at their
 //!   natural rate, under every mod — rate mods only compress the trigger
 //!   times onto the wall timeline, the pitch never shifts. That is parity,
@@ -385,8 +385,13 @@ fn build_placements(game: &GameData, data: &SampleData, t0: f64, t_map_end: f64,
                 let span_duration = if obj.span_count > 0 { obj.duration / obj.span_count as f64 } else { 0.0 };
 
                 let node_samples = |i: usize| -> Vec<HitSample> {
-                    let ty = raw.node_types.get(i).copied().unwrap_or(raw.sound_type);
-                    let info = raw.node_banks.get(i).unwrap_or(&raw.bank);
+                    let raw_i = if obj.span_count == 1 && i == obj.span_count && raw.node_types.len() > 2 {
+                        raw.node_types.len() - 1
+                    } else {
+                        i
+                    };
+                    let ty = raw.node_types.get(raw_i).copied().unwrap_or(raw.sound_type);
+                    let info = raw.node_banks.get(raw_i).unwrap_or(&raw.bank);
                     let point = point_at(
                         &data.points,
                         obj.start_time + i as f64 * span_duration + CONTROL_POINT_LENIENCY,
@@ -540,7 +545,7 @@ fn tile_loop(
     }
     let mut t = a;
     while t < b {
-        if t >= t0 && t <= t_map_end {
+        if t + len_ms * rate > t0 && t <= t_map_end {
             let progress = if obj.duration > 0.0 { (t - obj.start_time) / obj.duration } else { 0.0 };
             let x = obj.slider_ball_at(progress.clamp(0.0, 1.0))[0];
             out.push(Placement { time: t, sample: sample.clone(), x, until: Some(b.min(t_map_end)) });
@@ -726,7 +731,7 @@ impl LoopSoundEvent {
     /// (playback rate, 0..1 amplitude (line volume × envelope), playfield
     /// X) at map time `t` inside run `ri`. Mirrors `synth_spin_loop`.
     pub fn params_at(&self, ri: usize, t: f64, freq_modulate: bool, game: &GameData) -> (f64, f64, f32) {
-        let vol = self.volume.max(MINIMUM_SAMPLE_VOLUME) as f64 / 100.0;
+        let vol = self.volume.clamp(MINIMUM_SAMPLE_VOLUME, 100) as f64 / 100.0;
         match &self.control {
             LoopControl::Slider { object_index } => {
                 let obj = &game.objects[*object_index];
@@ -735,10 +740,11 @@ impl LoopSoundEvent {
             }
             LoopControl::Spin { rotation, spins_required } => {
                 let (a, b) = self.runs[ri];
+                let end_env = ((b - a) / SPIN_FADE_IN).clamp(0.0, 1.0);
                 let env = if t <= b {
                     ((t - a) / SPIN_FADE_IN).clamp(0.0, 1.0)
                 } else {
-                    1.0 - (t - b) / SPIN_FADE_OUT
+                    end_env * (1.0 - (t - b) / SPIN_FADE_OUT)
                 };
                 let progress = if *spins_required > 0.0 {
                     rotation_at(rotation, t) / 360.0 / *spins_required
@@ -1035,6 +1041,12 @@ pub struct SampleResolver<'a> {
     by_source: HashMap<String, Arc<Clip>>,
 }
 
+enum ResolveResult {
+    Found(Arc<Clip>),
+    Disabled,
+    Missing,
+}
+
 impl<'a> SampleResolver<'a> {
     pub fn new(skin: &'a dyn crate::skin::Skin) -> Self {
         Self::with_beatmap(skin, None)
@@ -1075,17 +1087,19 @@ impl<'a> SampleResolver<'a> {
         if let Some(hit) = self.cache.get(&key) {
             return hit.clone();
         }
-        let clip = self.resolve(sample);
-        // A muted layered sample is deliberate silence (`LayeredHitSounds: 0`),
-        // not a missing slot — and only silence when no beatmap file claimed it.
-        if clip.is_none() && !(sample.layered && self.mute_layered) {
-            eprintln!(
-                "hitsound warning: no sample for {}-{}{} in the beatmap, the skin or the default set, its hitsounds are silent",
-                sample.bank.as_str(),
-                sample.name,
-                sample.custom.max(0)
-            );
-        }
+        let clip = match self.resolve(sample) {
+            ResolveResult::Found(c) => Some(c),
+            ResolveResult::Disabled => None,
+            ResolveResult::Missing => {
+                eprintln!(
+                    "hitsound warning: no sample for {}-{}{} in the beatmap, the skin or the default set, its hitsounds are silent",
+                    sample.bank.as_str(),
+                    sample.name,
+                    sample.custom.max(0)
+                );
+                None
+            }
+        };
         self.cache.insert(key, clip.clone());
         clip
     }
@@ -1107,30 +1121,28 @@ impl<'a> SampleResolver<'a> {
     /// (which this model does not load), and its `GetSample` returns the file
     /// before the user skin is ever asked — so a map-provided layered sample
     /// plays even when the user skin mutes layered sounds.
-    fn resolve(&mut self, sample: &HitSample) -> Option<Arc<Clip>> {
+    fn resolve(&mut self, sample: &HitSample) -> ResolveResult {
         let bank = sample.bank.as_str();
         let filename = sample.filename.as_deref();
         let beatmap = self.beatmap;
         let skin = self.skin;
-        let mut clip = None;
         // 1. Beatmap-local layer (`LegacyBeatmapSkin`): only slots opted
         //    in (custom ≥ 1 / filename / plain SampleInfo); a found file
         //    ends the whole chain, decode failure included.
         if let Some(store) = beatmap {
             for cand in beatmap_lookup_names(bank, sample.name, sample.custom, filename) {
                 if let Some(path) = store.sample_path(&cand) {
-                    clip = match decode_sample_file(&path) {
-                        Ok(c) => Some(self.intern(format!("beatmap:{}", path.display()), c)),
+                    return match decode_sample_file(&path) {
+                        Ok(c) => ResolveResult::Found(self.intern(format!("beatmap:{}", path.display()), c)),
                         Err(e) => {
                             eprintln!(
                                 "hitsound: beatmap sample {} not decodable ({}), treated as disabled by the map",
                                 path.display(),
                                 e
                             );
-                            None
+                            ResolveResult::Disabled
                         }
                     };
-                    break;
                 }
             }
         }
@@ -1138,45 +1150,42 @@ impl<'a> SampleResolver<'a> {
         //    sample with `SampleVirtual` — deliberate silence that ends the
         //    chain (no fall-through to the built-in set). The beatmap layer
         //    above already had its chance.
-        if clip.is_none() && sample.layered && self.mute_layered {
-            return None;
+        if sample.layered && self.mute_layered {
+            return ResolveResult::Disabled;
         }
         // 3. User skin (suffix stripped, File slots look up the raw name).
-        if clip.is_none() {
-            let mut names = skin_lookup_names(bank, sample.name, filename);
-            if filename.is_none() && let Some(stripped) = sample.name.strip_suffix("-max") {
-                names.extend(skin_lookup_names(bank, stripped, None));
-            }
-            let resolved = skin.and_then(|skin| names.iter().find_map(|n| skin.get_sample(n)));
-            clip = match resolved {
-                // 皮肤提供了该槽位 = 权威:解码失败(含 0 字节禁用占位)即静音,
-                // 不回退内置默认
-                Some(path) => match decode_sample_file(&path) {
-                    Ok(c) => Some(self.intern(format!("skin:{}", path.display()), c)),
-                    Err(e) => {
-                        eprintln!(
-                            "hitsound: skin sample {} not decodable ({}), treated as disabled by the skin",
-                            path.display(),
-                            e
-                        );
-                        None
-                    }
-                },
-                // 皮肤未提供该槽位:内置默认。File 槽按 normal-hitnormal。
-                // `spinnerbonus-max` 不剥回 `spinnerbonus`:Argon 的 MAX
-                // 音效和普通 bonus 是两条不同的采样,剥回去会让转满之后
-                // 继续响普通 bonus。皮肤查找链自己已经带了剥后缀的回退。
-                None => {
-                    let name = if filename.is_some() { "hitnormal" } else { sample.name };
-                    let bank = if filename.is_some() { "normal" } else { bank };
-                    match sample_clip(bank, name) {
-                        Some(c) => Some(self.intern(format!("builtin:pro:{bank}-{name}"), c)),
-                        None => None,
-                    }
-                }
-            };
+        let mut names = skin_lookup_names(bank, sample.name, filename);
+        if filename.is_none() && let Some(stripped) = sample.name.strip_suffix("-max") {
+            names.extend(skin_lookup_names(bank, stripped, None));
         }
-        clip
+        let resolved = skin.and_then(|skin| names.iter().find_map(|n| skin.get_sample(n)));
+        match resolved {
+            // 皮肤提供了该槽位 = 权威:解码失败(含 0 字节禁用占位)即静音,
+            // 不回退内置默认
+            Some(path) => match decode_sample_file(&path) {
+                Ok(c) => ResolveResult::Found(self.intern(format!("skin:{}", path.display()), c)),
+                Err(e) => {
+                    eprintln!(
+                        "hitsound: skin sample {} not decodable ({}), treated as disabled by the skin",
+                        path.display(),
+                        e
+                    );
+                    ResolveResult::Disabled
+                }
+            },
+            // 皮肤未提供该槽位:内置默认。File 槽按 normal-hitnormal。
+            // `spinnerbonus-max` 不剥回 `spinnerbonus`:Argon 的 MAX
+            // 音效和普通 bonus 是两条不同的采样,剥回去会让转满之后
+            // 继续响普通 bonus。皮肤查找链自己已经带了剥后缀的回退。
+            None => {
+                let name = if filename.is_some() { "hitnormal" } else { sample.name };
+                let bank = if filename.is_some() { "normal" } else { bank };
+                match sample_clip(bank, name) {
+                    Some(c) => ResolveResult::Found(self.intern(format!("builtin:pro:{bank}-{name}"), c)),
+                    None => ResolveResult::Missing,
+                }
+            }
+        }
     }
 
     /// Distinct slots resolved so far (debug output).
@@ -1826,11 +1835,12 @@ fn synth_spin_loop(
     if frames == 0 {
         return;
     }
-    let vol = lp.sample.volume.max(MINIMUM_SAMPLE_VOLUME) as f32 / 100.0;
+    let vol = lp.sample.volume.clamp(MINIMUM_SAMPLE_VOLUME, 100) as f32 / 100.0;
     for &(a, b) in &lp.runs {
         let frame_at = |map_ms: f64| ((map_ms - t0) / rate / 1000.0 * SAMPLE_RATE as f64).round() as i64;
         let fa = frame_at(a);
         let fe = frame_at(b + SPIN_FADE_OUT);
+        let end_env = ((b - a) / SPIN_FADE_IN).clamp(0.0, 1.0);
         let mut phase = 0.0f64;
         let buf_frames = (buf.len() / 2) as i64;
         let mut i = fa.max(0);
@@ -1839,7 +1849,7 @@ fn synth_spin_loop(
             let env = if map_t <= b {
                 ((map_t - a) / SPIN_FADE_IN).clamp(0.0, 1.0)
             } else {
-                1.0 - (map_t - b) / SPIN_FADE_OUT
+                end_env * (1.0 - (map_t - b) / SPIN_FADE_OUT)
             };
             if env > 0.0 {
                 let progress = if lp.spins_required > 0.0 {
@@ -2126,6 +2136,8 @@ struct MixVoice {
     key: usize,
     /// Optional reused single-instance `SkinnableSound` owner (`Stop(); Play();` cap = 1).
     owner: Option<&'static str>,
+    /// True for non-hitsound gameplay effects (`combobreak`) outside `gameplayMixer`.
+    bypasses_mixer: bool,
 }
 
 impl MixVoice {
@@ -2234,8 +2246,9 @@ fn render_track(
             let Some(clip) = resolver.clip(&p.sample) else {
                 continue;
             };
-            let volume = p.sample.volume.max(MINIMUM_SAMPLE_VOLUME) as f32 / 100.0;
-            let channel_gain = if p.sample.bypasses_gameplay_mixer() { effect_gain } else { mixer_gain };
+            let volume = p.sample.volume.clamp(MINIMUM_SAMPLE_VOLUME, 100) as f32 / 100.0;
+            let bypasses_mixer = p.sample.bypasses_gameplay_mixer();
+            let channel_gain = if bypasses_mixer { effect_gain } else { mixer_gain };
             let bal = balance(p.x) as f32;
             let gl = volume * channel_gain * (1.0 - bal.max(0.0));
             let gr = volume * channel_gain * (1.0 - (-bal).max(0.0));
@@ -2249,6 +2262,7 @@ fn render_track(
                 gl,
                 gr,
                 owner: p.sample.single_instance_owner(),
+                bypasses_mixer,
             });
         }
         let loop_tiles = voices.iter().filter(|v| v.until.is_some()).count();
@@ -2263,7 +2277,7 @@ fn render_track(
             );
         }
         let gameplay_buf = &mut buf[slice_start..];
-        for v in &voices {
+        for v in voices.iter().filter(|v| !v.bypasses_mixer) {
             place(gameplay_buf, &v.clip, v.start, v.gl, v.gr, v.until);
         }
 
@@ -2292,8 +2306,10 @@ fn render_track(
         }
         render_spin_loops(gameplay_buf, &loops, &mut resolver, t0, rate, mixer_gain);
 
-        // `OsuModMuted`: attenuate hitsounds along the combo-driven 500ms
-        // OutQuint volume envelope when `AffectsHitSounds` is enabled.
+        // `OsuModMuted`: attenuate gameplay-mixer hitsounds along the combo-driven
+        // 500ms OutQuint volume envelope when `AffectsHitSounds` is enabled.
+        // Non-mixer voices (`combobreak`, owned by `ComboEffects` in
+        // `FrameStableComponents`) are mixed afterwards so they are never muted.
         if game.lazer_mods.muted && game.lazer_mods.muted_affects_hit_sounds {
             let tl = crate::game::muted_volume_timeline(game);
             if !tl.is_empty() {
@@ -2315,6 +2331,10 @@ fn render_track(
                     gameplay_buf[i * 2 + 1] *= g;
                 }
             }
+        }
+
+        for v in voices.iter().filter(|v| v.bypasses_mixer) {
+            place(gameplay_buf, &v.clip, v.start, v.gl, v.gr, v.until);
         }
 
         placements
@@ -2825,6 +2845,7 @@ mod tests {
             gr: 1.0,
             key,
             owner,
+            bypasses_mixer: false,
         };
 
         // Seven instances of one sample at the same instant: the seventh play
@@ -3252,5 +3273,197 @@ SliderTickRate:1
         game.lazer_mods.muted_affects_hit_sounds = false;
         let wav_full = render_track(&game, &decoded.sample_data, 500.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, WavEncoding::Float32Linear, &skin, None);
         assert!(peak_of(&wav_full) > 0.05, "expected hitsounds audible when affects_hit_sounds=false");
+    }
+
+    #[test]
+    fn beatmap_zero_byte_sample_silences_offline_render() {
+        let dir = std::env::temp_dir().join(format!(
+            "osu_replay_render_zero_byte_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 0-byte placeholder in beatmap folder must silence offline render instead
+        // of falling back to user skin or embedded ArgonPro.
+        std::fs::write(dir.join("soft-hitnormal.wav"), b"").unwrap();
+        let store = DirectorySampleStore::new(&dir);
+
+        let map = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,2,1,100,1,0
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+";
+        let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        let skin = crate::skin::argon::ArgonSkin::new();
+        let wav = render_track_wav_f32_with_beatmap(
+            &game,
+            &game.sample_data,
+            500.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            &skin,
+            Some(&store),
+        );
+        let peak = wav[44..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(peak < 1e-6, "expected beatmap 0-byte sample to stay silent offline, got peak={peak}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muted_mod_does_not_mute_combobreak() {
+        let map = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+256,192,2000,1,0,0:0:0:0:
+";
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        // Force circle 1 hit (combo 1) and circle 2 miss (combo 1 -> 0 -> combobreak at 2400ms).
+        game.score_events = vec![
+            crate::game::ScoreEvent { time: 1000.0, combo: 1, score: 300, classic_score: 300, accuracy: 1.0, counts: [1, 0, 0, 0], slider_breaks: 0 },
+            crate::game::ScoreEvent { time: 2400.0, combo: 0, score: 300, classic_score: 300, accuracy: 0.5, counts: [1, 0, 0, 1], slider_breaks: 0 },
+        ];
+        game.objects[0].body_judged = Some((1000.0, osu_replay_judge::score::HitResult::Great));
+        game.objects[1].body_judged = Some((2400.0, osu_replay_judge::score::HitResult::Miss));
+        game.lazer_mods.muted = true;
+        game.lazer_mods.muted_inverse = false;
+        game.lazer_mods.muted_combo_count = 0;
+        game.lazer_mods.muted_affects_hit_sounds = true;
+
+        let skin = crate::skin::argon::ArgonSkin::new();
+        let wav = render_track(&game, &game.sample_data, 500.0, 0.0, 2.5, 2.5, 1.0, 1.0, 1.0, 1.0, WavEncoding::Float32Linear, &skin, None);
+        let peak_in = |start_ms: f64, end_ms: f64| -> f32 {
+            let s0 = ((start_ms - 500.0) / 1000.0 * SAMPLE_RATE as f64) as usize;
+            let s1 = ((end_ms - 500.0) / 1000.0 * SAMPLE_RATE as f64) as usize;
+            wav[44..]
+                .chunks_exact(4)
+                .skip(s0 * 2)
+                .take((s1 - s0) * 2)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let hit_peak = peak_in(990.0, 1300.0);
+        let break_peak = peak_in(2390.0, 2800.0);
+        assert!(hit_peak < 1e-5, "gameplay hitsound should be muted, got {hit_peak}");
+        assert!(break_peak > 0.05, "combobreak should bypass ModMuted, got {break_peak}");
+    }
+
+    #[test]
+    fn short_spin_loop_fades_out_continuously_without_jump() {
+        let map = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+";
+        let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        let ev = LoopSoundEvent {
+            name: "spinnerspin",
+            bank: "normal",
+            custom: 0,
+            filename: None,
+            volume: 100,
+            layered: false,
+            runs: vec![(1000.0, 1090.0)],
+            control: LoopControl::Spin { rotation: vec![(1000.0, 0.0), (1090.0, 360.0)], spins_required: 1.0 },
+        };
+        let (_, env_at_end, _) = ev.params_at(0, 1090.0, false, &game);
+        let (_, env_after_end, _) = ev.params_at(0, 1091.0, false, &game);
+        assert!((env_at_end - 0.3).abs() < 1e-6, "env_at_end={env_at_end}");
+        assert!(env_after_end <= env_at_end, "fade-out jumped: {env_at_end} -> {env_after_end}");
+
+        let lp = SpinLoop {
+            sample: HitSample {
+                name: "spinnerspin",
+                bank: Bank::Normal,
+                custom: 0,
+                volume: 100,
+                filename: None,
+                layered: false,
+            },
+            runs: vec![(1000.0, 1090.0)],
+            rotation: vec![(1000.0, 0.0), (1090.0, 360.0)],
+            spins_required: 1.0,
+        };
+        let data = vec![1.0f32; 200];
+        let mut buf = vec![0.0f32; SAMPLE_RATE as usize * 2];
+        synth_spin_loop(&mut buf, &data, &lp, false, 1000.0, 1.0, 1.0);
+        let idx = |ms: f64| ((ms / 1000.0 * SAMPLE_RATE as f64).round() as usize) * 2;
+        let peak_after = buf[idx(90.0)..idx(95.0)]
+            .iter()
+            .fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak_after <= 0.301, "expected short spin fade-out <= 0.3, got {peak_after}");
+    }
+
+    #[test]
+    fn tile_loop_keeps_active_tile_crossing_start_time() {
+        let map = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,200,1000,2,0,L|300:200,1,200
+";
+        let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        let sample = HitSample {
+            name: "sliderslide",
+            bank: Bank::Normal,
+            custom: 0,
+            volume: 100,
+            filename: None,
+            layered: false,
+        };
+        let mut out = Vec::new();
+        tile_loop(&mut out, &game.objects[0], 1000.0, 1800.0, &sample, 500.0, 1.0, 1200.0, 1800.0);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].time, 1000.0);
+        assert_eq!(out[1].time, 1500.0);
     }
 }

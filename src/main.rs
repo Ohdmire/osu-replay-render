@@ -2723,28 +2723,18 @@ fn main() {
                     if game.lazer_mods.muted_combo_count <= 0 && !game.lazer_mods.muted_inverse {
                         bgm_filters.push("volume=0".to_string());
                     } else {
-                        // Emit 50ms-stepped `asendcmd` volume commands along wall time.
+                        // Emit 50ms-stepped `asendcmd` volume commands targeting a
+                        // named `volume@muted` instance so `--bgm-volume` is never
+                        // overwritten by `AVFILTER_CMD_FLAG_ONE`.
                         let tl = osu_replay_render::game::muted_volume_timeline(&game);
                         let wall_dur = frame_times.len() as f64 / opts.fps;
                         let intro_wall = intro_delay_map_ms / 1000.0 / rate.max(1e-6);
-                        let step = 0.05f64;
-                        let mut script = String::new();
-                        let mut wt = 0.0f64;
-                        let mut last_v = -1.0f64;
-                        while wt <= wall_dur {
-                            let map_t = first + (wt - intro_wall) * 1000.0 * rate;
-                            let v = osu_replay_render::game::eval_muted_volume(&tl, map_t);
-                            if (v - last_v).abs() >= 0.004 || last_v < 0.0 {
-                                script.push_str(&format!("{wt:.3} volume volume {v:.4};\n"));
-                                last_v = v;
-                            }
-                            wt += step;
-                        }
+                        let script = build_muted_sendcmd_script(&tl, first, intro_wall, rate, wall_dur);
                         if !script.is_empty() {
                             let p = format!("{tmp}.muted.cmd");
                             if std::fs::write(&p, script).is_ok() {
                                 let esc = p.replace('\\', "/").replace(':', "\\:");
-                                bgm_filters.push(format!("asendcmd=f='{esc}',volume=1.0:eval=frame"));
+                                bgm_filters.push(muted_bgm_filter_spec(&esc));
                                 muted_cmd_path = Some(p);
                             }
                         }
@@ -2832,6 +2822,33 @@ fn main() {
     eprintln!("done: {} frames in {:.1}s", total, t0.elapsed().as_secs_f32());
 }
 
+fn build_muted_sendcmd_script(
+    tl: &[(f64, f64, f64)],
+    first_map_ms: f64,
+    intro_wall_secs: f64,
+    rate: f64,
+    wall_dur: f64,
+) -> String {
+    let step = 0.05f64;
+    let mut script = String::new();
+    let mut wt = 0.0f64;
+    let mut last_v = -1.0f64;
+    while wt <= wall_dur {
+        let map_t = first_map_ms + (wt - intro_wall_secs) * 1000.0 * rate;
+        let v = osu_replay_render::game::eval_muted_volume(tl, map_t);
+        if (v - last_v).abs() >= 0.004 || last_v < 0.0 {
+            script.push_str(&format!("{wt:.3} volume@muted volume {v:.4};\n"));
+            last_v = v;
+        }
+        wt += step;
+    }
+    script
+}
+
+fn muted_bgm_filter_spec(escaped_cmd_path: &str) -> String {
+    format!("asendcmd=f='{escaped_cmd_path}',volume@muted=1.0:eval=frame")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2854,5 +2871,18 @@ mod tests {
         assert_eq!(video_track_timescale(29.97), None);
         assert_eq!(video_track_timescale(23.976), None);
         assert_eq!(video_track_timescale(0.0), None);
+    }
+
+    #[test]
+    fn muted_bgm_filter_targets_named_volume_instance() {
+        let tl = vec![(f64::NEG_INFINITY, 1.0, 1.0), (100.0, 1.0, 0.0)];
+        let script = build_muted_sendcmd_script(&tl, 0.0, 0.0, 1.0, 0.3);
+        assert!(!script.is_empty());
+        for line in script.lines() {
+            assert!(line.contains(" volume@muted volume "), "unexpected command: {line}");
+            assert!(!line.contains(" volume volume "), "bare volume target found: {line}");
+        }
+        let spec = muted_bgm_filter_spec("/tmp/a.cmd");
+        assert_eq!(spec, "asendcmd=f='/tmp/a.cmd',volume@muted=1.0:eval=frame");
     }
 }

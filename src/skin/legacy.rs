@@ -556,7 +556,8 @@ impl Skin for LegacySkin {
     /// `LegacySkin.GetSample` reduced to path resolution: the stem lookup
     /// with the last path piece fallback (`getFallbackSampleNames`).
     fn get_sample(&self, name: &str) -> Option<PathBuf> {
-        let names = [name, name.rsplit('/').next().unwrap_or(name)];
+        let clean = osu_parse::clean_filename(name);
+        let names = [clean.as_str(), clean.rsplit('/').next().unwrap_or(clean.as_str())];
         for n in names {
             if let Some(p) = self.samples.get(&n.to_lowercase()) {
                 return Some(p.clone());
