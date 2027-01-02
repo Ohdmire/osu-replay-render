@@ -6805,8 +6805,10 @@ SliderTickRate:1
 ";
         let game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
 
-        // 1. Argon: check axial top->mid->bottom gradient on front chevron
-        //    and linear Gray(0.2) tint on back chevron.
+        // 1. Argon: each follow point emits 2 chevrons x 1 `MODE_CHEVRON` quad
+        //    (8 vertices) with `GradientVertical(FC618F, BB1A41)` in `color`/
+        //    `color2`, linear `Gray(0.2)` tint on the back chevron, alpha = 1.0,
+        //    and `Blend::Additive`.
         let mut argon_skin = crate::skin::load_skin(None).unwrap();
         let (atlas, _) = crate::build_atlas(None, None, None, &mut argon_skin, 4096, None);
         let mapper = Mapper::new(1280, 720);
@@ -6814,25 +6816,24 @@ SliderTickRate:1
         // t = 1000ms: first follow point (d=48, distance=200, fraction=0.24)
         // has fade_out = 1120, fade_in = 320 -> fully opaque (alpha = 1.0).
         draw_follow_points(None, &game, &mapper, &mut list, &atlas, 1000.0);
-        // Each follow point draws 2 chevrons x 2 arms = 4 quads (16 vertices).
-        assert!(list.vertices.len() >= 16);
-        let back_arm0 = &list.vertices[0..4];
-        let front_arm0 = &list.vertices[8..12];
-        let front_arm1 = &list.vertices[12..16];
+        list.finish();
+        assert!(list.vertices.len() >= 8);
+        assert!(list.runs.iter().all(|&(b, _, _)| b == Blend::Additive));
+        let back = &list.vertices[0..4];
+        let front = &list.vertices[4..8];
+        assert!((back[0].aux[0] - crate::draw::MODE_CHEVRON).abs() < 1e-4);
+        assert!((front[0].aux[0] - crate::draw::MODE_CHEVRON).abs() < 1e-4);
 
         let top = Colour::from_hex(0xFC618F);
         let bottom = Colour::from_hex(0xBB1A41);
-        let mid = Colour::lerp_linear(top, bottom, 0.5);
-        // Front arm0 (top_end -> tip): v0/v3 at p0 = top, v1/v2 at p1 = mid.
-        assert!((front_arm0[0].color[0] - top.r).abs() < 1e-4 && (front_arm0[0].color[1] - top.g).abs() < 1e-4);
-        assert!((front_arm0[1].color[0] - mid.r).abs() < 1e-4 && (front_arm0[1].color[1] - mid.g).abs() < 1e-4);
-        // Front arm1 (tip -> bottom_end): v0/v3 at p0 = mid, v1/v2 at p1 = bottom.
-        assert!((front_arm1[0].color[0] - mid.r).abs() < 1e-4 && (front_arm1[0].color[1] - mid.g).abs() < 1e-4);
-        assert!((front_arm1[1].color[0] - bottom.r).abs() < 1e-4 && (front_arm1[1].color[1] - bottom.g).abs() < 1e-4);
-        // Back arm0 starts at linear `top * Gray(0.2)`.
         let expected_back_top = top.mul_linear(Colour::rgb(0.2, 0.2, 0.2));
-        assert!((back_arm0[0].color[0] - expected_back_top.r).abs() < 1e-4);
-        assert!((back_arm0[0].color[1] - expected_back_top.g).abs() < 1e-4);
+        let expected_back_bottom = bottom.mul_linear(Colour::rgb(0.2, 0.2, 0.2));
+        assert!((front[0].color[0] - top.r).abs() < 1e-4 && (front[0].color[1] - top.g).abs() < 1e-4 && (front[0].color[2] - top.b).abs() < 1e-4);
+        assert!((front[0].color2[0] - bottom.r).abs() < 1e-4 && (front[0].color2[1] - bottom.g).abs() < 1e-4 && (front[0].color2[2] - bottom.b).abs() < 1e-4);
+        assert!((front[0].color[3] - 1.0).abs() < 1e-4 && (front[0].color2[3] - 1.0).abs() < 1e-4);
+        assert!((back[0].color[0] - expected_back_top.r).abs() < 1e-4 && (back[0].color[1] - expected_back_top.g).abs() < 1e-4 && (back[0].color[2] - expected_back_top.b).abs() < 1e-4);
+        assert!((back[0].color2[0] - expected_back_bottom.r).abs() < 1e-4 && (back[0].color2[1] - expected_back_bottom.g).abs() < 1e-4 && (back[0].color2[2] - expected_back_bottom.b).abs() < 1e-4);
+        assert!((back[0].color[3] - 1.0).abs() < 1e-4 && (back[0].color2[3] - 1.0).abs() < 1e-4);
 
         // 2. Legacy: oversized 200x100 `followpoint.png` must be centre-cropped
         //    to `maxSize = (128, 64)` (`OsuLegacySkinTransformer.cs:169-170`).
@@ -9260,9 +9261,12 @@ impl SceneState {
 }
 
 /// A single ">" chevron centred at `pos`, pointing along `rotation_deg`.
-/// Opening ~60 degrees (FontAwesome-style), thin strokes, round caps.
-/// `top`/`bottom` colour the two sides across the chevron's local y axis
-/// (GradientVertical on the rotated drawable).
+/// Single-quad FontAwesome `ChevronRight` (`0xf054`) 45-degree SDF fitted
+/// to `osu-framework`'s `FontAwesome-Solid` 49x81 glyph inside an 8x8
+/// `SpriteIcon` (`hl = 0.366 * size`, `hw = thickness`, `rc = 0.056 * size`).
+/// `top`/`bottom` colour the vertical sRGB gradient across `[-size/2, +size/2]`
+/// (`GradientVertical` on the rotated drawable), with zero self-overlap at
+/// the tip under `Blend::Additive` or semi-transparent `Blend::Alpha`.
 pub fn draw_chevron(
     list: &mut DrawList,
     pos: [f32; 2],
@@ -9273,23 +9277,10 @@ pub fn draw_chevron(
     bottom: Colour,
     blend: Blend,
 ) {
-    // FontAwesome `ChevronRight` metrics (viewBox 320x512, path-derived):
-    // glyph height 429.4/512 of the sprite box, axial depth 0.605 of the
-    // height (arms at atan(0.5/0.605) = 39.6 deg from the axis - the outer
-    // edges are exactly 45 deg), stroke 48/512 of the box, rounded tip.
-    let (sr, cr) = rotation_deg.to_radians().sin_cos();
-    let h = size * (429.4 / 512.0);
-    let axial = h * 0.3025; // half of the 0.605H depth
-    let half_h = h * 0.5;
-    // Screen space is Y-down: rotating local (x, y) by `rotation_deg` maps
-    // `(x, y) -> (x*cr - y*sr, x*sr + y*cr)`. Local top is `(-axial, -half_h)`,
-    // tip is `(+axial, 0)`, local bottom is `(-axial, +half_h)`.
-    let tip = [pos[0] + cr * axial, pos[1] + sr * axial];
-    let top_end = [pos[0] - cr * axial + sr * half_h, pos[1] - sr * axial - cr * half_h];
-    let bottom_end = [pos[0] - cr * axial - sr * half_h, pos[1] - sr * axial + cr * half_h];
-    let mid = Colour::lerp_linear(top, bottom, 0.5);
-    list.capsule_gradient(top_end, tip, thickness, top, mid, blend);
-    list.capsule_gradient(tip, bottom_end, thickness, mid, bottom, blend);
+    let hl = size * 0.366;
+    let hw = thickness;
+    let rc = (size * 0.056).min(hw);
+    list.chevron(pos, rotation_deg, hl, hw, rc, size * 0.5, top, bottom, blend);
 }
 
 /// osu-framework `Interpolation.Damp(current, target, base, exponent)` as
@@ -9363,7 +9354,7 @@ fn draw_follow_points(
                     let peak = ((fade_out - fade_in) / FOLLOW_POINT_FADE).clamp(0.0, 1.0);
                     value_at(t, fade_out, fade_out + FOLLOW_POINT_FADE, peak, 0.0, Easing::Linear)
                 };
-                if alpha > 0.003 {
+                if alpha > 0.001 {
                     let move_t = value_at(t, fade_in, fade_in + FOLLOW_POINT_FADE, 0.0, 1.0, Easing::Out);
                     let f = fraction as f64 - 0.1 + 0.1 * move_t;
                     let pos = [start_pos[0] + dv[0] * f as f32, start_pos[1] + dv[1] * f as f32];
@@ -9396,8 +9387,8 @@ fn draw_follow_points(
                     }
 
                     let size = 8.0 * m.pf * end.scale * scale as f32;
-                    // fa-chevron-right stroke ~47.7/512 of the glyph height.
-                    let thickness = size * 0.094;
+                    // `FontAwesome-Solid` `0xf054` fitted stroke half-width is 0.092 * size.
+                    let thickness = size * 0.092;
                     // `ArgonFollowPoint`: `GradientVertical(FC618F, BB1A41)` on
                     // the rotated drawable; the back chevron's `OsuColour.Gray(0.2f)`
                     // multiplies into the inherited gradient via `SRGBColour.operator *`

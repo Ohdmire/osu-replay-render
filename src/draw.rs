@@ -317,6 +317,13 @@ pub const MODE_ARGON_BAR_BG: f32 = 21.0;
 /// Fullscreen blackout quad with a cursor-centred smoothstep cutout:
 /// `local` = screen offset from flashlight centre, `aux` = `(22, radius_px, smoothness, dim)`.
 pub const MODE_FLASHLIGHT: f32 = 22.0;
+/// Single-quad FontAwesome `ChevronRight` SDF (union of two 45-degree
+/// rounded-rect arms folded across local Y = 0) with vertical sRGB
+/// gradient across `[-grad_half_h, +grad_half_h]`. Zero self-overlap at
+/// the tip under `Blend::Additive` and semi-transparent `Blend::Alpha`.
+/// `aux` = `(23, hl, hw, rc)`, `uv.x` = `grad_half_h`, `color` = top,
+/// `color2` = bottom.
+pub const MODE_CHEVRON: f32 = 23.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1155,6 +1162,47 @@ impl DrawList {
             corner(half + pad, -pad, c1),
             corner(half + pad, pad, c1),
             corner(-half - pad, pad, c0),
+        ]);
+    }
+
+    /// Single-quad FontAwesome `ChevronRight` SDF centred at `center`,
+    /// pointing along `rotation_deg` (degrees, screen space Y-down, 0 = +x).
+    /// `hl` = 45-degree arm half-length, `hw` = stroke half-width,
+    /// `rc` = corner rounding radius (`<= min(hw, hl)`), `grad_half_h` =
+    /// half-span of the vertical sRGB gradient (`local.y = -grad_half_h`
+    /// -> `top`, `+grad_half_h` -> `bottom`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn chevron(
+        &mut self,
+        center: [f32; 2],
+        rotation_deg: f32,
+        hl: f32,
+        hw: f32,
+        rc: f32,
+        grad_half_h: f32,
+        top: Colour,
+        bottom: Colour,
+        blend: Blend,
+    ) {
+        let (s, c) = rotation_deg.to_radians().sin_cos();
+        let hx = (hl + hw) * std::f32::consts::FRAC_1_SQRT_2 + 1.5;
+        let hy = hl * std::f32::consts::SQRT_2 + 1.5;
+        let rc = rc.clamp(0.0, hw.min(hl));
+        let gh = grad_half_h.max(0.001);
+        let corner = |lx: f32, ly: f32| Vertex {
+            pos: [center[0] + lx * c - ly * s, center[1] + lx * s + ly * c],
+            local: [lx, ly],
+            color: [top.r, top.g, top.b, top.a],
+            color2: [bottom.r, bottom.g, bottom.b, bottom.a],
+            uv: [gh, 0.0, 0.0, 0.0],
+            aux: [MODE_CHEVRON, hl, hw, rc],
+        };
+        self.set_blend(blend);
+        self.quad([
+            corner(-hx, -hy),
+            corner(hx, -hy),
+            corner(hx, hy),
+            corner(-hx, hy),
         ]);
     }
 
