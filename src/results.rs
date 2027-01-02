@@ -363,7 +363,7 @@ pub fn active_mods_full(mods: &Mods, lazer: &crate::game::LazerMods) -> Vec<ModC
     let lime = 0xB2FF66;
     // DifficultyIncrease (Red1): AC, BL, DT, FL, HD, HR, NC, PF, SD, TC.
     let red = 0xFF6666;
-    // Conversion (Purple1): AL, CL, SG.
+    // Conversion (Purple1): AL, SG (CL is added only in lazer `results::draw` for stable replays).
     let purple = 0x8C66FF;
     // Automation (Blue1): SO.
     let blue = 0x66CCFF;
@@ -418,9 +418,6 @@ pub fn active_mods_full(mods: &Mods, lazer: &crate::game::LazerMods) -> Vec<ModC
     if lazer.alternate {
         push(&mut v, "AL", purple, 18, None);
     }
-    if mods.classic {
-        push(&mut v, "CL", purple, 11, None);
-    }
     if lazer.single_tap {
         push(&mut v, "SG", purple, 19, None);
     }
@@ -440,6 +437,29 @@ pub fn active_mods_full(mods: &Mods, lazer: &crate::game::LazerMods) -> Vec<ModC
         push(&mut v, "TD", yellow, 13, Some("selection-mod-touchdevice"));
     }
     v
+}
+
+fn lazer_results_mods(game: &GameData) -> Vec<ModChip> {
+    let mut mods = active_mods_full(&game.mods, &game.lazer_mods);
+    if game.classic {
+        // Lazer's Classic (CL) badge is shown exclusively on the lazer
+        // results screen for stable replays, in `ModExtensions.AsOrdered()`
+        // order (Conversion: after AL, before SG / SO / MU / NS / SV2 / TD).
+        let pos = mods
+            .iter()
+            .position(|m| matches!(m.acronym, "SG" | "SO" | "MU" | "NS" | "SV2" | "TD"))
+            .unwrap_or(mods.len());
+        mods.insert(
+            pos,
+            ModChip {
+                acronym: "CL",
+                colour: 0x8C66FF,
+                icon: 11,
+                legacy: None,
+            },
+        );
+    }
+    mods
 }
 
 /// Sizing for [`draw_mod_icon`]. Lengths are virtual units; `scale` is
@@ -1133,7 +1153,7 @@ pub fn draw(view: &ResultsView, assets: &Assets, m: &Mapper, list: &mut DrawList
     };
     let creator_name = if creator_line.is_empty() { String::new() } else { game.map_meta.creator.clone() };
     let creator_h = if creator_line.is_empty() { 0.0 } else { line_h(assets.regular, &creator_line, 12.0) };
-    let mods = active_mods_full(&game.mods, &game.lazer_mods);
+    let mods = lazer_results_mods(game);
     let mods_row_h = if mods.is_empty() { 22.0 } else { 40.0 };
 
     let (row1, row2) = HitStat::rows(&game.final_statistics, &game.final_maximum_statistics);
@@ -3179,7 +3199,7 @@ mod tests {
 
     #[test]
     fn active_mods_follow_lazer_type_then_acronym_order() {
-        // EZ+NF (reduction), DT+HD+HR (increase), plus Classic (conversion) on a stable score.
+        // EZ+NF (reduction), DT+HD+HR (increase); Classic (CL) is omitted from `active_mods_full`.
         let bits = legacy_bits::EASY
             | legacy_bits::NOFAIL
             | legacy_bits::HIDDEN
@@ -3187,7 +3207,7 @@ mod tests {
             | legacy_bits::DOUBLETIME;
         let mods = Mods::from_legacy(bits, true).unwrap();
         let names: Vec<_> = active_mods(&mods).iter().map(|m| m.acronym).collect();
-        assert_eq!(names, ["EZ", "NF", "DT", "HD", "HR", "CL"]);
+        assert_eq!(names, ["EZ", "NF", "DT", "HD", "HR"]);
 
         let hd_dt = Mods::from_legacy(legacy_bits::HIDDEN | legacy_bits::DOUBLETIME, false).unwrap();
         let names: Vec<_> = active_mods(&hd_dt).iter().map(|m| m.acronym).collect();
@@ -3219,10 +3239,7 @@ mod tests {
         assert_eq!(names, ["NC", "PF"]);
         assert!(active_mods(&mods).iter().all(|m| m.legacy.is_some()));
         let classic = Mods::from_legacy(0, true).unwrap();
-        let cl = active_mods(&classic);
-        assert_eq!(cl.len(), 1);
-        assert_eq!(cl[0].acronym, "CL");
-        assert!(cl[0].legacy.is_none());
+        assert!(active_mods(&classic).is_empty());
 
         // TC sorts alphabetically after SD/PF under DifficultyIncrease (`0xFF6666`, icon 14, no legacy sprite).
         let sd_hr = Mods::from_legacy(legacy_bits::HARDROCK | legacy_bits::SUDDENDEATH, false).unwrap();
@@ -3246,13 +3263,13 @@ mod tests {
         let base = Mods::from_legacy(legacy_bits::HALFTIME | legacy_bits::EASY, true).unwrap();
         let full = super::active_mods_full(&base, &lm);
         let full_names: Vec<_> = full.iter().map(|m| m.acronym).collect();
-        assert_eq!(full_names, ["DC", "EZ", "AC", "BL", "TC", "AL", "CL", "SG", "MU", "NS"]);
+        assert_eq!(full_names, ["DC", "EZ", "AC", "BL", "TC", "AL", "SG", "MU", "NS"]);
         assert_eq!(full[0].colour, 0xB2FF66); // DC replaces HT (DifficultyReduction)
         assert_eq!(full[2].colour, 0xFF6666); // AC (DifficultyIncrease)
         assert_eq!(full[3].colour, 0xFF6666); // BL (DifficultyIncrease)
         assert_eq!(full[5].colour, 0x8C66FF); // AL (Conversion)
-        assert_eq!(full[8].colour, 0xFF66AB); // MU (Fun / Pink1)
-        assert_eq!(full[9].colour, 0xFF66AB); // NS (Fun / Pink1)
+        assert_eq!(full[7].colour, 0xFF66AB); // MU (Fun / Pink1)
+        assert_eq!(full[8].colour, 0xFF66AB); // NS (Fun / Pink1)
     }
 
     fn near(c: super::Colour, hex: u32, alpha: f32) {
@@ -3391,4 +3408,156 @@ SliderTickRate:1
         assert_eq!(Rank::from_stable_score(61, 39, 0, 0, true), Rank::C);
         assert_eq!(Rank::from_stable_score(60, 40, 0, 0, true), Rank::D);
     }
+
+    #[test]
+    fn lazer_results_mods_inserts_classic_in_lazer_order_for_stable_only() {
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+";
+        let acronyms = |classic: bool, mods: Mods| -> Vec<&'static str> {
+            let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+            game.classic = classic;
+            game.mods = mods;
+            super::lazer_results_mods(&game).into_iter().map(|m| m.acronym).collect()
+        };
+
+        // Stable NoMod -> ["CL"]
+        assert_eq!(acronyms(true, Mods::from_legacy(0, true).unwrap()), ["CL"]);
+
+        // Stable EZ + HD + SO + SV2 -> ["EZ", "HD", "CL", "SO", "SV2"]
+        let bits = legacy_bits::EASY | legacy_bits::HIDDEN | legacy_bits::SPUN_OUT | legacy_bits::SCOREV2;
+        assert_eq!(
+            acronyms(true, Mods::from_legacy(bits, true).unwrap()),
+            ["EZ", "HD", "CL", "SO", "SV2"]
+        );
+
+        // Non-stable (even with mods.classic = true) -> no "CL"
+        assert!(acronyms(false, Mods::from_legacy(0, true).unwrap()).is_empty());
+        assert_eq!(
+            acronyms(false, Mods::from_legacy(bits, true).unwrap()),
+            ["EZ", "HD", "SO", "SV2"]
+        );
+    }
+
+    #[test]
+    fn classic_icon_only_renders_on_lazer_results_for_stable_replay() {
+        use super::list_has_region;
+        use crate::draw::{DrawList, Region};
+        use crate::scene::{Assets, Mapper};
+
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+";
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1920, 1080);
+
+        let render = |classic: bool, mods: Mods, stable_screen: bool| {
+            let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+            game.classic = classic;
+            game.mods = mods;
+            let view = super::ResultsView {
+                game: &game,
+                classic_score: classic,
+                has_bg: false,
+                has_avatar: false,
+            };
+            let mut list = DrawList::new();
+            if stable_screen {
+                super::draw_stable(&view, &assets, &mapper, &mut list);
+            } else {
+                super::draw(&view, &assets, &mapper, &mut list);
+            }
+            list
+        };
+
+        // Stable NoMod replay.
+        let stable_nm = Mods::from_legacy(0, true).unwrap();
+        let lazer_res_nm = render(true, stable_nm.clone(), false);
+        assert!(list_has_region(&lazer_res_nm, &atlas, Region::ModIcon(11)));
+        let stable_res_nm = render(true, stable_nm, true);
+        assert!(!list_has_region(&stable_res_nm, &atlas, Region::ModIcon(11)));
+        assert!(!list_has_region(&stable_res_nm, &atlas, Region::ModIconBg));
+
+        // Stable HD replay.
+        let stable_hd = Mods::from_legacy(legacy_bits::HIDDEN, true).unwrap();
+        let lazer_res_hd = render(true, stable_hd.clone(), false);
+        assert!(list_has_region(&lazer_res_hd, &atlas, Region::ModIcon(11)));
+        assert!(list_has_region(&lazer_res_hd, &atlas, Region::ModIcon(2)));
+        let stable_res_hd = render(true, stable_hd, true);
+        assert!(!list_has_region(&stable_res_hd, &atlas, Region::ModIcon(11)));
+        assert!(list_has_region(&stable_res_hd, &atlas, Region::ModIcon(2)));
+
+        // Non-stable replays (both normal and defensively with mods.classic = true).
+        let lazer_nm = Mods::from_legacy(0, false).unwrap();
+        let non_stable_normal = render(false, lazer_nm, false);
+        assert!(!list_has_region(&non_stable_normal, &atlas, Region::ModIcon(11)));
+
+        let defensive_cl = Mods::from_legacy(0, true).unwrap();
+        let non_stable_cl = render(false, defensive_cl, false);
+        assert!(!list_has_region(&non_stable_cl, &atlas, Region::ModIcon(11)));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn list_has_region(
+    list: &crate::draw::DrawList,
+    atlas: &crate::draw::Atlas,
+    region: crate::draw::Region,
+) -> bool {
+    let rect = atlas.region_rect(region);
+    let aw = atlas.width as f32;
+    let ah = atlas.height as f32;
+    let expected = [rect.x0 / aw, rect.y0 / ah, rect.x1 / aw, rect.y1 / ah];
+    let eps = 1e-5;
+    list.vertices.chunks_exact(4).any(|q| {
+        (q[0].aux[0] - crate::draw::MODE_TEXTURED).abs() < 1e-4
+            && (q[0].uv[0] - expected[0]).abs() < eps
+            && (q[0].uv[1] - expected[1]).abs() < eps
+            && (q[2].uv[0] - expected[2]).abs() < eps
+            && (q[2].uv[1] - expected[3]).abs() < eps
+    })
 }

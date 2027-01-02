@@ -2720,4 +2720,71 @@ SliderTickRate:1
             vec!["5.0", "9.2", "8.5", "4.5", "199", "03:35"]
         );
     }
+
+    #[test]
+    fn intro_and_cover_poster_hide_classic_mod_icon() {
+        use crate::draw::Region;
+        use crate::results::list_has_region;
+        use osu_replay_judge::mods::{legacy_bits, Mods};
+
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1920, 1080);
+
+        let mut game = minimal_game();
+        game.classic = true;
+        game.mods = Mods::from_legacy(legacy_bits::HIDDEN, true).unwrap();
+
+        for cover_fill in [false, true] {
+            // Stable replay with game.mods = HD + CL and spec.mods = None.
+            let mut spec = ShowcaseIntro::default();
+            spec.static_poster = true;
+            spec.cover_fill = cover_fill;
+            let mut list_replay = DrawList::new();
+            draw_intro(&spec, &game, &assets, &mapper, &mut list_replay, 2.1, false, false);
+            assert!(
+                list_has_region(&list_replay, &atlas, Region::ModIcon(2)),
+                "cover_fill={cover_fill}: HD icon should render"
+            );
+            assert!(
+                !list_has_region(&list_replay, &atlas, Region::ModIcon(11)),
+                "cover_fill={cover_fill}: CL icon must be hidden for stable replay"
+            );
+
+            // Explicit spec.mods containing HD + CL.
+            spec.mods = Some(vec!["HD".into(), "CL".into()]);
+            let mut list_hd_cl = DrawList::new();
+            draw_intro(&spec, &game, &assets, &mapper, &mut list_hd_cl, 2.1, false, false);
+            assert!(
+                list_has_region(&list_hd_cl, &atlas, Region::ModIcon(2)),
+                "cover_fill={cover_fill}: explicit HD icon should render"
+            );
+            assert!(
+                !list_has_region(&list_hd_cl, &atlas, Region::ModIcon(11)),
+                "cover_fill={cover_fill}: explicit CL icon must be hidden"
+            );
+
+            // Explicit spec.mods containing only CL falls back to NO MOD (no ModIconBg).
+            spec.mods = Some(vec!["CL".into()]);
+            let mut list_cl_only = DrawList::new();
+            draw_intro(&spec, &game, &assets, &mapper, &mut list_cl_only, 2.1, false, false);
+            assert!(
+                !list_has_region(&list_cl_only, &atlas, Region::ModIcon(11)),
+                "cover_fill={cover_fill}: CL-only icon must be hidden"
+            );
+            assert!(
+                !list_has_region(&list_cl_only, &atlas, Region::ModIconBg),
+                "cover_fill={cover_fill}: CL-only must emit no ModIconBg"
+            );
+        }
+    }
 }

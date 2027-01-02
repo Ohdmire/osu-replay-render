@@ -5003,4 +5003,66 @@ SliderTickRate:1
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn hud_hides_classic_mod_icon_and_row_span() {
+        use super::HudState;
+        use crate::draw::{DrawList, Region};
+        use crate::results::list_has_region;
+        use crate::scene::{Assets, Mapper};
+        use osu_replay_judge::mods::{legacy_bits, Mods};
+
+        let map = "\
+osu file format v14
+
+[General]
+Mode: 0
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+100,200,1000,1,0,0:0:0:0:
+";
+        let mut skin = crate::skin::load_skin(None).unwrap();
+        let (atlas, fonts) = crate::build_atlas(None, None, None, &mut skin, 4096, None);
+        let assets = Assets {
+            atlas: &atlas,
+            bold: &fonts.bold,
+            semibold: &fonts.semibold,
+            light: &fonts.light,
+            venera: &fonts.venera,
+            regular: &fonts.regular,
+            skin: &skin,
+        };
+        let mapper = Mapper::new(1280, 720);
+
+        // Stable NoMod: mod_row_span must be 0 and neither CL nor ModIconBg is drawn.
+        let mut game = crate::game::load_autoplay_content(map, 0, false, false).unwrap();
+        game.classic = true;
+        game.mods = Mods::from_legacy(0, true).unwrap();
+
+        let mut hud = HudState::new();
+        assert_eq!(hud.mod_row_span(&game), 0.0);
+        let mut list_nm = DrawList::new();
+        hud.draw(&game, &assets, &mut list_nm, &mapper, 1000.0);
+        assert!(!list_has_region(&list_nm, &atlas, Region::ModIcon(11)));
+        assert!(!list_has_region(&list_nm, &atlas, Region::ModIconBg));
+
+        // Stable HD: mod_row_span is nonzero, HD is drawn, CL is not.
+        game.mods = Mods::from_legacy(legacy_bits::HIDDEN, true).unwrap();
+        assert!(hud.mod_row_span(&game) > 0.0);
+        let mut list_hd = DrawList::new();
+        hud.draw(&game, &assets, &mut list_hd, &mapper, 1000.0);
+        assert!(list_has_region(&list_hd, &atlas, Region::ModIcon(2)));
+        assert!(!list_has_region(&list_hd, &atlas, Region::ModIcon(11)));
+    }
 }
