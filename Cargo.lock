@@ -1546,9 +1546,9 @@ dependencies = [
 
 [[package]]
 name = "osu-parse"
-version = "0.3.8"
+version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c661cc7a75b03639a011547fd6f0ed585a5ba0cbe9327d91650a6bfbe2e04744"
+checksum = "467cef90b00564f8c36cd47f1133e185f7fc61edd22ef3db3095971bef179011"
 dependencies = [
  "lzma-rs",
 ]
@@ -1570,16 +1570,16 @@ dependencies = [
 
 [[package]]
 name = "osu_replay_judge"
-version = "0.3.22"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a71055521d5a76392b75e142a9f79c291f0c26e4ef9d0fc62da028c74587978"
+checksum = "489bccca0741c159c76fe1557498b2e41c5d206dda1262544a2481dc3407df15"
 dependencies = [
  "osu-parse",
 ]
 
 [[package]]
 name = "osu_replay_render"
-version = "0.16.13"
+version = "0.16.14"
 dependencies = [
  "ab_glyph",
  "jpeg-decoder",
