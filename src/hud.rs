@@ -2310,13 +2310,11 @@ impl HudState {
         let axis_a = value_at(rt, ft, ft + 500.0, 0.0, 1.0, Easing::OutQuint) as f32;
         let spine_r = 1.0 * m.virt; // bar_width 2
         fn band(list: &mut DrawList, cx: f32, cy: f32, x0: f32, x1: f32, r: f32, col: Colour) {
-            list.capsule(
-                [cx + x0, cy],
-                [cx + x1, cy],
-                r,
-                col,
-                Blend::Alpha,
-            );
+            let w = (x1 - x0).abs();
+            if w < 1e-4 {
+                return;
+            }
+            list.rounded_rect([cx + (x0 + x1) * 0.5, cy], [w, 2.0 * r], 0.0, col, col, Blend::Alpha);
         }
 
         // Colour axis per side: Great band at the centre, then Ok, then Meh
@@ -2391,15 +2389,19 @@ impl HudState {
                 continue;
             }
             let tx = centre[0] + px(e.offset, 1.0);
-            let half_len = 7.0 * m.virt * wf.max(0.0); // judgement_line_width 14
-            let tick_r = 2.0 * m.virt; // JudgementLineThickness 4
-            list.capsule(
-                [tx, cy - half_len],
-                [tx, cy + half_len],
-                tick_r,
-                colour_for_result(e.result).opacity(a),
-                Blend::Additive,
-            );
+            let tick_w = 4.0 * m.virt; // JudgementLineThickness 4
+            let tick_h = 14.0 * m.virt * wf.max(0.0); // judgement_line_width 14
+            if tick_h > 0.05 {
+                let col = colour_for_result(e.result).opacity(a);
+                list.rounded_rect(
+                    [tx, cy],
+                    [tick_w, tick_h],
+                    (tick_w * 0.5).min(tick_h * 0.5),
+                    col,
+                    col,
+                    Blend::Additive,
+                );
+            }
         }
 
         // Centre marker front disc (Depth.MinValue - over the ticks).
@@ -2419,7 +2421,7 @@ impl HudState {
                 [ax, ay],
                 -90.0,
                 8.0 * m.virt,
-                8.0 * 0.094 * m.virt, // FA ChevronRight stroke: 48/512 of the box
+                8.0 * 0.092 * m.virt, // `FontAwesome-Solid` `0xf054` fitted stroke half-width
                 Colour::WHITE.opacity(arrow_a),
                 Colour::WHITE.opacity(arrow_a),
                 Blend::Alpha,
@@ -4017,22 +4019,28 @@ SliderTickRate:1
         let half_w = 230.0 * mapper.virt;
         let expected_x = mapper.screen_w * 0.5 + (raw_offset / game.hit_windows.2) as f32 * half_w;
         let great_edge_x = mapper.screen_w * 0.5 + (game.hit_windows.0 / game.hit_windows.2) as f32 * half_w;
-        // Find the Ok-coloured vertical tick capsule (MODE_CAPSULE = 5.0, Additive).
+        // Find the Ok-coloured vertical tick (MODE_ROUNDED = 11.0, exact height 14*virt, Additive).
         let tick = list
             .vertices
             .chunks_exact(4)
             .find(|q| {
-                (q[0].aux[0] - 5.0).abs() < 1e-4
+                (q[0].aux[0] - crate::draw::MODE_ROUNDED).abs() < 1e-4
                     && (q[0].color[0] - ok_col.r).abs() < 1e-3
                     && (q[0].color[1] - ok_col.g).abs() < 1e-3
                     && (q[0].color[2] - ok_col.b).abs() < 1e-3
                     && (q[0].color[3] - 0.6).abs() < 0.05
             })
-            .expect("expected Ok judgement tick capsule on UR bar");
+            .expect("expected Ok judgement tick on UR bar");
         let tick_cx = (tick[0].pos[0] + tick[2].pos[0]) * 0.5;
+        let tick_h = tick[0].color2[1] * 2.0;
         assert!(
             (tick_cx - expected_x).abs() < 0.5,
             "DT Ok tick x={tick_cx} should be at {expected_x} (outside Great edge {great_edge_x})"
+        );
+        assert!(
+            (tick_h - 14.0 * mapper.virt).abs() < 0.1,
+            "UR tick height {tick_h} should match judgement_line_width 14*virt ({})",
+            14.0 * mapper.virt
         );
         assert!(tick_cx > great_edge_x, "DT Ok tick must land outside Great zone");
 

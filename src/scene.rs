@@ -3894,15 +3894,25 @@ impl SceneState {
                             Easing::OutElasticHalf,
                         ) as f32
                     };
+                    // `ArgonSliderBall.cs:45-52`: `FontAwesome.Solid.AngleRight` (`0xf105`,
+                    // 38x60 glyph fitted to 48x48 -> hl=0.367, hw=0.123, rc=0.065, MAE 0.008)
+                    // with `Scale = (0.6, 0.8)` and `icon_scale` pop/hit animation.
+                    let _ = (sr, cr);
                     let unit = obj.scale * m.pf * icon_scale;
-                    let thickness = 2.65 * unit;
-                    let tip = [ball_pos_screen[0] + cr * 5.5 * unit, ball_pos_screen[1] + sr * 5.5 * unit];
-                    let back = -5.0 * unit;
-                    let open = 11.5 * unit;
-                    let top = [ball_pos_screen[0] + cr * back + sr * -open, ball_pos_screen[1] + sr * back + cr * open];
-                    let bottom = [ball_pos_screen[0] + cr * back + sr * open, ball_pos_screen[1] + sr * back - cr * open];
-                    list.capsule(top, tip, thickness, Colour::WHITE.opacity(ba), Blend::Alpha);
-                    list.capsule(tip, bottom, thickness, Colour::WHITE.opacity(ba), Blend::Alpha);
+                    let icon_base = 48.0 * unit;
+                    let col = Colour::WHITE.opacity(ba);
+                    list.chevron_scaled(
+                        ball_pos_screen,
+                        rot,
+                        icon_base * 0.367,
+                        icon_base * 0.123,
+                        icon_base * 0.065,
+                        icon_base * 0.5 * 0.8,
+                        [0.6, 0.8],
+                        col,
+                        col,
+                        Blend::Alpha,
+                    );
                 }
             }
         }
@@ -5551,16 +5561,28 @@ fn draw_repeat_arrow(
         Blend::Alpha,
     );
 
-    // Dark double chevron (`FontAwesome.Solid.AngleDoubleRight`, Size 16).
+    // Dark double chevron (`FontAwesome.Solid.AngleDoubleRight` `0xf101`,
+    // 74x60 fitted into `Size = 16` -> 16.0 x 12.973, two AngleRight arms
+    // at ±3.788 osu!px).
     let unit = s * pulse as f32 * scale as f32;
-    let chev_size = 11.85 * unit;
-    let chev_thickness = 11.85 * 0.094 * unit;
+    let chev_h = 12.973 * unit;
     let chev_col = apply_dim(obj.colour.darken(4.0), dim).opacity(alpha as f32);
-    let off = 3.1 * unit;
+    let off = 3.788 * unit;
     let p1 = [pos[0] - cr * off, pos[1] - sr * off];
     let p2 = [pos[0] + cr * off, pos[1] + sr * off];
-    draw_chevron(list, p1, rot, chev_size, chev_thickness, chev_col, chev_col, Blend::Alpha);
-    draw_chevron(list, p2, rot, chev_size, chev_thickness, chev_col, chev_col, Blend::Alpha);
+    for p in [p1, p2] {
+        list.chevron(
+            p,
+            rot,
+            chev_h * 0.367,
+            chev_h * 0.123,
+            chev_h * 0.065,
+            chev_h * 0.5,
+            chev_col,
+            chev_col,
+            Blend::Alpha,
+        );
+    }
 
     // Edge piece (`side`, drawn over `main`): size OUTER_GRADIENT_SIZE.
     {

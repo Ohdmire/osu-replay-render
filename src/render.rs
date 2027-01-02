@@ -653,23 +653,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let a = mix(edge_a, 1.0, dim) * in.color.a;
         c = vec4<f32>(in.color.rgb * a, a);
     } else if (mode == 23.0) {
-        // Single-quad FontAwesome ChevronRight SDF: exact union of two 45-deg
-        // rounded-rect arms folded across local.y = 0, with vertical sRGB
+        // Single-quad FontAwesome chevron SDF: exact union of two 45-deg
+        // rounded-rect arms folded across local.y = 0, with optional
+        // anisotropic scale (inv_sx = uv.y, inv_sy = uv.z) and vertical sRGB
         // gradient across [-grad_half_h, +grad_half_h].
         let hl = in.aux.y;
         let hw = in.aux.z;
         let rc = in.aux.w;
         let grad_half_h = max(in.uv.x, 0.001);
+        let inv_sx = select(1.0, in.uv.y, in.uv.y > 0.0);
+        let inv_sy = select(1.0, in.uv.z, in.uv.z > 0.0);
         let inv_s2 = 0.70710678118;
-        let ay = abs(in.local.y);
+        let lx = in.local.x * inv_sx;
+        let ay = abs(in.local.y * inv_sy);
         let cu = (hw - hl) * 0.5;
-        let u = (in.local.x - ay) * inv_s2 - cu;
-        let v = (in.local.x + ay) * inv_s2 + cu;
+        let u = (lx - ay) * inv_s2 - cu;
+        let v = (lx + ay) * inv_s2 + cu;
         let q = abs(vec2<f32>(u, v)) - vec2<f32>(hl - rc, hw - rc);
         let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rc;
+        let aa_scale = 1.0 / length(vec2<f32>(inv_sx, inv_sy) * inv_s2);
         let gt = clamp(in.local.y / (2.0 * grad_half_h) + 0.5, 0.0, 1.0);
         let col = mix(in.color, in.color2, gt);
-        let a = aa(-d) * col.a;
+        let a = aa(-d * aa_scale) * col.a;
         c = vec4<f32>(col.rgb * a, a);
     } else {
         // Flat colour.

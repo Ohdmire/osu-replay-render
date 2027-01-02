@@ -2387,7 +2387,7 @@ SliderTickRate:1
             assert!(!has_client_dot, "old {mode} client badge dot must be removed");
 
             // Star pill (width 104*v, height 28*v) must be centered on screen midline.
-            // `rounded_rect` pads vertices by `radius + 1.5` and stores exact `[hw, hh]` in `color2`.
+            // `rounded_rect` pads vertices by `1.5` and stores exact `[hw, hh]` in `color2`.
             let star_pill_cx = list.vertices.chunks_exact(4).find_map(|q| {
                 let w = q[0].color2[0] * 2.0;
                 let h = q[0].color2[1] * 2.0;

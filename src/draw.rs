@@ -650,8 +650,8 @@ impl DrawList {
     ) {
         let hw = size[0] * 0.5;
         let hh = size[1] * 0.5;
-        // Pad the quad past the corners so AA has room on every edge.
-        let pad = radius.max(1.0) + 1.5;
+        // 1.5px AA margin past the box; MODE_ROUNDED SDF vanishes at d >= 0.375.
+        let pad = 1.5;
         let corner = |p: [f32; 2], col: Colour| Vertex {
             pos: [center[0] + p[0], center[1] + p[1]],
             local: p,
@@ -684,7 +684,7 @@ impl DrawList {
     ) {
         let hw = size[0] * 0.5;
         let hh = size[1] * 0.5;
-        let pad = radius.max(1.0) + 1.5;
+        let pad = 1.5;
         let top_y = (center[1] - hh - pad).max(fade_top_y - 1.0);
         let bot_y = center[1] + hh + pad;
         if bot_y <= top_y {
@@ -1184,9 +1184,41 @@ impl DrawList {
         bottom: Colour,
         blend: Blend,
     ) {
+        self.chevron_scaled(
+            center,
+            rotation_deg,
+            hl,
+            hw,
+            rc,
+            grad_half_h,
+            [1.0, 1.0],
+            top,
+            bottom,
+            blend,
+        );
+    }
+
+    /// Like [`Self::chevron`], with anisotropic local scale `scale_xy`
+    /// (used by `ArgonSliderBall` `AngleRight` with `Scale = (0.6, 0.8)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn chevron_scaled(
+        &mut self,
+        center: [f32; 2],
+        rotation_deg: f32,
+        hl: f32,
+        hw: f32,
+        rc: f32,
+        grad_half_h: f32,
+        scale_xy: [f32; 2],
+        top: Colour,
+        bottom: Colour,
+        blend: Blend,
+    ) {
         let (s, c) = rotation_deg.to_radians().sin_cos();
-        let hx = (hl + hw) * std::f32::consts::FRAC_1_SQRT_2 + 1.5;
-        let hy = hl * std::f32::consts::SQRT_2 + 1.5;
+        let sx = scale_xy[0].max(1e-4);
+        let sy = scale_xy[1].max(1e-4);
+        let hx = (hl + hw) * std::f32::consts::FRAC_1_SQRT_2 * sx + 1.5;
+        let hy = hl * std::f32::consts::SQRT_2 * sy + 1.5;
         let rc = rc.clamp(0.0, hw.min(hl));
         let gh = grad_half_h.max(0.001);
         let corner = |lx: f32, ly: f32| Vertex {
@@ -1194,7 +1226,7 @@ impl DrawList {
             local: [lx, ly],
             color: [top.r, top.g, top.b, top.a],
             color2: [bottom.r, bottom.g, bottom.b, bottom.a],
-            uv: [gh, 0.0, 0.0, 0.0],
+            uv: [gh, 1.0 / sx, 1.0 / sy, 0.0],
             aux: [MODE_CHEVRON, hl, hw, rc],
         };
         self.set_blend(blend);
