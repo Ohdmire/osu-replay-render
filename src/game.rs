@@ -1112,6 +1112,7 @@ pub fn load_with_pp(map_path: &str, replay_path: &str, with_pp: bool) -> Result<
         }
     }
     engine.set_base_difficulty(map.difficulty.hp, map.difficulty.od, map.difficulty.cs);
+    engine.set_base_ar(map.difficulty.ar);
     engine.set_legacy_replay_version(rep.header.version);
     engine.run(&rep.frames);
 
@@ -1570,12 +1571,11 @@ pub fn build(
 
     // Full score state timeline.
     // Match `osu_replay_judge::engine::Engine::stable_slider_breaks`: on a
-    // non-missed slider (`result != Miss`), each contiguous run of
-    // `LargeTickMiss` events counts once (`slider_break_times` records both
-    // classic & lazer break runs for progress overlay markers; `running_sb`
-    // stays classic-only for `SbCounterMode::Auto`). Re-catching any nested
-    // hit closes the run so a later `LargeTickMiss` on the same slider counts
-    // as a separate SB.
+    // classic/stable non-missed slider (`result != Miss`), each contiguous run
+    // of `LargeTickMiss` events counts once. Both `slider_break_times` and
+    // `running_sb` are classic-only so Lazer replays never display SB markers,
+    // legend, or counts. Re-catching any nested hit closes the run so a later
+    // `LargeTickMiss` on the same slider counts as a separate SB.
     let slider_missed_body: std::collections::HashSet<usize> = engine
         .timeline
         .iter()
@@ -1599,12 +1599,10 @@ pub fn build(
                     running_counts[3] += 1;
                     full_miss_times.push(e.time);
                 }
-                HitResult::LargeTickMiss if !slider_missed_body.contains(&e.object_index) => {
+                HitResult::LargeTickMiss if classic && !slider_missed_body.contains(&e.object_index) => {
                     if sb_in_run.insert(e.object_index) {
                         slider_break_times.push(e.time);
-                        if classic {
-                            running_sb += 1;
-                        }
+                        running_sb += 1;
                     }
                 }
                 HitResult::LargeTickHit | HitResult::SmallTickHit | HitResult::SliderTailHit
